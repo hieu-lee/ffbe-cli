@@ -1,0 +1,12 @@
+[package]
+name = "agent"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "ffbe_agent"
+crate-type = ["cdylib"]
+
+[dependencies]
+libc = "0.2"
+jni-sys = "=0.3.0"
