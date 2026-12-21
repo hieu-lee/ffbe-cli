@@ -16,13 +16,18 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  s            screen (default)        t T          tap
  h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms; D = u|d|l|r[px] (400) or T
  k KEY        key (back|home|menu|enter|N)       w ms         wait
- n            tap through dialog ('»' items) until none is left
+ n            skip cutscenes / tap through dialog ('»' items) until none is left
  u NAME|ID    unit info (ID = unit master id, as `u` prints it): best match's stats,
               LB, abilities, plus other matches ('also:'); takes the rest of the line
  start        launch the game, or unstick a hung one (screen off/on)
+ map [R]      exploration map around you, radius R tiles (default 10; no screen, last)
+ mv u3 r5 .. walk tiles on a map: up/down/left/right N (stops early at walls)
+ go X,Y       walk to map tile X,Y by the shortest path; a blocked target (NPC, object):
+              stop next to it, else within 2 tiles; avoids exits/spots that are not the
+              target (use mv to cross one)
  raw          debug node dump         pull DEV LOCAL  copy a game data file out
-T = id from the last printed screen | x,y | label text (case-insensitive; exact match
-    first, then substring), looked up on the live screen after earlier steps settle
+T = id from the last printed screen | x,y | label text (case-insensitive; exact, then
+    prefix, then substring), looked up on the live screen after earlier steps settle
 -c  show item centers (x y) in screen px
 Output: scene, then 'id label' top-to-bottom; '~' disabled, '»' dialog, '?x,y' unlabeled
 button, [name] picture/sprite, LBn% limit gauge, +word panel state.";
@@ -86,7 +91,12 @@ impl Dev {
     fn nc(cmd: &str) -> String {
         let gesture_ms = |c: &str| {
             let v: Vec<&str> = c.split(' ').collect();
-            matches!((v[0], v.len()), ("t", 4) | ("s", 6)).then(|| v.last()?.parse::<f32>().ok()).flatten()
+            match (v[0], v.len()) {
+                ("t", 4) | ("s", 6) => v.last()?.parse::<f32>().ok(),
+                ("g", 3) => Some(120000.0), // a long walk
+                ("mv", n) => Some(30000.0 * (n - 1) as f32),
+                _ => None,
+            }
         };
         let ms: f32 = cmd.split(';').filter_map(gesture_ms).sum();
         format!("echo {} | timeout {} nc 127.0.0.1 {PORT}", sq(cmd), 30 + (ms / 1000.0) as u32)
@@ -198,11 +208,20 @@ fn frame(s: &str) -> Option<(f32, f32)> {
     Some((it.next()??, it.next()??))
 }
 
-/// Label lookup: exact (case-insensitive) match first, then substring.
+/// Label lookup, case-insensitive: exact match, then prefix, then substring (plain labels
+/// before [pictures]).
 fn find_label(items: &Items, t: &str) -> Option<(f32, f32)> {
     let t = t.to_lowercase();
-    let hit = items.iter().find(|i| i.3.to_lowercase() == t).or_else(|| items.iter().find(|i| i.3.to_lowercase().contains(&t)));
-    hit.map(|i| (i.1, i.2))
+    let rank = |l: &str| {
+        let l = l.to_lowercase();
+        if l == t { Some(0) } else if l.starts_with(&t) { Some(1) } else if l.contains(&t) { Some(if l.starts_with('[') { 3 } else { 2 }) } else { None }
+    };
+    items.iter().filter_map(|i| Some((rank(&i.3)?, i))).min_by_key(|x| x.0).map(|(_, i)| (i.1, i.2))
+}
+
+/// A map move token: a direction letter and a tile count ("u3", "r12").
+fn is_move(m: &str) -> bool {
+    m.len() > 1 && m.starts_with(['u', 'd', 'l', 'r']) && m[1..].chars().all(|c| c.is_ascii_digit())
 }
 
 /// Swipe direction "u", "d300", ... -> end point; anything else is a target.
@@ -226,6 +245,10 @@ fn render(screen: &str, coords: bool) -> String {
     let mut lines = screen.lines();
     let mut o = format!("{}\n", lines.next().unwrap_or("").split(' ').next().unwrap_or("").trim_end_matches("Scene"));
     for l in lines {
+        if !l.starts_with(|c: char| c.is_ascii_digit()) {
+            let _ = writeln!(o, "{l}"); // info lines (e.g. exploration "map ...")
+            continue;
+        }
         let mut it = l.splitn(4, ' ');
         let (id, x, y, s) = (it.next().unwrap_or(""), it.next().unwrap_or(""), it.next().unwrap_or(""), it.next().unwrap_or(""));
         let _ = match (coords, s) {
@@ -394,6 +417,29 @@ fn main() {
                 println!("{}", r.trim());
                 return;
             }
+            "map" => {
+                s.settle_pending();
+                let r = opt_ms(&mut a, 10.0);
+                let out = s.dev.agent(&format!("map {r}"));
+                print!("{out}");
+                exit(i32::from(out.starts_with('!')));
+            }
+            "mv" => {
+                let mut seq = Vec::new();
+                while let Some(m) = a.next_if(|m| is_move(m)) {
+                    seq.push(m);
+                }
+                if seq.is_empty() {
+                    die("mv: moves like u3 r5 d2 expected");
+                }
+                s.push(Step::Agent(format!("mv {}", seq.join(" "))));
+            }
+            "go" => {
+                let t = need(cmd, a.next());
+                let tile = t.split_once(',').and_then(|(x, y)| Some((x.parse::<i32>().ok()?, y.parse::<i32>().ok()?)));
+                let (x, y) = tile.unwrap_or_else(|| die("go: tile X,Y expected"));
+                s.push(Step::Agent(format!("g {x} {y}")));
+            }
             "raw" => {
                 s.settle_pending();
                 print!("{}", s.dev.agent("r"));
@@ -412,8 +458,22 @@ fn main() {
             }
             "n" => {
                 s.refresh();
+                // Skip a cutscene when offered, else tap the dialog; a short gap between lines
+                // gets one more settle before giving up.
+                let mut waited = false;
                 for _ in 0..60 {
-                    let Some(i) = parse_screen(&s.screen).into_iter().find(|i| i.3.starts_with('»')) else { break };
+                    let items = parse_screen(&s.screen);
+                    let next = items.iter().find(|i| i.3 == "skip").or_else(|| items.iter().find(|i| i.3.starts_with('»')));
+                    let Some(i) = next.cloned() else {
+                        if waited {
+                            break;
+                        }
+                        waited = true;
+                        let out = s.dev.agent("d 500 3000");
+                        s.accept(out);
+                        continue;
+                    };
+                    waited = false;
                     let before = s.screen.clone();
                     s.push(Step::Agent(format!("t {} {}", i.1, i.2)));
                     s.flush();
@@ -474,10 +534,14 @@ mod tests {
     }
 
     #[test]
-    fn labels_match_exactly_before_substrings() {
-        let items = parse_screen("S 1 1\n0 1 1 Rain LB25% 400/400\n1 2 2 rain\n2 3 3 Close\n");
-        assert_eq!(find_label(&items, "Rain"), Some((2.0, 2.0)));
-        assert_eq!(find_label(&items, "lb25"), Some((1.0, 1.0)));
+    fn labels_match_exact_then_prefix_then_substring() {
+        let items = parse_screen("S 1 1\n0 1 1 [ally Lasswell]\n1 2 2 Lasswell LB13% 365/400 cmd=attack\n2 3 3 rain\n3 4 4 Rain LB25%\n");
+        assert_eq!(find_label(&items, "Rain"), Some((3.0, 3.0)));
+        assert_eq!(find_label(&items, "lasswell"), Some((2.0, 2.0)));
+        assert_eq!(find_label(&items, "lb25"), Some((4.0, 4.0)));
+        assert_eq!(find_label(&items, "ally"), Some((1.0, 1.0)));
+        let pics = parse_screen("S 1 1\n0 1 1 [foe Ochu]\n1 2 2 Defeat Ochu\n");
+        assert_eq!(find_label(&pics, "ochu"), Some((2.0, 2.0)), "plain labels before pictures");
         assert_eq!(find_label(&items, "nope"), None);
     }
 
@@ -511,6 +575,27 @@ mod tests {
         assert_eq!(opt_ms(&mut it, 800.0), 1200.0);
         assert_eq!(opt_ms(&mut it, 800.0), 800.0);
         assert_eq!(it.next(), Some("t"));
+    }
+
+    #[test]
+    fn info_lines_pass_through_and_are_not_targets() {
+        let s = "MapScene 900 1552\n0 112 70 skip\nmap 29x24 at 14,11: exit 13,13\n";
+        assert_eq!(render(s, false), "Map\n0 skip\nmap 29x24 at 14,11: exit 13,13\n");
+        assert_eq!(parse_screen(s).len(), 1);
+    }
+
+    #[test]
+    fn agent_timeouts_cover_long_steps() {
+        assert!(Dev::nc("t 1 2").contains("timeout 30 "));
+        assert!(Dev::nc("t 1 2 5000;s 1 2 3 4 2000").contains("timeout 37 "));
+        assert!(Dev::nc("mv u3 r5").contains("timeout 90 "));
+        assert!(Dev::nc("g 3 4").contains("timeout 150 "));
+    }
+
+    #[test]
+    fn move_tokens_need_a_direction_and_count() {
+        assert!(is_move("u3") && is_move("r12"));
+        assert!(!is_move("u") && !is_move("up") && !is_move("x3") && !is_move("Lasswell"));
     }
 
     #[test]

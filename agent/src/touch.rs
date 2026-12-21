@@ -64,6 +64,29 @@ impl Jni {
         r.and(j.check())
     }
 
+    /// Hold a drag from `from` to `to` (like a virtual pad) while `hold` returns true (it is
+    /// polled every 50ms), then release.
+    pub fn drag_while(&self, from: (f32, f32), to: (f32, f32), mut hold: impl FnMut() -> bool) -> Result<(), String> {
+        let j = Resolver { env: self.env };
+        let view = j.nonnull(jni!(self.env, CallStaticObjectMethodA, self.glv, self.instance, std::ptr::null()), "no game view")?;
+        let down = self.now();
+        let r = (|| {
+            self.send(view, down, 0, from.0, from.1)?;
+            for i in 1..=5 {
+                std::thread::sleep(Duration::from_millis(16));
+                let f = i as f32 / 5.0;
+                self.send(view, down, 2, from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f)?;
+            }
+            while hold() {
+                std::thread::sleep(Duration::from_millis(50));
+                self.send(view, down, 2, to.0, to.1)?;
+            }
+            self.send(view, down, 1, to.0, to.1)
+        })();
+        jni!(self.env, DeleteLocalRef, view);
+        r
+    }
+
     /// Press at `from`, move to `to` over `ms` milliseconds (staying put for a tap or hold),
     /// then release.
     pub fn gesture(&self, from: (f32, f32), to: (f32, f32), ms: u64) -> Result<(), String> {

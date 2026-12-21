@@ -32,29 +32,34 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  s            screen (default)        t T          tap
  h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms; D = u|d|l|r[px] (400) or T
  k KEY        key (back|home|menu|enter|N)       w ms         wait (up to 600000)
- n            tap through dialog ('»' items) until none is left
+ n            skip cutscenes / tap through dialog ('»' items) until none is left
  u NAME|ID    unit info (ID = unit master id, as `u` prints it): best match's stats, LB
               and abilities by level, plus other matches ("also:"); takes the rest of the line
+ map [R]      exploration map around you, radius R tiles (default 10; no screen, last)
+ mv u3 r5 ..  walk tiles on a map: up/down/left/right N (stops early at walls)
+ go X,Y       walk to map tile X,Y by the shortest path; a blocked target (NPC, object):
+              stop next to it, else within 2 tiles; avoids exits/spots that are not the
+              target (use mv to cross one)
  start        launch the game, or unstick a hung one (screen off/on)
  raw          debug node dump
  pull DEV LOCAL  copy a file from the game's /data/data/ directory out (to refresh tables)
-T = id from the last printed screen | x,y | label text (case-insensitive; exact match
-    first, then substring), looked up on the live screen after earlier steps settle
+T = id from the last printed screen | x,y | label text (case-insensitive; exact, then
+    prefix, then substring), looked up on the live screen after earlier steps settle
 -c  show item centers (x y) in screen px
 ```
 
 Any command first launches the game if it is not running and (re)injects the agent when
 needed. Errors print one `!message` line and exit with status 1. When the run fetched a
 live screen (for example after earlier steps, or while looking up a text target), that
-screen follows and becomes the one ids refer to. `u`, `raw` and `pull` print other
-output; if steps ran before them, the screen comes first.
+screen follows and becomes the one ids refer to. `u`, `map`, `raw` and `pull` print
+other output and end the run; if steps ran before them, the screen comes first.
 
 How to read the output:
 
 - The first line is the scene, for example `Home`, `WaveBattle`, or `BattleAbilityMenu`.
 - `~` marks a disabled item and `»` marks dialog. Use `n` to skip all dialog.
 - `?x,y` is a button with no label. `[name]` is a picture or sprite, for example
-  `[unit_anime_100000202]` (a unit) or `[tuto25000_1]` (a tutorial page).
+  `[tuto25000_1]` (a tutorial page), or `[foe Ochu]` and `[ally Rain]` in battle.
 - `LBn%` is a unit's limit burst gauge. `+clear` and other `+word` suffixes are states
   taken from the panel's art.
 
@@ -65,15 +70,27 @@ Steps run in order:
 - A text target first runs and settles the earlier steps, then searches the live screen.
   If the text is not there, it waits once more for loading to finish. For example,
   `ffbe t menu t Items` works.
-- Exact matches win. On the screen above, `t Rain` picks the dialog speaker (item 0). Use
-  the id (`t 11`) or a longer text (`t "Rain LB"`) to pick the panel.
+- Exact matches win, then prefixes, then substrings (plain labels before `[pictures]`). On
+  the screen above, `t Rain` picks the dialog speaker (item 0). Use the id (`t 11`) or a
+  longer text (`t "Rain LB"`) to pick the panel.
 - A screen without buttons, such as a result page, continues with a tap anywhere
   (`t 450,800`).
 
-Battle basics: tap a unit panel to attack. Swipe right on a panel to open its abilities,
-magic, and LB (`sw 11 r250`). Pick an entry, then tap the panel to queue the action. `auto`
-toggles auto battle and `speed` cycles the battle speed. Use `u <unit name>` to plan: for
+Battle basics: tap a unit panel to attack. Swipe down on a panel to defend, and swipe right
+to open its abilities, magic, and LB (`sw 11 r250`). Pick an entry, then tap the panel to
+act. A panel shows its queued command (`cmd=attack`, `cmd=defense`, `cmd=limit`, ...).
+`auto` toggles auto battle and `speed` cycles the battle speed. One call can do a whole
+turn, for example LB then two attacks: `ffbe sw "Lasswell LB" r250 t "blade flash" t
+"Lasswell LB" t "Rain LB" t "Grim. LB"`. Field sprites are named `[foe Ochu]`,
+`[ally Rain]`; tap a foe to target it. Use `u <unit name>` to plan: for
 example, a companion whose abilities "fill LB gauge for all allies" makes LB missions easy.
+
+Exploration (towns, dungeons): on a map screen the last line reads like
+`map 83x87 at 10,45: npc 14,41; exit 5,22; obj 7,47`, which gives your tile and the
+nearest events. `ffbe map` draws the area as ASCII, with `@` for you, `#` blocked, `.`
+walkable, `n` NPC, `x` exit, `o` object, and `s` spot. Plan a route, then send it in one
+call: `ffbe mv u3 r5 d2`, or `ffbe go 5,22` for the shortest path. Walking into an exit
+changes the map. To interact with an NPC or an object, stand next to it and tap it.
 
 ## Build
 

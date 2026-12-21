@@ -55,6 +55,35 @@ fn texts(root: &str, table: &str, kind: &str, ids: &HashSet<String>) -> HashMap<
     m
 }
 
+/// Display name for a battle sprite file: "monster_anime_1090010" -> "foe Hornet",
+/// "unit_anime_100000202" -> "ally Lasswell" (names cached after the first load).
+static NAMES: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+/// Free the name cache (when this agent is replaced).
+pub fn clear() {
+    *NAMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub fn sprite_name(stem: &str) -> Option<String> {
+    let id = stem.strip_prefix("monster_anime_").or_else(|| stem.strip_prefix("unit_anime_"))?;
+    let mut guard = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let names = guard.get_or_insert_with(|| {
+        let r = root();
+        let mut m = HashMap::new();
+        for (table, kind, cut) in [("F_TEXT_MONSTER_NAME", "MST_MONSTER_NAME_", 2), ("F_TEXT_UNITS_NAME", "MST_UNIT_NAME_", 0)] {
+            for l in lines(&format!("{r}/text_decoded/{table}.ndjson")).lines() {
+                let (Some(k), Some(v)) = (field(l, "key"), field(l, "v")) else { continue };
+                if let Some(id) = k.strip_prefix(kind).filter(|id| id.len() > cut) {
+                    let side = if cut > 0 { "foe" } else { "ally" };
+                    m.entry(id[..id.len() - cut].to_string()).or_insert(format!("{side} {v}"));
+                }
+            }
+        }
+        m
+    });
+    names.get(id).cloned()
+}
+
 /// `u <name substring | unit id>`: the best match's stats, LB and learned abilities, plus
 /// the other matches' ids.
 pub fn unit(q: &str) -> String {

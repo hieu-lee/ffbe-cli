@@ -4,6 +4,7 @@
 //! of the shipped libgame.so.
 
 mod data;
+mod map;
 mod touch;
 
 use std::collections::HashMap;
@@ -35,7 +36,7 @@ const BTN_BASE: u64 = 0x360; // SpriteButton base sprite
 const BTN_TOUCH: u64 = 0x380; // SpriteButton's own TouchObject
 const ID: [f32; 16] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
 
-fn rd<T: Copy>(a: u64) -> Option<T> {
+pub(crate) fn rd<T: Copy>(a: u64) -> Option<T> {
     if a < 0x10000 {
         return None;
     }
@@ -48,7 +49,7 @@ fn rd<T: Copy>(a: u64) -> Option<T> {
     let got = unsafe { libc::process_vm_readv(pid, &l, 1, &r, 1, 0) };
     (got == n as isize).then(|| unsafe { v.assume_init() })
 }
-fn p(a: u64) -> u64 {
+pub(crate) fn p(a: u64) -> u64 {
     rd(a).unwrap_or(0)
 }
 fn cstr(a: u64, max: usize) -> String {
@@ -78,10 +79,10 @@ fn rtti_name(o: u64) -> String {
 }
 type ClassInfo = (std::sync::Arc<str>, bool);
 /// (class name, derives from cocos2d::Label), cached per vtable (vtables are immutable).
+static CLASSES: std::sync::Mutex<Option<HashMap<u64, ClassInfo>>> = std::sync::Mutex::new(None);
 fn class_info(o: u64) -> ClassInfo {
-    static CACHE: std::sync::Mutex<Option<HashMap<u64, ClassInfo>>> = std::sync::Mutex::new(None);
     let vt = p(o);
-    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut c = CLASSES.lock().unwrap_or_else(|e| e.into_inner());
     let c = c.get_or_insert_with(HashMap::new);
     if let Some(v) = c.get(&vt) {
         return v.clone();
@@ -138,6 +139,10 @@ fn frame(tex: &str, r: [f32; 4]) -> Option<&'static str> {
 /// Frame name -> element kind and short label:
 /// "middlebutton_label_close" -> close, "footer_btn_home_off" -> home, "mypage_icon_mission1" -> mission.
 fn classify(n: &str) -> (Kind, String) {
+    // Battle unit panels show the queued command as a small icon.
+    if let Some(c) = n.strip_prefix("battle_com_mini_").filter(|c| !c.starts_with("baloon")) {
+        return (Kind::Cap, format!("cmd={c}"));
+    }
     let cut = ["label_", "btn_", "icon_", "tab_"].iter().filter_map(|m| n.rfind(m).map(|i| i + m.len())).max();
     if let Some(i) = cut {
         let c = n[i..].trim_end_matches("_off").trim_end_matches("_on").trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
@@ -147,10 +152,12 @@ fn classify(n: &str) -> (Kind, String) {
     }
     let pic = ["arrow", "check", "tab"].iter().any(|k| n.contains(k));
     // "battle_com_auto_btn" -> "auto", "party_load_icon1" -> "party_load".
-    let noise = ["battle", "com", "btn", "icon", "common", "mypage", "header", "footer", "bar", "commonr", "quest"];
+    let noise = ["battle", "com", "btn", "icon", "common", "mypage", "header", "footer", "bar", "commonr", "quest", "event"];
     let t: Vec<&str> = n.split('_').filter(|t| !noise.contains(&t.trim_end_matches(|c: char| c.is_ascii_digit()).to_ascii_lowercase().as_str())).collect();
     let t = t.join("_");
     let t = t.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+    // "skipbutton" -> "skip"
+    let t = ["button", "btn"].iter().find_map(|b| t.strip_suffix(b).filter(|x| !x.is_empty())).unwrap_or(t);
     (if pic { Kind::Pic } else { Kind::Img }, if t.is_empty() { n } else { t }.to_string())
 }
 
@@ -278,12 +285,13 @@ impl Ctx {
             }
             return match frame(path, rc) {
                 Some(f) if path.starts_with("font/") => Some((Kind::Glyph, f.to_string(), r)),
-                Some(f) if f.contains("talk_window") || f.contains("message_window") => Some((Kind::Talk, String::new(), r)),
-                // Limit burst gauge: the bar is scaled to the fill ratio of its texture width.
-                Some(f) if f.ends_with("limit_bar_full") => Some((Kind::Text, "LB100%".into(), r)),
+                Some(f) if ["talk_window", "message_window", "cinema_window"].iter().any(|w| f.contains(w)) => Some((Kind::Talk, String::new(), r)),
+                // Limit burst gauge: the bar is scaled to the fill ratio of its texture width
+                // (the "full" overlay blinks, so the bar alone decides).
+                Some(f) if f.ends_with("limit_bar_full") => None,
                 Some(f) if f.ends_with("limit_bar") => {
                     let pct = (r[2] - r[0]) / (rc[2] * self.scale) * 100.0;
-                    (pct < 99.0).then(|| (Kind::Text, format!("LB{}%", pct.round()), r))
+                    Some((Kind::Text, format!("LB{}%", pct.round().min(100.0)), r))
                 }
                 Some(f) => {
                     let (k, s) = classify(f);
@@ -297,8 +305,13 @@ impl Ctx {
                         // World/area map stage: the icon is the button; its name label sits below.
                         return Some((Kind::Touch, String::new(), [r[0], r[1], r[2], r[3] + (r[3] - r[1]) * 0.6]));
                     }
+                    if let Some(name) = data::sprite_name(stem) {
+                        return Some((Kind::Anon, format!("[{name}]"), r));
+                    }
                     let k = if area(&r) > 0.05 * self.fw * self.fh { Kind::Img } else { Kind::Anon };
-                    (!matches!(stem, "" | "fill" | "cc_2x2_white_image")).then(|| (k, format!("[{stem}]"), r))
+                    // Map tiles and ambient effects are scenery.
+                    let scenery = ["mapchip", "map_effect", "battle_bg"].iter().any(|p| stem.starts_with(p));
+                    (!scenery && !matches!(stem, "" | "fill" | "cc_2x2_white_image")).then(|| (k, format!("[{stem}]"), r))
                 }
                 None => None,
             };
@@ -310,50 +323,143 @@ impl Ctx {
         None
     }
 
-    fn walk(&mut self, n: u64, parent: &[f32; 16], clip: [f32; 4], depth: u32) {
-        // One read for the node fields used here (size .. displayed opacity).
-        let Some(h) = rd::<[u8; HDR_LEN]>(n + HDR) else { return };
-        let f32at = |o: u64| f32::from_ne_bytes(h[(o - HDR) as usize..][..4].try_into().unwrap_or_default());
-        let u64at = |o: u64| u64::from_ne_bytes(h[(o - HDR) as usize..][..8].try_into().unwrap_or_default());
-        if depth > 48 || h[(N_VIS - HDR) as usize] != 1 || h[(N_OPA - HDR) as usize] < 8 {
-            return;
-        }
-        let tf: [f32; 16] = std::array::from_fn(|i| f32at(N_TF + 4 * i as u64));
-        let m = mul(parent, &tf);
-        let r = self.rect(&m, f32at(N_SIZE), f32at(N_SIZE + 4));
-        let info = class_info(n);
-        // Scroll layers clip their content (list rows scrolled out of view stay "visible").
-        let mut clip = clip;
-        if &*info.0 == "9ScrlLayer" {
-            if let Some([x, y, w, h]) = rd::<[f32; 4]>(n + SCRL_CLIP).filter(|c| c[2] > 1.0 && c[3] > 1.0 && c.iter().all(|v| v.is_finite())) {
-                let mut t = ID;
-                (t[12], t[13]) = (x, y);
-                let c = self.rect(&t, w, h);
-                clip = [clip[0].max(c[0]), clip[1].max(c[1]), clip[2].min(c[2]), clip[3].min(c[3])];
+    /// Depth-first walk in draw order, with an explicit stack (deep scene graphs must not
+    /// exhaust the agent thread's stack).
+    fn walk(&mut self, root: u64) {
+        const ALL: [f32; 4] = [f32::MIN, f32::MIN, f32::MAX, f32::MAX];
+        let mut stack = vec![(root, ID, ALL, 0u32)];
+        while let Some((n, parent, clip, depth)) = stack.pop() {
+            if stack.len() > 100_000 {
+                break;
             }
-        }
-        let shown = contains(&clip, center(&r));
-        // Big sprites (windows, dim layers, backgrounds) hide whatever was drawn before them;
-        // translucent overlays (gradients, glows) do not.
-        if shown && area(&r) > 0.12 * self.fw * self.fh && info.0.contains("Sprite") && !self.translucent(n) {
-            self.out.push(El { k: Kind::Cover, r, s: String::new(), node: n });
-        }
-        if let Some((k, s, r)) = self.element(n, &info, r).filter(|_| shown) {
-            self.out.push(El { k, r, s, node: n });
-        }
-        let (mut a, e) = (u64at(N_CHILD), u64at(N_CHILD + 8));
-        if e < a || e - a > 8 * 4096 {
-            return;
-        }
-        while a < e {
-            self.walk(p(a), &m, clip, depth + 1);
-            a += 8;
+            // One read for the node fields used here (size .. displayed opacity).
+            let Some(h) = rd::<[u8; HDR_LEN]>(n + HDR) else { continue };
+            let f32at = |o: u64| f32::from_ne_bytes(h[(o - HDR) as usize..][..4].try_into().unwrap_or_default());
+            let u64at = |o: u64| u64::from_ne_bytes(h[(o - HDR) as usize..][..8].try_into().unwrap_or_default());
+            if depth > 48 || h[(N_VIS - HDR) as usize] != 1 || h[(N_OPA - HDR) as usize] < 8 {
+                continue;
+            }
+            let tf: [f32; 16] = std::array::from_fn(|i| f32at(N_TF + 4 * i as u64));
+            let m = mul(&parent, &tf);
+            let r = self.rect(&m, f32at(N_SIZE), f32at(N_SIZE + 4));
+            let info = class_info(n);
+            // Scroll layers clip their content (list rows scrolled out of view stay "visible").
+            let mut clip = clip;
+            if &*info.0 == "9ScrlLayer" {
+                if let Some([x, y, w, h]) = rd::<[f32; 4]>(n + SCRL_CLIP).filter(|c| c[2] > 1.0 && c[3] > 1.0 && c.iter().all(|v| v.is_finite())) {
+                    let mut t = ID;
+                    (t[12], t[13]) = (x, y);
+                    let c = self.rect(&t, w, h);
+                    clip = [clip[0].max(c[0]), clip[1].max(c[1]), clip[2].min(c[2]), clip[3].min(c[3])];
+                }
+            }
+            let shown = contains(&clip, center(&r));
+            // Big sprites (windows, dim layers, backgrounds) hide whatever was drawn before
+            // them; translucent overlays (gradients, glows) do not.
+            if shown && area(&r) > 0.12 * self.fw * self.fh && info.0.contains("Sprite") && !self.translucent(n) {
+                self.out.push(El { k: Kind::Cover, r, s: String::new(), node: n });
+            }
+            if let Some((k, s, r)) = self.element(n, &info, r).filter(|_| shown) {
+                self.out.push(El { k, r, s, node: n });
+            }
+            let (a, e) = (u64at(N_CHILD), u64at(N_CHILD + 8));
+            if e < a || e - a > 8 * 4096 {
+                continue;
+            }
+            // Pushed last-child first so that children pop in draw order.
+            let kids = ((e - a) / 8) as usize;
+            for i in (0..kids).rev() {
+                stack.push((p(a + 8 * i as u64), m, clip, depth + 1));
+            }
         }
     }
 }
 
+fn with_jni<T>(jni: &mut Option<touch::Jni>, f: impl FnOnce(&touch::Jni) -> Result<T, String>) -> Result<T, String> {
+    if jni.is_none() {
+        *jni = Some(touch::Jni::new()?);
+    }
+    let r = f(jni.as_ref().expect("jni"));
+    if r.is_err() {
+        *jni = None;
+    }
+    r
+}
+
+/// Walk `n` tiles in direction `d` (u/d/l/r) by holding a virtual-pad drag until the
+/// player's tile has advanced that far, stops advancing (a wall), or the map is left.
+fn walk(jni: &mut Option<touch::Jni>, d: char, n: i32) -> Result<(), String> {
+    let (dx, dy) = match d {
+        'u' => (0, -1),
+        'd' => (0, 1),
+        'l' => (-1, 0),
+        'r' => (1, 0),
+        _ => return Err(format!("bad direction {d}")),
+    };
+    let m = map::read(false).ok_or("no map")?;
+    let gl = p(p(game_base().ok_or("no game")? + DIRECTOR) + 0x110);
+    let [fw, fh]: [f32; 2] = rd(gl + 0x24).ok_or("no screen")?;
+    let from = (fw / 2.0, fh / 2.0);
+    let to = (from.0 + dx as f32 * 150.0, from.1 + dy as f32 * 150.0);
+    let start = m.player;
+    let target = (start.0 + dx * n, start.1 + dy * n);
+    let (mut last, mut since) = (start, Instant::now());
+    let t0 = Instant::now();
+    with_jni(jni, |j| {
+        j.drag_while(from, to, || {
+            let Some(m) = map::read(false) else { return false };
+            if m.player != last {
+                (last, since) = (m.player, Instant::now());
+            }
+            // The tile updates on arrival and a held pad starts the next step at once, so
+            // release on reaching the tile before the target: the last step completes.
+            let done = (m.player.0 - target.0) * dx + (m.player.1 - target.1) * dy >= -1;
+            !done && since.elapsed() < Duration::from_millis(700) && t0.elapsed() < Duration::from_secs(30)
+        })
+    })?;
+    // Let the last step finish.
+    let t1 = Instant::now();
+    while map::read(false).is_some_and(|m| m.moving) && t1.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// Moves like "u3 r5 d2" (the screen that follows shows where the player ended up).
+fn moves(jni: &mut Option<touch::Jni>, seq: &[&str]) -> String {
+    for mv in seq {
+        let mut c = mv.chars();
+        let (Some(d), n) = (c.next(), c.as_str().parse::<i32>().unwrap_or(1).clamp(1, 100)) else { continue };
+        if let Err(e) = walk(jni, d, n) {
+            return if map::read(false).is_none() { String::new() } else { format!("!{e}\n") };
+        }
+    }
+    String::new()
+}
+
+/// Walk to a map tile along the shortest path (as runs of moves); at a blocked target (an
+/// NPC, an object) end next to it. Leaving the map (an exit) ends the walk.
+fn go(jni: &mut Option<touch::Jni>, to: (i32, i32)) -> String {
+    for _ in 0..8 {
+        let Some(m) = map::read(true) else { return String::new() };
+        let Some(path) = m.path(to) else { return format!("!no path from {},{} to {},{}\n", m.player.0, m.player.1, to.0, to.1) };
+        if path.is_empty() {
+            return String::new();
+        }
+        let runs = map::runs(m.player, &path);
+        let r = moves(jni, &runs.iter().map(String::as_str).collect::<Vec<_>>());
+        match map::read(false) {
+            None => return String::new(),
+            Some(n) if n.id != m.id => return String::new(), // through an exit
+            Some(n) if n.player == m.player => return if r.starts_with('!') { r } else { format!("!stuck at {},{}\n", n.player.0, n.player.1) },
+            Some(_) => {}
+        }
+    }
+    String::new()
+}
+
 /// Load address of libgame.so (cached once found).
-fn game_base() -> Option<u64> {
+pub(crate) fn game_base() -> Option<u64> {
     static BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let b = BASE.load(std::sync::atomic::Ordering::Relaxed);
     if b != 0 {
@@ -365,13 +471,13 @@ fn game_base() -> Option<u64> {
     Some(b)
 }
 
-/// One screen snapshot: scene name, then "id x y label" per item, top-to-bottom.
-fn snapshot(raw: bool) -> String {
-    let Some(base) = game_base() else { return "!nogame\n".into() };
+/// Walk the running scene: its class name and the walk state (raw elements).
+fn scan(raw: bool) -> Result<(String, Ctx), &'static str> {
+    let base = game_base().ok_or("nogame")?;
     let dir = p(base + DIRECTOR);
     let (gl, scene) = (p(dir + 0x110), p(dir + 0x160));
     if gl == 0 || scene == 0 {
-        return "!loading\n".into();
+        return Err("loading");
     }
     let f: [f32; 2] = rd(gl + 0x24).unwrap_or([0.0; 2]);
     let mut cx = Ctx { raw, scale: rd(gl + 0x60).unwrap_or(1.0), vp: [0.0; 16], fw: f[0], fh: f[1], vpr: rd(gl + 0x34).unwrap_or([0.0; 4]), texcache: p(dir + 0x118), rescanned: false, out: Vec::new(), owned: Vec::new() };
@@ -384,9 +490,18 @@ fn snapshot(raw: bool) -> String {
         }
         a += 8;
     }
-    cx.walk(scene, &ID, [f32::MIN, f32::MIN, f32::MAX, f32::MAX], 0);
+    cx.walk(scene);
     let owned = std::mem::take(&mut cx.owned);
     cx.out.retain(|e| !owned.contains(&e.node));
+    Ok((class(scene).to_string(), cx))
+}
+
+/// One screen snapshot: scene name, then "id x y label" per item, top-to-bottom.
+fn snapshot(raw: bool) -> String {
+    let (scene, mut cx) = match scan(raw) {
+        Ok(s) => s,
+        Err(e) => return format!("!{e}\n"),
+    };
     // Bitmap-font text is one sprite per glyph: join each parent's glyphs left to right.
     let mut out: Vec<El> = Vec::new();
     let mut run: Vec<El> = Vec::new();
@@ -414,7 +529,7 @@ fn snapshot(raw: bool) -> String {
     flush(&mut run, &mut out);
     cx.out = out;
     if raw { return cx.out.iter().map(|e| format!("{} {:?} {:x} {}\n", e.k as u8, e.r.map(|v| v as i32), p(e.node + N_PARENT), e.s)).collect(); }
-    format(&class(scene), cx.fw, cx.fh, cx.out)
+    format(&scene, cx.fw, cx.fh, cx.out)
 }
 
 fn center(r: &[f32; 4]) -> (f32, f32) {
@@ -432,7 +547,7 @@ fn union(a: &mut [f32; 4], b: &[f32; 4]) {
 
 /// Frames that only decorate (plates, frames, portraits' stands) never label anything.
 fn decorative(name: &str) -> bool {
-    ["plate", "frame", "bg", "base", "line", "small"].iter().any(|d| name.ends_with(d)) || ["charastand", "nameplate", "shadow"].iter().any(|d| name.contains(d))
+    name.split('_').any(|t| matches!(t, "plate" | "frame" | "bg" | "base" | "line" | "small" | "shadow" | "glow" | "charastand" | "nameplate" | "resistbg"))
 }
 
 /// State words in a panel's frame name ("quest_missionplate_clear" -> "+clear").
@@ -441,16 +556,17 @@ fn state(name: &str) -> String {
     name.split('_').filter(|t| words.contains(t)).map(|t| format!(" +{t}")).collect()
 }
 
-/// One output line: tap rect, labels (rect, text), disabled flag.
-struct Item<'a> { r: [f32; 4], labels: Vec<(&'a [f32; 4], &'a str)>, off: bool, pics: bool, talk: bool, state: String }
+/// One output line: tap rect, the elements labeling it, disabled flag.
+struct Item<'a> { r: [f32; 4], labels: Vec<&'a El>, off: bool, pics: bool, talk: bool, state: String }
 
 impl Item<'_> {
     /// Labels in reading order, space separated.
     fn text(&self) -> String {
         let mut l = self.labels.clone();
-        l.sort_by_key(|(r, _)| (((r[1] + r[3]) / 48.0) as i32, r[0] as i32));
+        // Reading order; queued battle commands ("cmd=attack") go last so the name leads.
+        l.sort_by_key(|e| (e.s.starts_with("cmd="), ((e.r[1] + e.r[3]) / 48.0) as i32, e.r[0] as i32));
         let mut s = String::new();
-        for (_, t) in l.iter().copied().chain(std::iter::once((&[0.0; 4], self.state.trim()))).filter(|x| !x.1.is_empty()) {
+        for t in l.iter().map(|e| e.s.as_str()).chain(std::iter::once(self.state.trim())).filter(|t| !t.is_empty()) {
             if !s.is_empty() && !s.ends_with('/') {
                 s.push(' ');
             }
@@ -488,16 +604,21 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>) -> String {
     items.sort_by_key(|e| match e.k { Kind::Img | Kind::Pic => 1, Kind::Anon => 2, _ => 0 });
     for e in items {
         let c = center(&e.r);
-        // Images never name panels; texts prefer the smallest enclosing button or panel.
+        // Images never name panels; texts go to an enclosing dialog window, else to the
+        // smallest enclosing button or panel.
         let n = if matches!(e.k, Kind::Img | Kind::Pic | Kind::Anon) { panels } else { buttons.len() };
-        let best = (0..n).filter(|&i| contains(&buttons[i].r, c)).min_by(|&a, &b| area(&buttons[a].r).total_cmp(&area(&buttons[b].r)));
+        let rank = |i: usize| (!buttons[i].talk, area(&buttons[i].r));
+        let best = (0..n).filter(|&i| contains(&buttons[i].r, c)).min_by(|&a, &b| rank(a).partial_cmp(&rank(b)).unwrap_or(std::cmp::Ordering::Equal));
         match best {
             Some(i) => {
                 let b = &mut buttons[i];
                 let pic = matches!(e.k, Kind::Img | Kind::Pic | Kind::Anon);
-                if !(pic && !b.labels.is_empty()) && (e.k == Kind::Text || !b.labels.iter().any(|l| l.1 == e.s)) {
+                let dist = |x: &El| (center(&x.r).0 - center(&b.r).0).hypot(center(&x.r).1 - center(&b.r).1);
+                if pic && b.pics && b.labels.len() == 1 && dist(e) < dist(b.labels[0]) {
+                    b.labels[0] = e; // a button named by a picture takes the one nearest its center
+                } else if !(pic && !b.labels.is_empty()) && (e.k == Kind::Text || !b.labels.iter().any(|l| l.s == e.s)) {
                     b.pics = pic;
-                    b.labels.push((&e.r, &e.s));
+                    b.labels.push(e);
                 }
             }
             // Decorative frames never label anything.
@@ -508,14 +629,27 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>) -> String {
     // Unlabeled buttons: keep enabled ones not overlapping a labeled button, shown as "?".
     // Empty panels are just decoration.
     // A button named only by an image yields to a texted panel over it (skill cells).
-    let named: Vec<[f32; 4]> = buttons.iter().filter(|b| !b.labels.is_empty()).map(|b| b.r).collect();
-    let texted: Vec<[f32; 4]> = buttons.iter().filter(|b| !b.labels.is_empty() && !b.pics).map(|b| b.r).collect();
+    let named: Vec<(usize, [f32; 4])> = buttons.iter().enumerate().filter(|b| !b.1.labels.is_empty()).map(|(i, b)| (i, b.r)).collect();
+    let texted: Vec<(usize, [f32; 4])> = buttons.iter().enumerate().filter(|b| !b.1.labels.is_empty() && !b.1.pics).map(|(i, b)| (i, b.r)).collect();
     let mut i = 0;
     buttons.retain(|b| {
+        let over = |rs: &[(usize, [f32; 4])]| rs.iter().any(|(j, r)| *j != i && contains(r, center(&b.r)));
+        let keep = if b.labels.is_empty() { i < panels && !b.off && !over(&named) } else { !b.pics || !over(&texted) };
         i += 1;
-        let over = |rs: &[[f32; 4]]| rs.iter().any(|r| *r != b.r && contains(r, center(&b.r)));
-        if b.labels.is_empty() { i <= panels && !b.off && !over(&named) } else { !b.pics || !over(&texted) }
+        keep
     });
+    // One touch area holding several side-by-side captions is a tab bar: one item per tab.
+    let mut split = Vec::new();
+    buttons.retain(|b| {
+        let mut l = b.labels.clone();
+        l.sort_by(|a, b| a.r[0].total_cmp(&b.r[0]));
+        let tabs = l.len() > 1 && l.iter().all(|e| e.k == Kind::Cap) && l.windows(2).all(|w| w[1].r[0] >= w[0].r[2] - 0.3 * (w[0].r[2] - w[0].r[0]));
+        if tabs {
+            split.extend(l.into_iter().map(|e| Item { r: e.r, labels: vec![e], off: b.off, pics: false, talk: false, state: String::new() }));
+        }
+        !tabs
+    });
+    buttons.extend(split);
     // Loose items on one visual row read as one line ("hp 24500"), unless all are captions
     // (tabs) or one is a picture. Plain images only survive as labels of a text row
     // ("energy 0").
@@ -527,18 +661,18 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>) -> String {
         let near = rows.iter_mut().rev().take(8).find(|(row, has_text)| {
             let overlap = e.r[3].min(row.r[3]) - e.r[1].max(row.r[1]);
             let gap = (e.r[0] - row.r[2]).max(row.r[0] - e.r[2]);
-            (text || *has_text) && !pic && !row.labels[0].1.starts_with('[') && overlap > 0.4 * (e.r[3] - e.r[1]).min(row.r[3] - row.r[1]) && gap < 180.0
+            (text || *has_text) && !pic && !row.labels[0].s.starts_with('[') && overlap > 0.4 * (e.r[3] - e.r[1]).min(row.r[3] - row.r[1]) && gap < 180.0
         });
         match near {
             Some((row, has_text)) => {
-                row.labels.push((&e.r, &e.s));
+                row.labels.push(e);
                 union(&mut row.r, &e.r);
                 *has_text |= text;
             }
-            None => rows.push((Item { r: e.r, labels: vec![(&e.r, &e.s)], off: false, pics: false, talk: false, state: String::new() }, text)),
+            None => rows.push((Item { r: e.r, labels: vec![e], off: false, pics: false, talk: false, state: String::new() }, text)),
         }
     }
-    let plain = |row: &Item| row.labels.iter().all(|l| vis.iter().any(|e| e.k == Kind::Img && !e.s.starts_with('[') && std::ptr::eq(&e.r, l.0)));
+    let plain = |row: &Item| row.labels.iter().all(|e| e.k == Kind::Img && !e.s.starts_with('['));
     buttons.extend(rows.into_iter().filter(|r| r.1 || !plain(&r.0)).map(|r| r.0));
     let key = |r: &[f32; 4]| ((center(r).1 / 24.0) as i32, center(r).0 as i32);
     buttons.sort_by_key(|b| key(&b.r));
@@ -577,6 +711,9 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
     while last == mark && t0.elapsed() < Duration::from_millis(react) {
         last = timed();
     }
+    // A new scene keeps showing the old layers while it loads: give it longer to settle.
+    let scene = |s: &str| s.split(' ').next().unwrap_or("").to_string();
+    let settle = if !mark.is_empty() && scene(&mark) != scene(&last) { settle.max(1500) } else { settle };
     let mut since = Instant::now();
     while since.elapsed() < Duration::from_millis(settle) && t0.elapsed() < Duration::from_millis(max) {
         let s = timed();
@@ -585,6 +722,17 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
         }
     }
     last
+}
+
+/// On an exploration map, add where the player is and what is near (kept out of the
+/// settle comparison, since NPCs wander).
+fn with_map(mut s: String) -> String {
+    if s.starts_with("MapScene") {
+        if let Some(m) = map::read(false) {
+            s += &format!("{}\n", m.summary());
+        }
+    }
+    s
 }
 
 /// Gesture through the cocos view; the JNI handles are (re)made on first use or failure.
@@ -613,6 +761,9 @@ fn handle(cmd: &str, jni: &mut Option<touch::Jni>) -> String {
     match (name, &n[..]) {
         ("v", _) => VERSION.into(),
         ("r", _) => snapshot(true),
+        ("map", n) => map::read(true).map_or("!no map\n".into(), |m| m.ascii(n.first().map_or(10, |r| (*r as i32).clamp(2, 40)))),
+        ("g", [x, y]) => go(jni, (*x as i32, *y as i32)),
+        ("mv", _) => moves(jni, &cmd.split_whitespace().skip(1).collect::<Vec<_>>()),
         ("u", _) => data::unit(cmd[1..].trim()),
         // Tap / hold at a surface point, swipe between two.
         ("t", [x, y]) => gesture(jni, (*x, *y), (*x, *y), 60),
@@ -631,7 +782,7 @@ fn handle(cmd: &str, jni: &mut Option<touch::Jni>) -> String {
         }
         ("d", n) => {
             let ms = |i: usize| n.get(i).map_or(0, |v| *v as u64);
-            stable(ms(0), ms(1), ms(2))
+            with_map(stable(ms(0), ms(1), ms(2)))
         }
         _ => format!("!bad command: {cmd}\n"),
     }
@@ -650,6 +801,11 @@ fn serve(port: u16) {
             continue;
         }
         if line.trim() == "q" {
+            // Leave as little behind as possible: a replaced agent stays mapped.
+            drop(jni.take());
+            data::clear();
+            *TEXTURES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *CLASSES.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let _ = (&s).write_all(b"bye\n");
             return;
         }
@@ -658,12 +814,13 @@ fn serve(port: u16) {
             // A panic must never unwind into (or abort) the game process.
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(cmd, &mut jni)));
             let r = r.unwrap_or_else(|_| format!("!agent error: {}\n", PANIC.lock().unwrap_or_else(|e| e.into_inner())));
-            // After a failed step, skip the rest; a failed gesture also reports the screen.
+            // After a failed step, skip the rest; a failed gesture or walk also reports the
+            // screen.
             let failed = r.starts_with('!');
             out += &r;
             if failed {
-                if cmd.starts_with("t ") || cmd.starts_with("s ") {
-                    out += &snapshot(false);
+                if ["t ", "s ", "mv ", "g "].iter().any(|c| cmd.starts_with(c)) {
+                    out += &with_map(snapshot(false));
                 }
                 break;
             }
@@ -680,7 +837,7 @@ pub unsafe extern "C" fn Agent_OnAttach(vm: *mut jni_sys::JavaVM, opt: *const st
     touch::init(vm);
     let port = (!opt.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(opt) }.to_str().ok()?.parse().ok()).flatten();
     std::panic::set_hook(Box::new(|i| *PANIC.lock().unwrap_or_else(|e| e.into_inner()) = i.to_string()));
-    let _ = std::thread::Builder::new().name("ffbe-agent".into()).spawn(move || serve(port.unwrap_or(47123)));
+    let _ = std::thread::Builder::new().name("ffbe-agent".into()).stack_size(8 << 20).spawn(move || serve(port.unwrap_or(47123)));
     0
 }
 
@@ -694,6 +851,9 @@ mod tests {
         assert_eq!(classify("footer_btn_home_off").1, "home");
         assert_eq!(classify("sq_label_quest2").1, "quest");
         assert_eq!(classify("battle_com_auto_btn").1, "auto");
+        assert_eq!(classify("event_skipbutton").1, "skip");
+        assert_eq!(classify("battle_com_mini_defense").1, "cmd=defense");
+        assert!(!classify("battle_com_mini_baloon_jump").1.starts_with("cmd="));
         assert!(classify("footer_btn_bg").0 == Kind::Img);
     }
 
@@ -718,6 +878,25 @@ mod tests {
             ],
         );
         assert_eq!(out, "TestScene 900 1600\n0 100 50 close\n1 390 515 hp 24500\n");
+    }
+
+    #[test]
+    fn tab_bars_split_and_panel_commands_go_last() {
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let out = format(
+            "1S",
+            900.0,
+            1600.0,
+            vec![
+                el(Kind::Touch, [0.0, 0.0, 600.0, 100.0], ""),
+                el(Kind::Cap, [0.0, 10.0, 200.0, 90.0], "quest"),
+                el(Kind::Cap, [200.0, 10.0, 400.0, 90.0], "episode"),
+                el(Kind::Touch, [0.0, 300.0, 400.0, 400.0], ""),
+                el(Kind::Cap, [0.0, 300.0, 50.0, 330.0], "cmd=attack"),
+                el(Kind::Text, [60.0, 320.0, 200.0, 350.0], "Rain"),
+            ],
+        );
+        assert_eq!(out, "S 900 1600\n0 100 50 quest\n1 300 50 episode\n2 200 350 Rain cmd=attack\n");
     }
 
     #[test]
