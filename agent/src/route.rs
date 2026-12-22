@@ -435,8 +435,9 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
         } else if let Some([w, h]) = crate::frame_size().filter(|_| scene.starts_with("Result")) {
             // The results of a quest: several pages of one scene, some without a button.
             item(&UP).unwrap_or((0.5 * w, 0.8 * h))
-        } else if waits < 4 && item(&UP).is_none() {
-            // The way out may still have to appear, like "Next" after a summon.
+        } else if waits < if scene == "HomeScene" { 12 } else { 4 } && item(&UP).is_none() {
+            // The way out may still have to appear, like "Next" after a summon, or all of Home
+            // after the start of the game.
             waits += 1;
             screen = crate::stable(500, 3000, 0);
             continue;

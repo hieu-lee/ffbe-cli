@@ -61,7 +61,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  raw          debug node dump
  pull DEV LOCAL  copy a file from the game's /data/data/ directory out (to refresh tables)
 T = id from the last printed screen | x,y | label text (case-insensitive; exact, then
-    prefix, then substring), looked up on the live screen after earlier steps settle
+    prefix, then substring), looked up on the live screen after earlier steps settle;
+    in a list type whole words: a part of a word is slow, it searches the whole list first
 -c  show item centers (x y); the screen counts as 900 wide at any size
 ```
 
@@ -91,10 +92,13 @@ Steps run in order:
   so on the screen above `ffbe t 3 t 4 t 5` sends three units in one call.
 - A text target first runs and settles the earlier steps, then searches the live screen.
   Items scrolled out of a map or list are found and scrolled to. If the text is not there,
-  it waits a few seconds more, or up to a minute while a loading screen shows. For example,
+  it searches the list, or on a page without one waits a few seconds more, or up to a minute
+  while a loading screen shows. For example,
   `ffbe t menu t Items` works.
 - Exact matches win, then prefixes, then substrings (plain labels before `[pictures]`). If a
-  name is on screen twice, use the id (`t 4`) or a longer text (`t "Rain LB"`).
+  name is on screen twice, use the id (`t 4`) or a longer text (`t "Rain LB"`). In a list,
+  type whole words: `Cura` does not take `Curada` before the whole list has been searched,
+  which can take a minute or more in a long one.
 - A screen without buttons, such as a result page, continues with a tap anywhere
   (`t 450,800`).
 

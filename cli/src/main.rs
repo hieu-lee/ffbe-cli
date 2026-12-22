@@ -45,7 +45,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               exits/goals/spots that are not the target (use mv to cross one)
  raw          debug node dump         pull DEV LOCAL  copy a game data file out
 T = id from the last printed screen | x,y | label text (case-insensitive; exact, then
-    prefix, then substring), looked up on the live screen after earlier steps settle
+    prefix, then substring), looked up on the live screen after earlier steps settle;
+    in a list type whole words: a part of a word is slow, it searches the whole list first
 -c  show item centers (x y); the screen counts as 900 wide at any size
 Output: scene, then 'id label' top-to-bottom; '~' disabled, '»' dialog, '?x,y' unlabeled
 button, [name] picture/sprite, LBn% limit gauge, +word panel state.";
@@ -250,12 +251,22 @@ fn frame(s: &str) -> Option<(f32, f32)> {
 }
 
 /// Label lookup, case-insensitive: exact match, then prefix, then substring (plain labels
-/// before [pictures]).
-fn find_label(items: &Items, t: &str) -> Option<(f32, f32)> {
+/// before [pictures]). `sure` takes whole words only: not "Curada" for "Cura", which may be
+/// further up or down.
+fn find_label(items: &Items, t: &str, sure: bool) -> Option<(f32, f32)> {
     let t = t.to_lowercase();
+    let word = |c: Option<char>| c.is_some_and(char::is_alphabetic);
     let rank = |l: &str| {
-        let l = l.to_lowercase();
-        if l == t { Some(0) } else if l.starts_with(&t) { Some(1) } else if l.contains(&t) { Some(if l.starts_with('[') { 3 } else { 2 }) } else { None }
+        let l = l.trim_start_matches(['~', '»']).to_lowercase();
+        let whole = |i: usize| !word(l[..i].chars().next_back()) && !word(l[i + t.len()..].chars().next());
+        let at = l.match_indices(&t).map(|m| m.0).find(|i| whole(*i)).or_else(|| l.find(&t).filter(|_| !sure))?;
+        Some(match at {
+            _ if l == t => 0,
+            0 if whole(0) => 1,
+            0 => 2,
+            _ if l.starts_with('[') => 4,
+            _ => 3,
+        })
     };
     items.iter().filter_map(|i| Some((rank(&i.3)?, i))).min_by_key(|x| x.0).map(|(_, i)| (i.1, i.2))
 }
@@ -409,55 +420,66 @@ impl Session {
         }
         self.refresh();
         // Not there yet? Let the screen settle and retry a few times, and wait longer while it
-        // is still loading (it shows only pictures or nothing).
+        // is still loading (it shows only pictures or nothing). A list goes on out of sight.
         let mut tries = 0;
         for _ in 0..20 {
             let items = parse_screen(&self.screen);
-            if let Some(p) = find_label(&items, t).or_else(|| self.scroll_to(t)) {
+            if let Some(p) = find_label(&items, t, true).or_else(|| self.scroll_to(t, true)) {
                 return p;
             }
+            if find_label(&items, t, false).is_some() {
+                break;
+            }
             tries += i32::from(items.iter().any(|i| !i.3.starts_with('[')));
-            if tries > 3 {
+            if tries > 3 || tries > 0 && self.lists() {
                 break;
             }
             let out = self.dev.agent("d 500 3000");
             self.accept(out);
         }
-        self.page_to(t).unwrap_or_else(|| die(&format!("no item matching '{t}'")))
+        let found = self.page_to(t).or_else(|| find_label(&parse_screen(&self.screen), t, false)).or_else(|| self.scroll_to(t, false));
+        found.unwrap_or_else(|| die(&format!("no item matching '{t}'")))
     }
     /// Scroll to an item that the game has drawn outside the screen (a stage on a map, a list
     /// row) and return its point once it is on screen.
-    fn scroll_to(&mut self, t: &str) -> Option<(f32, f32)> {
+    fn scroll_to(&mut self, t: &str, sure: bool) -> Option<(f32, f32)> {
         let mut last = None;
         loop {
-            let at = find_label(&parse_screen(&self.dev.agent("a").replace(" @", " ")), t)?;
+            let at = find_label(&parse_screen(&self.dev.agent("a").replace(" @", " ")), t, sure)?;
             if last == Some(at) {
                 return None; // the end of the map or list, or not scrollable
             }
             last = Some(at);
-            self.pan(at);
-            if let Some(p) = find_label(&parse_screen(&self.screen), t) {
+            self.scroll(&format!("pan {} {}", at.0, at.1));
+            if let Some(p) = find_label(&parse_screen(&self.screen), t, sure) {
                 return Some(p);
             }
         }
     }
-    /// Page through a list that draws only the rows near the screen, down and then up.
+    fn lists(&self) -> bool {
+        self.dev.agent("a").lines().next().unwrap_or("").ends_with(" list")
+    }
+    /// Page through a list that draws only the rows near the screen, down and then up; then
+    /// down again for a part of a word, if one was seen.
     fn page_to(&mut self, t: &str) -> Option<(f32, f32)> {
-        if !self.dev.agent("a").lines().next().unwrap_or("").ends_with(" list") {
+        if !self.lists() {
             return None;
         }
-        let (w, h) = frame(&self.screen)?;
-        // The middle of the list and what it shows at once.
-        let (mid, page) = if self.screen.starts_with("Battle") { (0.7, 0.3) } else { (0.55, 0.95) };
-        for y in [(mid + page) * h, (mid - page) * h] {
+        let mut seen = false;
+        for (sure, page) in [(true, "page 1"), (true, "page -1"), (false, "page 1")] {
+            if !sure && !seen {
+                break;
+            }
             for _ in 0..30 {
+                let items = parse_screen(&self.screen);
+                if let Some(p) = find_label(&items, t, sure) {
+                    return Some(p);
+                }
+                seen |= find_label(&items, t, false).is_some();
                 // Timers tick, so only the words count.
                 let words = |s: &str| s.replace(|c: char| c.is_ascii_digit(), "");
                 let before = words(&self.screen);
-                self.pan((w / 2.0, y));
-                if let Some(p) = find_label(&parse_screen(&self.screen), t) {
-                    return Some(p);
-                }
+                self.scroll(page);
                 if words(&self.screen) == before {
                     break;
                 }
@@ -465,9 +487,21 @@ impl Session {
         }
         None
     }
-    fn pan(&mut self, (x, y): (f32, f32)) {
-        let out = self.dev.agent(&format!("m;pan {x} {y};d 200 3000 400"));
+    fn scroll(&mut self, how: &str) {
+        let out = self.dev.agent(&format!("m;{how};d 200 3000 400"));
         self.accept(out);
+        // Portraits load as they come into view; until then their units have no name. Buttons
+        // may have none for good.
+        let mut same = 0;
+        for _ in 0..10 {
+            if same > 2 || parse_screen(&self.screen).iter().filter(|i| i.3 == "?").count() < 3 {
+                break;
+            }
+            let before = self.screen.clone();
+            let out = self.dev.agent("d 300 1500");
+            self.accept(out);
+            same += i32::from(self.screen == before);
+        }
     }
     fn push(&mut self, st: Step) {
         self.queue.push(st);
@@ -594,7 +628,7 @@ fn main() {
                     let shows = |scene: &str| s.screen.starts_with(scene);
                     let aside = frame(&s.screen).map(|(w, h)| (0.5 * w, 0.9 * h)); // a tap on a unit shows its details
                     let play = match at("Next") {
-                        _ if ["GachaEffect", "GachaVisionCardEffect", "UnitGet"].into_iter().any(shows) => aside,
+                        _ if ["GachaEffect", "GachaVisionCardEffect", "UnitGet", "UnitExClassUp"].into_iter().any(shows) => aside,
                         None if shows("GachaResult") => aside,
                         next if shows("GachaResult") && step == 0 => next,
                         _ if shows("VisionCardDetail") && step > 0 => at("[tuto_close_btn]"),
@@ -702,13 +736,19 @@ mod tests {
     #[test]
     fn labels_match_exact_then_prefix_then_substring() {
         let items = parse_screen("S 1 1\n0 1 1 [big Lasswell]\n1 2 2 Lasswell LB13% 365/400 cmd=attack\n2 3 3 rain\n3 4 4 Rain LB25%\n");
-        assert_eq!(find_label(&items, "Rain"), Some((3.0, 3.0)));
-        assert_eq!(find_label(&items, "lasswell"), Some((2.0, 2.0)));
-        assert_eq!(find_label(&items, "lb25"), Some((4.0, 4.0)));
-        assert_eq!(find_label(&items, "big"), Some((1.0, 1.0)));
+        assert_eq!(find_label(&items, "Rain", false), Some((3.0, 3.0)));
+        assert_eq!(find_label(&items, "lasswell", false), Some((2.0, 2.0)));
+        assert_eq!(find_label(&items, "lb25", false), Some((4.0, 4.0)));
+        assert_eq!(find_label(&items, "big", false), Some((1.0, 1.0)));
         let pics = parse_screen("S 1 1\n0 1 1 [big Ochu]\n1 2 2 Defeat Ochu\n");
-        assert_eq!(find_label(&pics, "ochu"), Some((2.0, 2.0)), "plain labels before pictures");
-        assert_eq!(find_label(&items, "nope"), None);
+        assert_eq!(find_label(&pics, "ochu", false), Some((2.0, 2.0)), "plain labels before pictures");
+        assert_eq!(find_label(&items, "nope", false), None);
+        let skills = parse_screen("S 1 1\n0 1 1 Curada Restore HP\n1 2 2 Cura Restore HP\n");
+        assert_eq!(find_label(&skills, "cura", false), Some((2.0, 2.0)));
+        assert_eq!((find_label(&skills, "cur", true), find_label(&skills, "cur", false)), (None, Some((1.0, 1.0))));
+        let names = parse_screen("S 1 1\n0 1 1 Boost accuracy\n1 2 2 Embracer of Freedom Sabin lv 1\n2 3 3 ~Curada\n3 4 4 ~Rain LB25%\n");
+        assert_eq!((find_label(&names, "cura", true), find_label(&names, "sabin", true)), (None, Some((2.0, 2.0))));
+        assert_eq!(find_label(&names, "rain lb", true), Some((4.0, 4.0)));
     }
 
     #[test]

@@ -1151,7 +1151,7 @@ fn others(found: &[Match]) -> String {
     if o.is_empty() { o } else { format!("also:\n{o}") }
 }
 
-/// `own [KIND] [NAME]`: what the save holds, one line per kind; one line per unit.
+/// `own [KIND] [NAME]`: what the save holds, one line per kind; for units one per level and gear.
 pub fn own(q: &str) -> String {
     own_in(&package_dir(), q)
 }
@@ -1183,6 +1183,8 @@ fn owned(db: &Db, save: &str, only: Option<&str>, want: &str) -> String {
     // A worn thing without a row of its own has no level.
     let entry = |of: &HashMap<String, (String, String)>, key: &str, id: &str| of.get(key).cloned().unwrap_or((id.into(), String::new()));
     let mut worn: HashMap<(&str, (String, String)), i64> = HashMap::new();
+    // Equal units share a line.
+    let mut units: Vec<(String, u32)> = Vec::new();
     for u in members(part(save, "roster")) {
         let id = get(u, "master_id");
         let mut parts: Vec<String> = Vec::new();
@@ -1220,9 +1222,14 @@ fn owned(db: &Db, save: &str, only: Option<&str>, want: &str) -> String {
             let _ = write!(l, "; {}", parts.join("; "));
         }
         if shown("unit") && matches(&l) {
-            o.push_str(&l);
-            o.push('\n');
+            match units.iter_mut().find(|x| x.0 == l) {
+                Some(x) => x.1 += 1,
+                None => units.push((l, 1)),
+            }
         }
+    }
+    for (l, n) in units {
+        let _ = writeln!(o, "{l}{}", if n > 1 { format!(" x{n}") } else { String::new() });
     }
     let active = part(part(save, "party"), "active_deck").trim_matches('"');
     worn.extend(ids(part(part(save, "beast_decks"), active)).into_iter().map(|e| (("esper", entry(&espers, &e, &e)), 1)));
@@ -1505,6 +1512,8 @@ pub mod tests {
         g.write("data/static/text_decoded/F_TEXT_ITEM_NAME.ndjson", "{\"key\":\"MST_ITEM_NAME_202000100\",\"v\":[\"Magic Orb\"]}\n");
         assert_eq!(own_in(&g, "magic orb"), "item: 202000100 Magic Orb x7\n", "a name that starts with a kind");
         assert_eq!(own_in(&g, "elixir"), "!nothing owned matches\n");
+        g.write("state/campaign.json", r#"{"roster":[{"master_id":"100000202","level":1,"lb_level":1},{"master_id":"100000202","level":6,"lb_level":1},{"master_id":"100000202","level":1,"lb_level":1}]}"#);
+        assert_eq!(own_in(&g, "unit"), "100000202 unit Lasswell 2* L1 LB1 x2\n100000202 unit Lasswell 2* L6 LB1\n");
     }
 
     #[test]
