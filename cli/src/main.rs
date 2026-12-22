@@ -15,16 +15,17 @@ const SETTLE: &str = "d 600 6000 3000";
 const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  s            screen (default)        t T          tap
  h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms; D = u|d|l|r[px] (400) or T
+ x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22
  k KEY        key (back|home|menu|enter|N)       w ms         wait
  n            skip cutscenes / tap through dialog ('»' items) until none is left
  u NAME|ID    unit info (ID = unit master id, as `u` prints it): best match's stats,
               LB, abilities, plus other matches ('also:'); takes the rest of the line
- start        launch the game, or unstick a hung one (screen off/on)
+ start        launch the game, or unstick a hung one (screen off/on; relaunch if windowed)
  map [R]      exploration map around you, radius R tiles (default 10; no screen, last)
  mv u3 r5 .. walk tiles on a map: up/down/left/right N (stops early at walls)
  go X,Y       walk to map tile X,Y by the shortest path; a blocked target (NPC, object):
-              stop next to it, else within 2 tiles; avoids exits/spots that are not the
-              target (use mv to cross one)
+              stop next to it (else within 2 tiles) and tap it to talk/open; avoids
+              exits/spots that are not the target (use mv to cross one)
  raw          debug node dump         pull DEV LOCAL  copy a game data file out
 T = id from the last printed screen | x,y | label text (case-insensitive; exact, then
     prefix, then substring), looked up on the live screen after earlier steps settle
@@ -93,6 +94,7 @@ impl Dev {
             let v: Vec<&str> = c.split(' ').collect();
             match (v[0], v.len()) {
                 ("t", 4) | ("s", 6) => v.last()?.parse::<f32>().ok(),
+                ("x", _) => Some(v.iter().skip(3).step_by(3).filter_map(|f| f.parse().ok()).fold(0.0, f32::max) * 50.0 + 20000.0), // may stand still for a cut-in
                 ("g", 3) => Some(120000.0), // a long walk
                 ("mv", n) => Some(30000.0 * (n - 1) as f32),
                 _ => None,
@@ -163,30 +165,35 @@ impl Dev {
 
     /// Launch the game, or cycle the screen off/on when it already runs so that it gets a
     /// fresh pause/resume (a cold start often misses its resume signal and hangs on a black
-    /// screen). A freeform desktop window (BlueStacks Desktop) is switched to fullscreen.
+    /// screen). A freeform desktop window (BlueStacks Desktop) is switched to fullscreen; the
+    /// game sizes its GL surface only once, so one that started freeform is relaunched.
     fn start(&self) {
         const CYCLE: &str = "input keyevent 26; sleep 1.5; input keyevent 26; sleep 1; input keyevent 82";
         let p = &self.pkg;
-        let cold = !self.running();
-        let launch = if cold { format!("monkey -p {p} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1") } else { CYCLE.into() };
+        let mode = format!("dumpsys activity activities 2>/dev/null | grep -m1 '{p}.*mode=' | grep -o 'mode=[a-z]*'");
+        let freeform = || self.sh(&mode).trim() == "mode=freeform";
+        if self.running() && !freeform() {
+            self.sh(CYCLE);
+            // BlueStacks may still have been opening its window for the game.
+            if !freeform() {
+                return;
+            }
+        }
         self.sh(&format!(
-            "{launch}; for i in $(seq 50); do m=$(dumpsys activity activities | grep -m1 '{p}.*mode=' | grep -o 'mode=[a-z]*'); \
+            "am force-stop {p}; monkey -p {p} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; for i in $(seq 50); do m=$({mode}); \
              [ \"$m\" = mode=fullscreen ] && break; case \"$(dumpsys window | grep mCurrentFocus)\" in *{p}*) \
              [ \"$m\" = mode=freeform ] && input keycombination KEYCODE_META_LEFT KEYCODE_CTRL_LEFT KEYCODE_DPAD_UP;; esac; sleep 0.2; done"
         ));
-        if cold {
-            self.attach();
-            for _ in 0..90 {
-                if !self.agent("d").starts_with('!') {
-                    break;
-                }
-                Dev::wait_ms(500);
+        self.attach();
+        for _ in 0..90 {
+            if !self.agent("d").starts_with('!') {
+                break;
             }
-            Dev::wait_ms(3000);
-            self.sh(CYCLE);
+            Dev::wait_ms(500);
         }
+        Dev::wait_ms(3000);
+        self.sh(CYCLE);
     }
-
 }
 
 /// Screen items: (id, x, y, label).
@@ -222,6 +229,12 @@ fn find_label(items: &Items, t: &str) -> Option<(f32, f32)> {
 /// A map move token: a direction letter and a tile count ("u3", "r12").
 fn is_move(m: &str) -> bool {
     m.len() > 1 && m.starts_with(['u', 'd', 'l', 'r']) && m[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+/// Timed tap "T@F" -> target and game frame.
+fn timed(s: &str) -> Option<(&str, u32)> {
+    let (t, f) = s.rsplit_once('@')?;
+    Some((t, f.parse().ok().filter(|_| !t.is_empty())?))
 }
 
 /// Swipe direction "u", "d300", ... -> end point; anything else is a target.
@@ -349,14 +362,22 @@ impl Session {
             return self.printed.iter().find(|i| i.0 == id).map(|i| (i.1, i.2)).unwrap_or_else(|| die(&format!("no id {id} on last screen")));
         }
         self.refresh();
-        // Not there yet? The screen may still be loading: let it settle once and retry.
-        find_label(&parse_screen(&self.screen), t)
-            .or_else(|| {
-                let out = self.dev.agent("d 500 4000");
-                self.accept(out);
-                find_label(&parse_screen(&self.screen), t)
-            })
-            .unwrap_or_else(|| die(&format!("no item matching '{t}'")))
+        // Not there yet? Let the screen settle and retry a few times, and wait longer while it
+        // is still loading (it shows only pictures or nothing).
+        let mut tries = 0;
+        for _ in 0..20 {
+            let items = parse_screen(&self.screen);
+            if let Some(p) = find_label(&items, t) {
+                return p;
+            }
+            tries += i32::from(items.iter().any(|i| !i.3.starts_with('[')));
+            if tries > 3 {
+                break;
+            }
+            let out = self.dev.agent("d 500 3000");
+            self.accept(out);
+        }
+        find_label(&parse_screen(&self.screen), t).unwrap_or_else(|| die(&format!("no item matching '{t}'")))
     }
     fn push(&mut self, st: Step) {
         self.queue.push(st);
@@ -502,6 +523,18 @@ fn main() {
                 let (x, y) = s.target(need(cmd, a.next()));
                 s.push(Step::Agent(format!("t {x} {y}")));
             }
+            "x" => {
+                let mut taps = String::new();
+                while let Some((t, f)) = a.peek().and_then(|m| timed(m)) {
+                    a.next();
+                    let (x, y) = s.target(t);
+                    let _ = write!(taps, " {x} {y} {f}");
+                }
+                if taps.is_empty() {
+                    die("x: T@FRAME expected, for example x 3@0 4@22");
+                }
+                s.push(Step::Agent(format!("x{taps}")));
+            }
             "h" => {
                 let (x, y) = s.target(need(cmd, a.next()));
                 let ms = opt_ms(&mut a, 800.0);
@@ -535,14 +568,21 @@ mod tests {
 
     #[test]
     fn labels_match_exact_then_prefix_then_substring() {
-        let items = parse_screen("S 1 1\n0 1 1 [ally Lasswell]\n1 2 2 Lasswell LB13% 365/400 cmd=attack\n2 3 3 rain\n3 4 4 Rain LB25%\n");
+        let items = parse_screen("S 1 1\n0 1 1 [big Lasswell]\n1 2 2 Lasswell LB13% 365/400 cmd=attack\n2 3 3 rain\n3 4 4 Rain LB25%\n");
         assert_eq!(find_label(&items, "Rain"), Some((3.0, 3.0)));
         assert_eq!(find_label(&items, "lasswell"), Some((2.0, 2.0)));
         assert_eq!(find_label(&items, "lb25"), Some((4.0, 4.0)));
-        assert_eq!(find_label(&items, "ally"), Some((1.0, 1.0)));
-        let pics = parse_screen("S 1 1\n0 1 1 [foe Ochu]\n1 2 2 Defeat Ochu\n");
+        assert_eq!(find_label(&items, "big"), Some((1.0, 1.0)));
+        let pics = parse_screen("S 1 1\n0 1 1 [big Ochu]\n1 2 2 Defeat Ochu\n");
         assert_eq!(find_label(&pics, "ochu"), Some((2.0, 2.0)), "plain labels before pictures");
         assert_eq!(find_label(&items, "nope"), None);
+    }
+
+    #[test]
+    fn timed_taps_split_at_the_last_at_sign() {
+        assert_eq!(timed("Rain LB@367"), Some(("Rain LB", 367)));
+        assert_eq!(timed("@5"), None);
+        assert_eq!(timed("Rain@"), None);
     }
 
     #[test]
@@ -589,6 +629,7 @@ mod tests {
         assert!(Dev::nc("t 1 2").contains("timeout 30 "));
         assert!(Dev::nc("t 1 2 5000;s 1 2 3 4 2000").contains("timeout 37 "));
         assert!(Dev::nc("mv u3 r5").contains("timeout 90 "));
+        assert!(Dev::nc("x 1 2 400 3 4 0").contains("timeout 70 "));
         assert!(Dev::nc("g 3 4").contains("timeout 150 "));
     }
 

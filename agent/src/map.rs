@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 const MAP_MANAGER: u64 = 0x3a6ebf0; // MapManager::shared() instance
 const MM_DATA: u64 = 0x2540; // MapData*
 const MM_PLAYER: u64 = 0x2720; // MapCharacter*
-const TILE: f32 = 58.0; // map pixels per tile
+pub const TILE: f32 = 58.0; // map pixels per tile
 
 pub struct Map {
     /// Identity of the loaded map (its MapData object); changes when an exit is taken.
@@ -78,7 +78,11 @@ pub fn read(grid: bool) -> Option<Map> {
         if rd::<u8>(e + 0xf4) != Some(1) || (x == 0.0 && y == 0.0) {
             continue; // disabled, or not placed on the map
         }
-        events.push((k, (x / TILE) as i32, (y / TILE) as i32, rd::<u8>(e + 0x7c) == Some(1)));
+        // The tile is under the center of the collision box (offset from the sprite's
+        // position; NPC sprites are drawn off their tile).
+        let [ox, oy, cw, ch]: [i32; 4] = rd(e + 0xe0).unwrap_or([0, 0, TILE as i32, TILE as i32]);
+        let tile = |v: f32, o: i32, s: i32| ((v + o as f32 + s as f32 / 2.0) / TILE).floor() as i32;
+        events.push((k, tile(x, ox, cw), tile(y, oy, ch), rd::<u8>(e + 0x7c) == Some(1)));
     }
     Some(Map { id: data, w, h, blocked, player: (pos[0] as i32, pos[1] as i32), moving: rd::<u8>(pl + 0x3c).is_some_and(|b| b & 2 != 0), events })
 }
@@ -93,21 +97,25 @@ impl Map {
         !self.wall(x, y) && !self.events.iter().any(|e| (e.1, e.2) == (x, y) && (e.3 || matches!(e.0, "exit" | "spot")))
     }
 
-    /// One line for the screen: size, player tile and the nearest events.
+    /// One line for the screen: size, player tile and the nearest (listed) events.
     pub fn summary(&self) -> String {
         let (px, py) = self.player;
         let mut ev: Vec<_> = self.events.iter().collect();
         ev.sort_by_key(|e| (e.1 - px).abs() + (e.2 - py).abs());
         let near: Vec<String> = ev.iter().take(10).map(|e| format!("{} {},{}", e.0, e.1, e.2)).collect();
+        if near.is_empty() {
+            return format!("map {}x{} at {px},{py}", self.w, self.h);
+        }
         format!("map {}x{} at {px},{py}: {}", self.w, self.h, near.join("; "))
     }
 
     /// ASCII window around the player: '@' you, '#' blocked, '.' walkable, letters events.
     pub fn ascii(&self, r: i32) -> String {
         let (px, py) = self.player;
-        let mut o = format!("map {}x{} rows {}..{} cols {}..{} (@ you, n npc, x exit, o obj, s spot)\n", self.w, self.h, py - r, py + r, px - r, px + r);
-        for y in py - r..=py + r {
-            for x in px - r..=px + r {
+        let (x0, x1, y0, y1) = ((px - r).max(0), (px + r).min(self.w - 1), (py - r).max(0), (py + r).min(self.h - 1));
+        let mut o = format!("map {}x{} rows {y0}..{y1} cols {x0}..{x1} (@ you, n npc, x exit, o obj, s spot)\n", self.w, self.h);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
                 let ev = self.events.iter().find(|e| (e.1, e.2) == (x, y)).map(|e| e.0.chars().next().unwrap_or('?'));
                 let c = if (x, y) == (px, py) {
                     '@'
@@ -215,7 +223,7 @@ mod tests {
     #[test]
     fn ascii_marks_player_events_and_edges() {
         let m = map(&["...", ".#.", "..."], (0, 0), vec![("exit", 2, 2, false), ("npc", 2, 0, true)]);
-        assert_eq!(m.ascii(1), "map 3x3 rows -1..1 cols -1..1 (@ you, n npc, x exit, o obj, s spot)\n###\n#@.\n#.#\n");
+        assert_eq!(m.ascii(1), "map 3x3 rows 0..1 cols 0..1 (@ you, n npc, x exit, o obj, s spot)\n@.\n.#\n");
         assert_eq!(m.summary(), "map 3x3 at 0,0: npc 2,0; exit 2,2");
     }
 }

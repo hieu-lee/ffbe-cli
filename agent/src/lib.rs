@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 const VERSION: &str = match option_env!("FFBE_AGENT_VER") { Some(v) => v, None => "dev" };
 const DIRECTOR: u64 = 0x3efd320; // &Director::s_SharedDirector
+const BATTLE_STATE: u64 = 0x39f0868; // BattleState::shared() instance
 const FRAMES_TABLE: &str = include_str!("../frames.txt");
 
 // cocos2d::Node
@@ -36,8 +37,34 @@ const BTN_BASE: u64 = 0x360; // SpriteButton base sprite
 const BTN_TOUCH: u64 = 0x380; // SpriteButton's own TouchObject
 const ID: [f32; 16] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
 
+/// Address ranges this agent never reads: the ART runtime's heaps. Its concurrent
+/// compacting GC protects them with userfaultfd, and touching a page mid-compaction can
+/// stall threads until ART aborts the process. Scene data lives in the native heap.
+fn forbidden(a: u64) -> bool {
+    // Heaps grow: refresh the list every couple of seconds.
+    type Ranges = Option<(Instant, Vec<(u64, u64)>)>;
+    static RANGES: std::sync::Mutex<Ranges> = std::sync::Mutex::new(None);
+    let mut g = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(2)) {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        let mut v: Vec<(u64, u64)> = maps
+            .lines()
+            .filter(|l| l.contains("dalvik") || l.contains("[anon:art"))
+            .filter_map(|l| {
+                let (lo, hi) = l.split_whitespace().next()?.split_once('-')?;
+                Some((u64::from_str_radix(lo, 16).ok()?, u64::from_str_radix(hi, 16).ok()?))
+            })
+            .collect();
+        v.sort_unstable();
+        *g = Some((Instant::now(), v));
+    }
+    let r = &g.as_ref().expect("ranges").1;
+    let i = r.partition_point(|x| x.0 <= a);
+    i > 0 && a < r[i - 1].1
+}
+
 pub(crate) fn rd<T: Copy>(a: u64) -> Option<T> {
-    if a < 0x10000 {
+    if a < 0x10000 || forbidden(a) {
         return None;
     }
     let mut v = std::mem::MaybeUninit::<T>::uninit();
@@ -109,6 +136,17 @@ fn class(o: u64) -> std::sync::Arc<str> {
     class_info(o).0
 }
 
+/// Frames that only decorate: gradients, borders, gauge bars, lit tabs, stat-up arrows and
+/// empty party slots. (Large mission stars repeat the plate's "+clear".)
+fn decor(n: &str) -> bool {
+    const STARTS: [&str; 3] = ["battle_unit_", "battle_bg_", "common_tabNavi"];
+    const ENDS: [&str; 18] = [
+        "gradation", "DecoFrame", "frame_bottom", "_separate", "exp_gauge", "status_up_mini", "_bg_black", "tab_bg", "effect_tab_on", "spotLight", "unit_icon_on", "statusbg", "missionstar", "missionstar_frame",
+        "missionstar_silver", "unit_exp", "unit_limit_exp", "unit_magic_lv",
+    ];
+    STARTS.iter().any(|d| n.starts_with(d)) || ENDS.iter().any(|d| n.ends_with(d))
+}
+
 type Frame = ([f32; 4], &'static str);
 /// texture path -> atlas frames (x, y, w, h in texture pixels; name), from the atlases' plists.
 fn frames() -> &'static HashMap<&'static str, Vec<Frame>> {
@@ -143,7 +181,23 @@ fn classify(n: &str) -> (Kind, String) {
     if let Some(c) = n.strip_prefix("battle_com_mini_").filter(|c| !c.starts_with("baloon")) {
         return (Kind::Cap, format!("cmd={c}"));
     }
-    let cut = ["label_", "btn_", "icon_", "tab_"].iter().filter_map(|m| n.rfind(m).map(|i| i + m.len())).max();
+    // Mission stars of a quest: earned or not.
+    if n.contains("missionstar") && n.contains("mini") {
+        return (Kind::Cap, if n.contains("frame") { "☆" } else { "★" }.into());
+    }
+    const WORDS: [(&str, &str); 7] = [("unit_magic_-", "-"), ("quest_rankbonus", "till rank"), ("quest_stamina", "energy"), ("quest_wave", "battles"), ("quest_level", "difficulty"), ("text_mp", "mp"), ("unit_lvup_info", "next")];
+    // The equipment types a unit can use read as one row of words.
+    if let Some(t) = n.strip_prefix("equip_category_") {
+        return (Kind::Text, t.into());
+    }
+    if n == "unit_icon_off" {
+        return (Kind::Img, n.into());
+    }
+    if let Some((_, c)) = WORDS.iter().find(|a| a.0 == n) {
+        return (Kind::Cap, c.to_string());
+    }
+    let n = &n.replace('-', "_"); // "commonR_btnDiamondL_back-off"
+    let cut = ["label_", "btn_", "icon_", "tab_", "equip_category_"].iter().filter_map(|m| n.rfind(m).map(|i| i + m.len())).max();
     if let Some(i) = cut {
         let c = n[i..].trim_end_matches("_off").trim_end_matches("_on").trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
         if !c.is_empty() && !c.starts_with("bg") && !matches!(c, "base" | "frame" | "glow" | "shadow" | "line" | "effect" | "on" | "off") {
@@ -152,8 +206,8 @@ fn classify(n: &str) -> (Kind, String) {
     }
     let pic = ["arrow", "check", "tab"].iter().any(|k| n.contains(k));
     // "battle_com_auto_btn" -> "auto", "party_load_icon1" -> "party_load".
-    let noise = ["battle", "com", "btn", "icon", "common", "mypage", "header", "footer", "bar", "commonr", "quest", "event"];
-    let t: Vec<&str> = n.split('_').filter(|t| !noise.contains(&t.trim_end_matches(|c: char| c.is_ascii_digit()).to_ascii_lowercase().as_str())).collect();
+    let noise = ["battle", "com", "icon", "common", "mypage", "header", "footer", "bar", "commonr", "quest", "event", "txt", "off"];
+    let t: Vec<&str> = n.split('_').filter(|t| !t.starts_with("btn") && !noise.contains(&t.trim_end_matches(|c: char| c.is_ascii_digit()).to_ascii_lowercase().as_str())).collect();
     let t = t.join("_");
     let t = t.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
     // "skipbutton" -> "skip"
@@ -172,7 +226,7 @@ fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind { Text, Cap, Img, Pic, Anon, Touch, Off, Talk, Cover, Glyph }
+enum Kind { Text, Cap, Img, Pic, Anon, Touch, Off, Talk, Stage, Cover, Bar, Foe, Glyph }
 struct El { k: Kind, r: [f32; 4], s: String, node: u64 }
 
 /// Texture names kept across snapshots: texture -> (its TextureCache node, the node's key
@@ -182,7 +236,7 @@ struct El { k: Kind, r: [f32; 4], s: String, node: u64 }
 struct Textures { names: HashMap<u64, (u64, u64, String)>, absent: std::collections::HashSet<u64>, size: u64 }
 static TEXTURES: std::sync::Mutex<Option<Textures>> = std::sync::Mutex::new(None);
 
-struct Ctx { raw: bool, scale: f32, vp: [f32; 16], fw: f32, fh: f32, vpr: [f32; 4], texcache: u64, rescanned: bool, out: Vec<El>, owned: Vec<u64> }
+struct Ctx { raw: bool, scale: f32, vp: [f32; 16], fw: f32, fh: f32, vpr: [f32; 4], texcache: u64, rescanned: bool, out: Vec<El>, owned: Vec<u64>, player: Option<((f32, f32), usize)> }
 
 impl Ctx {
     /// Screen rect (frame pixels, top-left origin) of a node's content box.
@@ -253,8 +307,13 @@ impl Ctx {
         e.2.clone()
     }
 
+    /// Whether a big sprite lets what is behind it show: overlays, foes and units; and the
+    /// battle background, which has nothing behind it.
     fn translucent(&mut self, n: u64) -> bool {
         let path = self.path(n);
+        if ["monster_anime_", "unit_anime_", "battle_bg_"].iter().any(|p| path.contains(p)) {
+            return true;
+        }
         let name = frame(&path, rd(n + SPR_RECT).unwrap_or([0.0; 4])).unwrap_or(&path);
         ["gradation", "gradient", "shadow", "glow", "light", "effect", "fade"].iter().any(|k| name.contains(k))
     }
@@ -293,6 +352,8 @@ impl Ctx {
                     let pct = (r[2] - r[0]) / (rc[2] * self.scale) * 100.0;
                     Some((Kind::Text, format!("LB{}%", pct.round().min(100.0)), r))
                 }
+                Some("header_bar_roundedcorners" | "header_bar_bkgradation" | "header_bar_hamburgerbtn") => Some((Kind::Bar, String::new(), r)),
+                Some(f) if decor(f) => None,
                 Some(f) => {
                     let (k, s) = classify(f);
                     Some((k, s, r))
@@ -301,12 +362,25 @@ impl Ctx {
                 // (unit/monster sprites) only name otherwise unlabeled buttons.
                 None if !path.contains("image/ui/") && !path.starts_with("font/") => {
                     let stem = path.rsplit('/').next()?.split('.').next()?;
+                    if stem == "map_character1" {
+                        self.player = Some((center(&r), self.out.len())); // the party leader on an exploration map
+                    }
                     if stem.starts_with("map_icon") {
                         // World/area map stage: the icon is the button; its name label sits below.
-                        return Some((Kind::Touch, String::new(), [r[0], r[1], r[2], r[3] + (r[3] - r[1]) * 0.6]));
+                        return Some((Kind::Stage, String::new(), [r[0], r[1], r[2], r[3] + (r[3] - r[1]) * 0.6]));
                     }
-                    if let Some(name) = data::sprite_name(stem) {
-                        return Some((Kind::Anon, format!("[{name}]"), r));
+                    if let Some(id) = stem.strip_prefix("unit_anime_") {
+                        return Some((Kind::Anon, format!("[{}]", data::unit_name(id).as_deref().unwrap_or(stem)), r));
+                    }
+                    if let Some(id) = stem.strip_prefix("monster_anime_") {
+                        // At any size (battle() replaces it). A sprite is shared by monsters whose
+                        // ids add two digits.
+                        let name = id.parse::<i32>().ok().and_then(|id| (0..5).find_map(|n| data::monster_name(id.checked_mul(100)? + n)));
+                        return Some((Kind::Anon, format!("[{}]", name.as_deref().unwrap_or(stem)), r));
+                    }
+                    // Unit portraits read as the unit's name.
+                    if let Some(name) = stem.strip_prefix("unit_ills_").and_then(data::unit_name) {
+                        return Some((Kind::Cap, name, r));
                     }
                     let k = if area(&r) > 0.05 * self.fw * self.fh { Kind::Img } else { Kind::Anon };
                     // Map tiles and ambient effects are scenery.
@@ -356,11 +430,21 @@ impl Ctx {
             let shown = contains(&clip, center(&r));
             // Big sprites (windows, dim layers, backgrounds) hide whatever was drawn before
             // them; translucent overlays (gradients, glows) do not.
-            if shown && area(&r) > 0.12 * self.fw * self.fh && info.0.contains("Sprite") && !self.translucent(n) {
-                self.out.push(El { k: Kind::Cover, r, s: String::new(), node: n });
+            if shown && area(&r) > 0.12 * self.fw * self.fh && info.0.contains("Sprite") && !info.0.contains("Button") && !self.translucent(n) {
+                self.out.push(El { k: Kind::Cover, r: overlap(&r, &clip), s: String::new(), node: n });
             }
-            if let Some((k, s, r)) = self.element(n, &info, r).filter(|_| shown) {
-                self.out.push(El { k, r, s, node: n });
+            if let Some((k, s, mut r)) = self.element(n, &info, r) {
+                // A list row partly scrolled out of view is tapped on its visible part, if
+                // that is big enough to show what the row is.
+                if matches!(k, Kind::Touch | Kind::Off) {
+                    let v = overlap(&r, &clip);
+                    if v[2] - v[0] > 0.4 * (r[2] - r[0]) && v[3] - v[1] > 0.4 * (r[3] - r[1]) {
+                        r = v;
+                    }
+                }
+                if contains(&clip, center(&r)) && !collapsed(&r, &s) {
+                    self.out.push(El { k, r, s, node: n });
+                }
             }
             let (a, e) = (u64at(N_CHILD), u64at(N_CHILD + 8));
             if e < a || e - a > 8 * 4096 {
@@ -438,12 +522,17 @@ fn moves(jni: &mut Option<touch::Jni>, seq: &[&str]) -> String {
 }
 
 /// Walk to a map tile along the shortest path (as runs of moves); at a blocked target (an
-/// NPC, an object) end next to it. Leaving the map (an exit) ends the walk.
+/// NPC, an object) end next to it and tap it. Leaving the map (an exit) ends the walk.
 fn go(jni: &mut Option<touch::Jni>, to: (i32, i32)) -> String {
     for _ in 0..8 {
         let Some(m) = map::read(true) else { return String::new() };
         let Some(path) = m.path(to) else { return format!("!no path from {},{} to {},{}\n", m.player.0, m.player.1, to.0, to.1) };
         if path.is_empty() {
+            // Next to an NPC or object: tap it to talk / open it.
+            if m.player != to {
+                let Some(p) = tile_points(&m, &[to])[0] else { return format!("!next to {},{} but it is not on screen to tap\n", to.0, to.1) };
+                return gesture(jni, p, p, 60);
+            }
             return String::new();
         }
         let runs = map::runs(m.player, &path);
@@ -456,6 +545,128 @@ fn go(jni: &mut Option<touch::Jni>, to: (i32, i32)) -> String {
         }
     }
     String::new()
+}
+
+/// A battle stat stored XOR-ciphered as three words (see BattleUnit::getHp).
+fn cipher(a: u64) -> i64 {
+    let [k, x, y]: [u64; 3] = rd(a).unwrap_or_default();
+    (y.wrapping_sub(x) ^ k) as i64
+}
+
+/// Tap points at exact game frames from now (x, y, frame), for chaining. In battle they follow
+/// the game's own frame counter, so neither slow rendering nor a limit burst's cut-in (which
+/// stops the counter) shifts them.
+fn timed_taps(jni: &mut Option<touch::Jni>, taps: &[(f32, f32, u32)]) -> Result<(), String> {
+    const STALL: Duration = Duration::from_secs(20);
+    let unit = foe_units().into_iter().find(|u| cipher(u + 0x6c0) > 0).unwrap_or(0);
+    let counter = || rd::<u32>(unit + 0xf30);
+    let points: Vec<(f32, f32)> = taps.iter().map(|t| (t.0, t.1)).collect();
+    let mut start = None;
+    with_jni(jni, |j| {
+        j.taps(&points, |i| {
+            // Frame 0 is when the touch setup is done and the first tap is due.
+            let (t0, c0) = *start.get_or_insert_with(|| (Instant::now(), counter()));
+            let frame = || match (c0, counter()) {
+                (Some(a), Some(b)) => b.wrapping_sub(a),
+                _ => (t0.elapsed().as_millis() * 60 / 1000) as u32,
+            };
+            let (mut last, mut moved) = (frame(), Instant::now());
+            while last < taps[i].2 {
+                if moved.elapsed() > STALL {
+                    return Err(format!("the battle stood still before frame {}", taps[i].2));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+                let now = frame();
+                if now != last {
+                    (last, moved) = (now, Instant::now());
+                }
+            }
+            Ok(())
+        })
+    })
+}
+
+/// The foes' battle units, in party order.
+fn foe_units() -> Vec<u64> {
+    let Some(base) = game_base() else { return Vec::new() };
+    let bm = p(base + BATTLE_STATE + 0x38); // BattleState::getBattleManager()
+    let list = p(p(p(bm + 0x318) + 0x28) + 0x30); // MonsterParty -> unit __Array -> ccArray
+    (0..p(list).min(16)).map(|i| p(p(list + 0x10) + 8 * i)).filter(|u| *u != 0).collect()
+}
+
+/// The living foes from the battle model (the screen names only the targeted one): tap
+/// rect in unscaled screen coordinates (x, y, w, h) and "Hornet B 98/130".
+fn foes() -> Vec<([f32; 4], String)> {
+    let units: Vec<(u64, String)> = foe_units()
+        .into_iter()
+        .filter_map(|u| {
+            let id = rd::<i32>(u + 0x11e4)?;
+            Some((u, data::monster_name(id).unwrap_or_else(|| id.to_string())))
+        })
+        .collect();
+    let names = lettered(units.iter().map(|u| u.1.as_str()).collect());
+    let live = units.iter().zip(names).filter_map(|((u, _), name)| {
+        let (hp, max) = (cipher(u + 0x6c0), cipher(u + 0x708));
+        (hp > 0 && max > 0).then(|| Some((rd(u + 0x428)?, format!("{name} {hp}/{max}")))).flatten()
+    });
+    live.collect()
+}
+
+/// Like the game, same-named foes get letters in party order ("Microchu C"), so a name
+/// matches the target label shown on screen.
+fn lettered(names: Vec<&str>) -> Vec<String> {
+    let nth = |i: usize| names[..i].iter().filter(|n| **n == names[i]).count() as u8;
+    let twin = |i: usize| names.iter().filter(|n| **n == names[i]).count() > 1;
+    (0..names.len()).map(|i| if twin(i) { format!("{} {}", names[i], (b'A' + nth(i)) as char) } else { names[i].to_string() }).collect()
+}
+
+/// Battle screens: field sprites, numbers and the target's name and HP% give way to
+/// the foes as tappable items with their HP, the targeted one marked. The skill menus (`field`
+/// false) cover the foes and show the target once, with its HP.
+fn battle(els: &mut Vec<El>, foes: Vec<([f32; 4], String)>, field: bool, mid: f32) {
+    let digits = |e: &El| e.k == Kind::Text && e.s.chars().all(|c| c.is_ascii_digit());
+    let sprite = |e: &El| e.k == Kind::Anon && e.s.starts_with('[');
+    let panels: Vec<[f32; 4]> = els.iter().filter(|e| e.k == Kind::Touch && els.iter().any(|l| l.s.starts_with("LB") && contains(&e.r, center(&l.r)))).map(|e| e.r).collect();
+    let panel = |e: &El| panels.iter().any(|p| contains(p, center(&e.r)));
+    // The target's label is on the left; a unit of the same name has it in its panel, and on
+    // the right of its skill menu.
+    let named = |e: &El, foe: &str| e.k == Kind::Text && foe.rsplit_once(' ').is_some_and(|n| n.0 == e.s) && center(&e.r).0 < mid && !panel(e);
+    if field {
+        // Foes take the sprites' place in draw order, so that a window over the field hides them.
+        let item = |(r, s): &([f32; 4], String)| El { k: Kind::Foe, r: *r, s: s.clone() + if els.iter().any(|e| named(e, s)) { " +target" } else { "" }, node: 0 };
+        let items: Vec<El> = foes.iter().map(item).collect();
+        let at = els.iter().position(sprite).unwrap_or(els.len());
+        els.splice(at..at, items);
+    } else {
+        for (_, foe) in &foes {
+            if let Some(i) = els.iter().rposition(|e| named(e, foe)) {
+                els[i].s = foe.clone(); // the menu's own label, drawn over the field's
+            }
+        }
+    }
+    // Numbers outside the unit panels are damage, healing and effect counters, except the turn's.
+    let turn = els.iter().find(|e| e.s == "turn").map(|e| e.r);
+    let turn = |e: &El| turn.is_some_and(|r| (r[1]..=r[3]).contains(&center(&e.r).1));
+    els.retain(|e| !sprite(e) && !(field && digits(e) && !panel(e) && !turn(e)) && !foes.iter().any(|f| named(e, &f.1)));
+    // A percentage is a resistance on the label's row (0% says nothing), the field's HP gauge
+    // (drawn before the menu), or something else that a menu shows (a buff).
+    let menu = if field { els.len() } else { els.iter().position(|e| e.s.ends_with(" Resistance")).unwrap_or(0) };
+    let pct = |e: &El| e.k == Kind::Text && e.s.strip_suffix('%').is_some_and(|n| n.parse::<i32>().is_ok());
+    let drop: Vec<u64> = els
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| pct(e))
+        .flat_map(|(i, e)| {
+            let y = center(&e.r).1;
+            let label = els.iter().filter(|l| l.s.ends_with(" Resistance") && l.r[0] < e.r[0] && l.r[1] < y && y < l.r[3]).max_by(|a, b| a.r[0].total_cmp(&b.r[0]));
+            match label {
+                Some(l) if e.s == "0%" => vec![e.node, l.node],
+                None if i < menu => vec![e.node],
+                _ => vec![],
+            }
+        })
+        .collect();
+    els.retain(|e| !drop.contains(&e.node) || e.k != Kind::Text);
 }
 
 /// Load address of libgame.so (cached once found).
@@ -480,7 +691,7 @@ fn scan(raw: bool) -> Result<(String, Ctx), &'static str> {
         return Err("loading");
     }
     let f: [f32; 2] = rd(gl + 0x24).unwrap_or([0.0; 2]);
-    let mut cx = Ctx { raw, scale: rd(gl + 0x60).unwrap_or(1.0), vp: [0.0; 16], fw: f[0], fh: f[1], vpr: rd(gl + 0x34).unwrap_or([0.0; 4]), texcache: p(dir + 0x118), rescanned: false, out: Vec::new(), owned: Vec::new() };
+    let mut cx = Ctx { raw, scale: rd(gl + 0x60).unwrap_or(1.0), vp: [0.0; 16], fw: f[0], fh: f[1], vpr: rd(gl + 0x34).unwrap_or([0.0; 4]), texcache: p(dir + 0x118), rescanned: false, out: Vec::new(), owned: Vec::new(), player: None };
     let (mut a, e) = (p(scene + N_CHILD), p(scene + N_CHILD + 8));
     while a < e && a != 0 && e - a <= 8 * 4096 {
         let c = p(a);
@@ -529,6 +740,12 @@ fn snapshot(raw: bool) -> String {
     flush(&mut run, &mut out);
     cx.out = out;
     if raw { return cx.out.iter().map(|e| format!("{} {:?} {:x} {}\n", e.k as u8, e.r.map(|v| v as i32), p(e.node + N_PARENT), e.s)).collect(); }
+    if scene.contains("Battle") {
+        // A big foe reaches over the edge: tap it on its visible part.
+        let screen = [0.0, 0.0, cx.fw, cx.fh];
+        let foes = foes().into_iter().map(|([x, y, w, h], s)| (overlap(&[x, y, x + w, y + h].map(|v| v * cx.scale), &screen), s)).collect();
+        battle(&mut cx.out, foes, scene.ends_with("BattleScene"), cx.fw / 2.0);
+    }
     format(&scene, cx.fw, cx.fh, cx.out)
 }
 
@@ -541,6 +758,13 @@ fn area(r: &[f32; 4]) -> f32 {
 fn contains(r: &[f32; 4], p: (f32, f32)) -> bool {
     p.0 >= r[0] && p.0 <= r[2] && p.1 >= r[1] && p.1 <= r[3]
 }
+/// Icons popping in start at scale 0. An empty limit gauge has no width either, but is "LB0%".
+fn collapsed(r: &[f32; 4], s: &str) -> bool {
+    (r[2] - r[0] < 2.0 || r[3] - r[1] < 2.0) && !s.starts_with("LB")
+}
+fn overlap(a: &[f32; 4], b: &[f32; 4]) -> [f32; 4] {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
+}
 fn union(a: &mut [f32; 4], b: &[f32; 4]) {
     *a = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
 }
@@ -550,23 +774,53 @@ fn decorative(name: &str) -> bool {
     name.split('_').any(|t| matches!(t, "plate" | "frame" | "bg" | "base" | "line" | "small" | "shadow" | "glow" | "charastand" | "nameplate" | "resistbg"))
 }
 
-/// State words in a panel's frame name ("quest_missionplate_clear" -> "+clear").
+/// State words in a panel's frame name ("quest_missionplate_clear" -> "+clear"); the limit
+/// burst's cell in the skill menu says "+LB".
 fn state(name: &str) -> String {
+    if name.starts_with("button_limit") {
+        return " +LB".into();
+    }
     let words = ["clear", "complete", "lock", "new", "select", "selected", "active", "disable", "empty", "get", "max"];
     name.split('_').filter(|t| words.contains(t)).map(|t| format!(" +{t}")).collect()
 }
 
-/// One output line: tap rect, the elements labeling it, disabled flag.
-struct Item<'a> { r: [f32; 4], labels: Vec<&'a El>, off: bool, pics: bool, talk: bool, state: String }
+/// One output line: tap rect, the elements labeling it, disabled flag; `talk` items (dialog
+/// windows, map stage icons) take the texts inside them first, `dialog` ones print "»".
+struct Item<'a> { r: [f32; 4], labels: Vec<&'a El>, off: bool, pics: bool, talk: bool, dialog: bool, state: String }
 
 impl Item<'_> {
     /// Labels in reading order, space separated.
     fn text(&self) -> String {
         let mut l = self.labels.clone();
-        // Reading order; queued battle commands ("cmd=attack") go last so the name leads.
-        l.sort_by_key(|e| (e.s.starts_with("cmd="), ((e.r[1] + e.r[3]) / 48.0) as i32, e.r[0] as i32));
+        // An icon named like the text beside it ("itemList" "Items") only repeats it.
+        let stem = |e: &El| e.s.to_lowercase().chars().take(4).collect::<String>();
+        let stems: Vec<String> = l.iter().filter(|e| e.k == Kind::Text).map(|e| stem(e)).filter(|s| s.len() == 4).collect();
+        l.retain(|e| e.k != Kind::Cap || e.s.starts_with("cmd=") || !stems.iter().any(|s| e.s.to_lowercase().contains(s)));
+        // Reading order: a label starts a new line when it is centered below the current one.
+        l.sort_by(|a, b| center(&a.r).1.total_cmp(&center(&b.r).1));
+        let (mut line, mut below) = (0, f32::MIN);
+        let mut l: Vec<(bool, i32, i32, &str)> = l
+            .into_iter()
+            .map(|e| {
+                if center(&e.r).1 > below {
+                    (line, below) = (line + 1, center(&e.r).1 + (0.4 * (e.r[3] - e.r[1])).min(18.0));
+                }
+                // Queued battle commands ("cmd=attack") go last so the name leads.
+                (e.s.starts_with("cmd="), line, e.r[0] as i32, e.s.as_str())
+            })
+            .collect();
+        l.sort();
+        // Mission stars read as a count.
+        let star = |t: &str| t == "★" || t == "☆";
+        let (won, all) = (l.iter().filter(|e| e.3 == "★").count(), l.iter().filter(|e| star(e.3)).count());
+        let stars;
+        if let Some(i) = l.iter().position(|e| star(e.3)) {
+            stars = format!("★{won}/{all}");
+            l[i].3 = &stars;
+            l.retain(|e| !star(e.3));
+        }
         let mut s = String::new();
-        for t in l.iter().map(|e| e.s.as_str()).chain(std::iter::once(self.state.trim())).filter(|t| !t.is_empty()) {
+        for t in l.iter().map(|e| e.3).chain(std::iter::once(self.state.trim())).filter(|t| !t.is_empty()) {
             if !s.is_empty() && !s.ends_with('/') {
                 s.push(' ');
             }
@@ -577,35 +831,44 @@ impl Item<'_> {
 }
 
 fn format(scene: &str, w: f32, h: f32, els: Vec<El>) -> String {
-    // Drop what big opaque sprites hide, then what is off screen.
+    // Drop what big opaque sprites hide (but not the button such a sprite is the face of),
+    // then what is off screen. The header bar (rank, energy, money) shows on Home only.
+    let bars: Vec<&El> = els.iter().filter(|e| e.k == Kind::Bar && !scene.ends_with("HomeScene")).collect();
     let mut vis: Vec<&El> = Vec::new();
-    for e in &els {
+    for e in els.iter().filter(|e| e.k != Kind::Bar && (e.k == Kind::Cover || !bars.iter().any(|b| contains(&b.r, center(&e.r))))) {
         if e.k == Kind::Cover {
-            vis.retain(|v| !contains(&e.r, center(&v.r)));
+            let face = |v: &El| matches!(v.k, Kind::Touch | Kind::Off) && v.r.iter().zip(&e.r).all(|(a, b)| (a - b).abs() < 8.0);
+            vis.retain(|v| !contains(&e.r, center(&v.r)) || face(v));
         } else if contains(&[0.0, 0.0, w, h], center(&e.r)) {
             vis.push(e);
         }
     }
+    // A type icon drawn on an unlit lamp ("cannot equip") says nothing.
+    let unlit: Vec<[f32; 4]> = vis.iter().filter(|e| e.s == "unit_icon_off").map(|e| e.r).collect();
+    vis.retain(|e| !unlit.contains(&e.r));
+    // Unlabeled touch areas are the units on the field in battle, and invisible helpers on an
+    // exploration map.
+    let hush = scene.contains("Battle") || scene.ends_with("MapScene");
     let mut buttons: Vec<Item> = vis
         .iter()
-        .filter(|e| matches!(e.k, Kind::Touch | Kind::Off | Kind::Talk) && area(&e.r) < 0.5 * w * h)
-        .map(|e| Item { r: e.r, labels: Vec::new(), off: e.k == Kind::Off, pics: false, talk: e.k == Kind::Talk, state: String::new() })
+        .filter(|e| matches!(e.k, Kind::Touch | Kind::Off | Kind::Talk | Kind::Stage) && area(&e.r) < if e.k == Kind::Talk { 0.5 } else { 0.25 } * w * h)
+        .map(|e| Item { r: e.r, labels: Vec::new(), off: e.k == Kind::Off, pics: false, talk: matches!(e.k, Kind::Talk | Kind::Stage), dialog: e.k == Kind::Talk, state: String::new() })
         .collect();
     // Mid-size framed panels (list cells, skill slots) group the texts drawn on them too.
     let panels = buttons.len();
     buttons.extend(
         vis.iter()
             .filter(|e| matches!(e.k, Kind::Img | Kind::Pic) && !e.s.starts_with('[') && (0.01..0.12).contains(&(area(&e.r) / (w * h))))
-            .map(|e| Item { r: e.r, labels: Vec::new(), off: false, pics: false, talk: false, state: state(&e.s) }),
+            .map(|e| Item { r: e.r, labels: Vec::new(), off: false, pics: false, talk: false, dialog: false, state: state(&e.s) }),
     );
     let mut loose: Vec<&El> = Vec::new();
     // Texts and captions first so that plain images only name otherwise unlabeled buttons.
     let mut items: Vec<&&El> = vis.iter().filter(|e| matches!(e.k, Kind::Text | Kind::Cap | Kind::Img | Kind::Pic | Kind::Anon)).collect();
-    items.sort_by_key(|e| match e.k { Kind::Img | Kind::Pic => 1, Kind::Anon => 2, _ => 0 });
+    items.sort_by_key(|e| match e.k { Kind::Text => 0, Kind::Cap => 1, Kind::Img | Kind::Pic => 2, _ => 3 });
     for e in items {
         let c = center(&e.r);
-        // Images never name panels; texts go to an enclosing dialog window, else to the
-        // smallest enclosing button or panel.
+        // Images never name panels; texts go to an enclosing dialog window or map stage
+        // icon, else to the smallest enclosing button or panel.
         let n = if matches!(e.k, Kind::Img | Kind::Pic | Kind::Anon) { panels } else { buttons.len() };
         let rank = |i: usize| (!buttons[i].talk, area(&buttons[i].r));
         let best = (0..n).filter(|&i| contains(&buttons[i].r, c)).min_by(|&a, &b| rank(a).partial_cmp(&rank(b)).unwrap_or(std::cmp::Ordering::Equal));
@@ -616,7 +879,7 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>) -> String {
                 let dist = |x: &El| (center(&x.r).0 - center(&b.r).0).hypot(center(&x.r).1 - center(&b.r).1);
                 if pic && b.pics && b.labels.len() == 1 && dist(e) < dist(b.labels[0]) {
                     b.labels[0] = e; // a button named by a picture takes the one nearest its center
-                } else if !(pic && !b.labels.is_empty()) && (e.k == Kind::Text || !b.labels.iter().any(|l| l.s == e.s)) {
+                } else if !(pic && !b.labels.is_empty()) && (e.k == Kind::Text || matches!(e.s.as_str(), "★" | "☆") || !b.labels.iter().any(|l| l.s == e.s)) {
                     b.pics = pic;
                     b.labels.push(e);
                 }
@@ -634,7 +897,9 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>) -> String {
     let mut i = 0;
     buttons.retain(|b| {
         let over = |rs: &[(usize, [f32; 4])]| rs.iter().any(|(j, r)| *j != i && contains(r, center(&b.r)));
-        let keep = if b.labels.is_empty() { i < panels && !b.off && !over(&named) } else { !b.pics || !over(&texted) };
+        // A disabled button that only a picture names says nothing an agent can act on.
+        let dead = b.off && b.labels.iter().all(|l| matches!(l.k, Kind::Img | Kind::Pic | Kind::Anon));
+        let keep = !dead && if b.labels.is_empty() { i < panels && !hush && area(&b.r) < 0.1 * w * h && !over(&named) } else { !b.pics || !over(&texted) };
         i += 1;
         keep
     });
@@ -645,7 +910,7 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>) -> String {
         l.sort_by(|a, b| a.r[0].total_cmp(&b.r[0]));
         let tabs = l.len() > 1 && l.iter().all(|e| e.k == Kind::Cap) && l.windows(2).all(|w| w[1].r[0] >= w[0].r[2] - 0.3 * (w[0].r[2] - w[0].r[0]));
         if tabs {
-            split.extend(l.into_iter().map(|e| Item { r: e.r, labels: vec![e], off: b.off, pics: false, talk: false, state: String::new() }));
+            split.extend(l.into_iter().map(|e| Item { r: e.r, labels: vec![e], off: b.off, pics: false, talk: false, dialog: false, state: String::new() }));
         }
         !tabs
     });
@@ -658,10 +923,12 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>) -> String {
     for e in loose {
         let pic = e.s.starts_with('[');
         let text = e.k == Kind::Text;
+        let sentence = |e: &El| e.k == Kind::Text && e.s.contains(' ');
         let near = rows.iter_mut().rev().take(8).find(|(row, has_text)| {
             let overlap = e.r[3].min(row.r[3]) - e.r[1].max(row.r[1]);
             let gap = (e.r[0] - row.r[2]).max(row.r[0] - e.r[2]);
-            (text || *has_text) && !pic && !row.labels[0].s.starts_with('[') && overlap > 0.4 * (e.r[3] - e.r[1]).min(row.r[3] - row.r[1]) && gap < 180.0
+            (text || *has_text) && !pic && !row.labels[0].s.starts_with('[') && overlap > 0.4 * (e.r[3] - e.r[1]).min(row.r[3] - row.r[1]) && gap < if sentence(e) && row.labels.iter().any(|l| sentence(l)) { 40.0 } else { 180.0 } // columns of text stay apart
+                && (e.r[3] - e.r[1]).max(row.r[3] - row.r[1]) < 2.5 * (e.r[3] - e.r[1]).min(row.r[3] - row.r[1]) // a tall picture is no part of a row
         });
         match near {
             Some((row, has_text)) => {
@@ -669,11 +936,27 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>) -> String {
                 union(&mut row.r, &e.r);
                 *has_text |= text;
             }
-            None => rows.push((Item { r: e.r, labels: vec![e], off: false, pics: false, talk: false, state: String::new() }, text)),
+            None => rows.push((Item { r: e.r, labels: vec![e], off: false, pics: false, talk: false, dialog: false, state: String::new() }, text)),
         }
     }
     let plain = |row: &Item| row.labels.iter().all(|e| e.k == Kind::Img && !e.s.starts_with('['));
-    buttons.extend(rows.into_iter().filter(|r| r.1 || !plain(&r.0)).map(|r| r.0));
+    // Wrapped text: lines starting at the same x, one under the other, form one paragraph.
+    let mut para: Vec<Item> = Vec::new();
+    for (row, _) in rows.into_iter().filter(|r| r.1 || !plain(&r.0)) {
+        let text = row.labels.iter().all(|e| e.k == Kind::Text);
+        let follows = |p: &&mut Item| {
+            text && p.labels.iter().all(|e| e.k == Kind::Text) && (row.r[0] - p.r[0]).abs() < 8.0 && row.r[1] - p.r[3] < 0.6 * (row.r[3] - row.r[1]) && row.r[1] >= p.r[1]
+        };
+        match para.iter_mut().rev().take(4).find(follows) {
+            Some(p) => {
+                p.labels.extend(row.labels);
+                union(&mut p.r, &row.r);
+            }
+            None => para.push(row),
+        }
+    }
+    buttons.extend(para);
+    buttons.extend(vis.iter().filter(|e| e.k == Kind::Foe).map(|e| Item { r: e.r, labels: vec![e], off: false, pics: false, talk: false, dialog: false, state: String::new() }));
     let key = |r: &[f32; 4]| ((center(r).1 / 24.0) as i32, center(r).0 as i32);
     buttons.sort_by_key(|b| key(&b.r));
     let mut o = format!("{} {w} {h}\n", scene.trim_start_matches(|c: char| c.is_ascii_digit()));
@@ -682,10 +965,10 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>) -> String {
     for b in &buttons {
         let t = if b.labels.is_empty() { "?".to_string() } else { b.text() };
         let (row, (x, y)) = (key(&b.r).0, center(&b.r));
-        if t.trim().is_empty() || (prev.0 == t && prev.1 == row && (prev.2 - x).abs() < 40.0) {
+        if matches!(t.trim(), "" | "-") || (prev.0 == t && prev.1 == row && (prev.2 - x).abs() < 40.0) {
             continue;
         }
-        let mark = if b.off { "~" } else if b.talk { "»" } else { "" };
+        let mark = if b.off { "~" } else if b.dialog { "»" } else { "" };
         let _ = writeln!(o, "{i} {} {} {mark}{t}", x as i32, y as i32);
         (prev, i) = ((t, row, x), i + 1);
     }
@@ -694,6 +977,11 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>) -> String {
 
 static PANIC: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 static MARK: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// A screen with nothing but pictures (or nothing at all) is still loading.
+fn loading(s: &str) -> bool {
+    s.lines().skip(1).all(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with('[')))
+}
 
 /// Wait (up to `react` ms) for the screen to differ from the marked one, then until it is
 /// unchanged for `settle` ms (or `max` ms elapse), and return it.
@@ -717,22 +1005,55 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
     let mut since = Instant::now();
     while since.elapsed() < Duration::from_millis(settle) && t0.elapsed() < Duration::from_millis(max) {
         let s = timed();
-        if s != last {
+        if s != last || loading(&s) {
             (last, since) = (s, Instant::now());
         }
     }
     last
 }
 
-/// On an exploration map, add where the player is and what is near (kept out of the
-/// settle comparison, since NPCs wander).
-fn with_map(mut s: String) -> String {
-    if s.starts_with("MapScene") {
-        if let Some(m) = map::read(false) {
-            s += &format!("{}\n", m.summary());
-        }
+/// Screen points of map tiles, from the leader's sprite (the camera follows the player);
+/// None for a tile under a window drawn over the map, or when the leader is not shown.
+fn tile_points(m: &map::Map, tiles: &[(i32, i32)]) -> Vec<Option<(f32, f32)>> {
+    let shown = scan(false).ok().and_then(|(_, cx)| Some((cx.player?, cx)));
+    let Some((((sx, sy), drawn), cx)) = shown else { return vec![None; tiles.len()] };
+    let (tile, p0) = (map::TILE * cx.scale, m.player);
+    let covered = |at| cx.out[drawn..].iter().any(|e| e.k == Kind::Cover && contains(&e.r, at));
+    let at = |t: &(i32, i32)| (sx + (t.0 - p0.0) as f32 * tile, sy + (t.1 - p0.1) as f32 * tile);
+    tiles.iter().map(|t| Some(at(t)).filter(|p| !covered(*p))).collect()
+}
+
+/// Info the screen alone does not give (kept out of the settle comparison): on an
+/// exploration map the events on screen as tappable items ("npc 4,23", unless a dialog
+/// covers the map) and a line with the player's tile and nearby events.
+fn with_info(mut s: String) -> String {
+    if !s.starts_with("MapScene") {
+        return s;
     }
-    s
+    let Some(mut m) = map::read(false) else { return s };
+    let mut id = s.lines().filter_map(|l| l.split(' ').next()?.parse::<usize>().ok()).max().map_or(0, |i| i + 1);
+    let size = header_size(&s).unwrap_or((0.0, 0.0));
+    let dialog = s.lines().any(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with('»')));
+    if !dialog && !m.events.is_empty() {
+        let tiles: Vec<(i32, i32)> = m.events.iter().map(|e| (e.1, e.2)).collect();
+        let mut points = tile_points(&m, &tiles).into_iter();
+        // Events on screen become items; the summary lists only the others.
+        m.events.retain(|e| match points.next().flatten() {
+            Some((x, y)) if x > 0.0 && y > 140.0 && x < size.0 && y < size.1 - 160.0 => {
+                s += &format!("{id} {} {} {} {},{}\n", x as i32, y as i32, e.0, e.1, e.2);
+                id += 1;
+                false
+            }
+            _ => true,
+        });
+    }
+    s + &format!("{}\n", m.summary())
+}
+
+/// "Scene w h" header -> (w, h).
+fn header_size(s: &str) -> Option<(f32, f32)> {
+    let mut it = s.lines().next()?.split(' ').skip(1).map(|v| v.parse().ok());
+    Some((it.next()??, it.next()??))
 }
 
 /// Gesture through the cocos view; the JNI handles are (re)made on first use or failure.
@@ -769,6 +1090,11 @@ fn handle(cmd: &str, jni: &mut Option<touch::Jni>) -> String {
         ("t", [x, y]) => gesture(jni, (*x, *y), (*x, *y), 60),
         ("t", [x, y, ms]) => gesture(jni, (*x, *y), (*x, *y), dur(*ms)),
         ("s", [x, y, ex, ey, ms]) => gesture(jni, (*x, *y), (*ex, *ey), dur(*ms)),
+        ("x", v) if !v.is_empty() && v.len() % 3 == 0 => {
+            let mut taps: Vec<(f32, f32, u32)> = v.chunks(3).map(|c| (c[0], c[1], c[2].clamp(0.0, 1800.0) as u32)).collect();
+            taps.sort_by_key(|t| t.2);
+            timed_taps(jni, &taps).map_or_else(|e| format!("!touch: {e}\n"), |()| String::new())
+        }
         // Copy a game data file out to shared storage (`ffbe pull`, to refresh offline tables).
         ("c", _) => match (a.next(), a.next()) {
             (Some(from), Some(to)) if from.starts_with("/data/data/") && to.starts_with("/sdcard/Download/") && !cmd.contains("..") => {
@@ -782,7 +1108,7 @@ fn handle(cmd: &str, jni: &mut Option<touch::Jni>) -> String {
         }
         ("d", n) => {
             let ms = |i: usize| n.get(i).map_or(0, |v| *v as u64);
-            with_map(stable(ms(0), ms(1), ms(2)))
+            with_info(stable(ms(0), ms(1), ms(2)))
         }
         _ => format!("!bad command: {cmd}\n"),
     }
@@ -819,8 +1145,8 @@ fn serve(port: u16) {
             let failed = r.starts_with('!');
             out += &r;
             if failed {
-                if ["t ", "s ", "mv ", "g "].iter().any(|c| cmd.starts_with(c)) {
-                    out += &with_map(snapshot(false));
+                if ["t ", "s ", "x ", "mv ", "g "].iter().any(|c| cmd.starts_with(c)) {
+                    out += &with_info(snapshot(false));
                 }
                 break;
             }
@@ -846,6 +1172,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decoration_is_not_reported() {
+        assert!(["battle_unit_wait", "battle_unit_off", "unit_exp_gauge", "unit_status_up_mini"].iter().all(|f| decor(f)));
+        assert!(["unit_wait_icon_on", "battle_com_auto_btn", "quest_missionstar_mini"].iter().all(|f| !decor(f)));
+    }
+
+    #[test]
+    fn same_named_foes_get_letters() {
+        assert_eq!(lettered(vec!["Microchu", "Ochu", "Microchu"]), ["Microchu A", "Ochu", "Microchu B"]);
+    }
+
+    #[test]
+    fn battle_lists_foes_as_items_and_marks_the_target() {
+        let el = |k, r, s: &str, node| El { k, r, s: s.into(), node };
+        let foes = || vec![([100.0, 200.0, 200.0, 300.0], "Ochu 340/850".into()), ([300.0, 200.0, 400.0, 300.0], "Hornet 9/9".into())];
+        let mut els = vec![
+            el(Kind::Touch, [100.0, 200.0, 200.0, 300.0], "", 1),
+            el(Kind::Anon, [100.0, 200.0, 200.0, 300.0], "[unit_effect]", 2),
+            el(Kind::Text, [120.0, 220.0, 150.0, 240.0], "71", 7),
+            el(Kind::Text, [80.0, 660.0, 180.0, 690.0], "Ochu", 3),
+            el(Kind::Text, [280.0, 710.0, 310.0, 730.0], "40%", 4),
+            el(Kind::Touch, [0.0, 780.0, 450.0, 940.0], "", 5),
+            el(Kind::Text, [60.0, 800.0, 200.0, 830.0], "Hornet", 6),
+            el(Kind::Text, [300.0, 800.0, 400.0, 830.0], "LB5%", 8),
+            el(Kind::Text, [380.0, 850.0, 420.0, 880.0], "20", 9),
+            el(Kind::Text, [500.0, 600.0, 520.0, 620.0], "5", 10),
+            el(Kind::Img, [700.0, 45.0, 795.0, 80.0], "turn", 11),
+            el(Kind::Text, [825.0, 44.0, 853.0, 78.0], "2", 12),
+        ];
+        battle(&mut els, foes(), true, 450.0);
+        assert_eq!(format("15WaveBattleScene", 900.0, 1600.0, els), "WaveBattleScene 900 1600\n0 776 62 turn 2\n1 150 250 Ochu 340/850 +target\n2 350 250 Hornet 9/9\n3 225 860 Hornet LB5% 20\n");
+
+        // A window drawn over the field hides the foes under it.
+        let mut boxed = vec![el(Kind::Anon, [100.0, 200.0, 200.0, 300.0], "[monster_anime_1]", 1), el(Kind::Cover, [0.0, 0.0, 280.0, 900.0], "", 2)];
+        battle(&mut boxed, foes(), true, 450.0);
+        assert_eq!(format("15WaveBattleScene", 900.0, 1600.0, boxed), "WaveBattleScene 900 1600\n0 350 250 Hornet 9/9\n");
+
+        let mut menu = vec![
+            el(Kind::Text, [80.0, 660.0, 180.0, 690.0], "Ochu", 1),
+            el(Kind::Text, [280.0, 710.0, 310.0, 730.0], "40%", 8),
+            el(Kind::Text, [146.0, 57.0, 250.0, 88.0], "Ochu", 2),
+            el(Kind::Text, [510.0, 58.0, 597.0, 89.0], "Ochu", 7),
+            el(Kind::Text, [68.0, 200.0, 182.0, 228.0], "Fire Resistance", 3),
+            el(Kind::Text, [290.0, 200.0, 320.0, 228.0], "0%", 4),
+            el(Kind::Text, [68.0, 250.0, 182.0, 278.0], "Ice Resistance", 5),
+            el(Kind::Text, [290.0, 250.0, 320.0, 278.0], "-50%", 6),
+            el(Kind::Text, [600.0, 400.0, 640.0, 428.0], "250%", 9),
+        ];
+        battle(&mut menu, foes(), false, 450.0);
+        assert_eq!(format("1BattleAbilityMenuScene", 900.0, 1600.0, menu), "BattleAbilityMenuScene 900 1600\n0 198 72 Ochu 340/850\n1 553 73 Ochu\n2 194 264 Ice Resistance -50%\n3 620 414 250%\n");
+    }
+
+    #[test]
+    fn header_bar_shows_on_home_only_and_a_button_keeps_its_own_face() {
+        let els = || {
+            let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+            vec![
+                el(Kind::Touch, [5.0, 400.0, 895.0, 640.0], ""),
+                el(Kind::Cover, [5.0, 400.0, 895.0, 640.0], ""),
+                el(Kind::Text, [100.0, 420.0, 300.0, 450.0], "Latius"),
+                el(Kind::Cap, [500.0, 420.0, 530.0, 450.0], "★"),
+                el(Kind::Cap, [530.0, 420.0, 560.0, 450.0], "☆"),
+                el(Kind::Text, [100.0, 500.0, 200.0, 530.0], "level 2"),
+                el(Kind::Bar, [47.0, 26.0, 824.0, 93.0], ""),
+                el(Kind::Text, [136.0, 30.0, 194.0, 61.0], "RANK 5"),
+            ]
+        };
+        assert_eq!(format("1DungeonScene", 900.0, 1600.0, els()), "DungeonScene 900 1600\n0 450 520 Latius ★1/2 level 2\n");
+        assert!(format("1HomeScene", 900.0, 1600.0, els()).contains("RANK 5"));
+    }
+
+    #[test]
+    fn a_screen_of_pictures_is_loading() {
+        assert!(loading("LoginScene 900 1600\n") && loading("LoginScene 900 1600\n0 450 775 [common_animation]\n"));
+        assert!(!loading("PictureTutoScene 900 1600\n0 855 261 [tuto_close_btn]\n1 32 775 arrow_large_l\n"));
+    }
+
+    #[test]
     fn frame_names_become_short_labels() {
         assert_eq!(classify("middlebutton_label_close").1, "close");
         assert_eq!(classify("footer_btn_home_off").1, "home");
@@ -855,12 +1258,17 @@ mod tests {
         assert_eq!(classify("battle_com_mini_defense").1, "cmd=defense");
         assert!(!classify("battle_com_mini_baloon_jump").1.starts_with("cmd="));
         assert!(classify("footer_btn_bg").0 == Kind::Img);
+        assert_eq!(classify("commonR_btnDiamondL_back-off").1, "back");
+        assert_eq!(classify("unit_equip_category_rhand").1, "rhand");
+        assert_eq!(["quest_missionstar_mini", "quest_missionstar_silver_mini", "quest_missionstar_mini_frame"].map(|n| classify(n).1), ["★", "★", "☆"]);
+        assert_eq!(["quest_stamina", "text_mp"].map(|n| classify(n).1), ["energy", "mp"]);
     }
 
     #[test]
     fn panel_state_words() {
         assert_eq!(state("quest_missionplate_clear"), " +clear");
         assert_eq!(state("quest_missionplate"), "");
+        assert_eq!(state("button_limit1"), " +LB");
     }
 
     #[test]
@@ -892,11 +1300,96 @@ mod tests {
                 el(Kind::Cap, [0.0, 10.0, 200.0, 90.0], "quest"),
                 el(Kind::Cap, [200.0, 10.0, 400.0, 90.0], "episode"),
                 el(Kind::Touch, [0.0, 300.0, 400.0, 400.0], ""),
-                el(Kind::Cap, [0.0, 300.0, 50.0, 330.0], "cmd=attack"),
-                el(Kind::Text, [60.0, 320.0, 200.0, 350.0], "Rain"),
+                el(Kind::Cap, [0.0, 300.0, 50.0, 330.0], "cmd=magic"),
+                el(Kind::Text, [60.0, 320.0, 200.0, 350.0], "Magi Pot"),
             ],
         );
-        assert_eq!(out, "S 900 1600\n0 100 50 quest\n1 300 50 episode\n2 200 350 Rain cmd=attack\n");
+        assert_eq!(out, "S 900 1600\n0 100 50 quest\n1 300 50 episode\n2 200 350 Magi Pot cmd=magic\n");
+    }
+
+    #[test]
+    fn wrapped_lines_join_into_a_paragraph() {
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let out = format(
+            "1S",
+            900.0,
+            1600.0,
+            vec![
+                el(Kind::Text, [100.0, 500.0, 700.0, 530.0], "A vortex between dimensions"),
+                el(Kind::Text, [100.0, 532.0, 650.0, 562.0], "reachable only by visions."),
+                el(Kind::Text, [100.0, 700.0, 300.0, 730.0], "Tower of Earth"),
+            ],
+        );
+        assert_eq!(out, "S 900 1600\n0 400 531 A vortex between dimensions reachable only by visions.\n1 200 715 Tower of Earth\n");
+    }
+
+    #[test]
+    fn redundant_labels_and_unlit_types_are_left_out() {
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let out = format(
+            "1S",
+            900.0,
+            1600.0,
+            vec![
+                el(Kind::Touch, [0.0, 0.0, 400.0, 100.0], ""),
+                el(Kind::Cap, [0.0, 10.0, 100.0, 90.0], "itemList"),
+                el(Kind::Text, [150.0, 30.0, 300.0, 60.0], "Items"),
+                el(Kind::Text, [500.0, 30.0, 520.0, 60.0], "-"),
+                el(Kind::Img, [310.0, 540.0, 350.0, 580.0], "unit_icon_off"),
+                el(Kind::Cap, [310.0, 540.0, 350.0, 580.0], "hammer"),
+                el(Kind::Cap, [360.0, 540.0, 400.0, 580.0], "rod"),
+                el(Kind::Stage, [600.0, 500.0, 800.0, 700.0], ""),
+                el(Kind::Text, [620.0, 640.0, 780.0, 670.0], "Earth Shrine"),
+            ],
+        );
+        assert_eq!(out, "S 900 1600\n0 200 50 Items\n1 380 560 rod\n2 700 600 Earth Shrine\n");
+    }
+
+    #[test]
+    fn icons_at_scale_0_are_skipped_but_not_an_empty_gauge() {
+        assert!(collapsed(&[450.0, 800.0, 450.0, 800.0], "home"));
+        assert!(!collapsed(&[300.0, 1020.0, 300.0, 1030.0], "LB0%"));
+        assert!(!collapsed(&[300.0, 1020.0, 340.0, 1050.0], "home"));
+    }
+
+    #[test]
+    fn disabled_buttons_show_only_with_a_text_or_caption() {
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let out = format(
+            "1S",
+            900.0,
+            1600.0,
+            vec![
+                el(Kind::Off, [0.0, 0.0, 200.0, 100.0], ""),
+                el(Kind::Cap, [10.0, 10.0, 190.0, 90.0], "memory"),
+                el(Kind::Off, [300.0, 0.0, 500.0, 100.0], ""),
+                el(Kind::Pic, [310.0, 10.0, 490.0, 90.0], "ev_arrow"),
+            ],
+        );
+        assert_eq!(out, "S 900 1600\n0 100 50 ~memory\n");
+    }
+
+    #[test]
+    fn columns_of_sentences_stay_apart() {
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let out = format(
+            "1S",
+            900.0,
+            1600.0,
+            vec![
+                el(Kind::Text, [20.0, 500.0, 400.0, 530.0], "Awaken your unit"),
+                el(Kind::Text, [480.0, 500.0, 800.0, 530.0], "Trust Master Reward"),
+                el(Kind::Pic, [410.0, 400.0, 450.0, 640.0], "arrow"),
+            ],
+        );
+        assert_eq!(out, "S 900 1600\n0 210 515 Awaken your unit\n1 430 520 arrow\n2 640 515 Trust Master Reward\n");
+    }
+
+    #[test]
+    fn a_cinema_window_is_dialog_but_a_huge_touch_area_is_no_button() {
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let els = vec![el(Kind::Touch, [0.0, 0.0, 900.0, 600.0], ""), el(Kind::Talk, [0.0, 700.0, 900.0, 1307.0], ""), el(Kind::Text, [50.0, 900.0, 500.0, 930.0], "Long ago")];
+        assert_eq!(format("1S", 900.0, 1600.0, els), "S 900 1600\n0 450 1003 »Long ago\n");
     }
 
     #[test]

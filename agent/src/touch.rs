@@ -23,13 +23,12 @@ fn cs(s: &str) -> CString {
     CString::new(s).unwrap_or_default()
 }
 
-/// JNI handles resolved once per agent thread (global refs, released on drop). The view is
-/// looked up on every gesture, so a recreated activity is picked up.
-pub struct Jni { env: *mut JNIEnv, glv: jclass, instance: jmethodID, on_touch: jmethodID, event: jclass, obtain: jmethodID, recycle: jmethodID, clock: jclass, uptime: jmethodID }
+/// The agent thread is attached to the VM only while it runs Java code: an attached
+/// thread busy reading memory would hold up the garbage collector's thread suspension.
+struct Attached(*mut JNIEnv);
 
-impl Jni {
-    /// Attach this thread to the VM and resolve the classes and methods used.
-    pub fn new() -> Result<Jni, String> {
+impl Attached {
+    fn new() -> Result<Attached, String> {
         let vm = VM.load(Ordering::Relaxed);
         if vm.is_null() {
             return Err("no VM".into());
@@ -39,6 +38,26 @@ impl Jni {
         if attach != JNI_OK || env.is_null() {
             return Err("attach failed".into());
         }
+        Ok(Attached(env))
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        let vm = VM.load(Ordering::Relaxed);
+        unsafe { (**vm).DetachCurrentThread.expect("detach")(vm) };
+    }
+}
+
+/// JNI classes (global refs) and methods, resolved once. The view is looked up on every
+/// gesture, so a recreated activity is picked up.
+pub struct Jni { env: *mut JNIEnv, glv: jclass, instance: jmethodID, on_touch: jmethodID, event: jclass, obtain: jmethodID, recycle: jmethodID, clock: jclass, uptime: jmethodID }
+
+impl Jni {
+    /// Resolve the classes and methods used (attached for the duration only).
+    pub fn new() -> Result<Jni, String> {
+        let a = Attached::new()?;
+        let env = a.0;
         // Every local reference made here dies with this frame; only globals survive.
         if jni!(env, PushLocalFrame, 32) != 0 {
             return Err("no local frame".into());
@@ -46,6 +65,16 @@ impl Jni {
         let r = Resolver { env }.resolve();
         jni!(env, PopLocalFrame, std::ptr::null_mut());
         r
+    }
+
+    /// Run `f` attached to the VM (`env` is valid for this attachment only) with the game's
+    /// view, a local reference that dies with the attachment.
+    fn with_view(&self, f: impl FnOnce(&Jni, jobject) -> Result<(), String>) -> Result<(), String> {
+        let a = Attached::new()?;
+        // The globals belong to `self`, so this copy must not drop them.
+        let s = std::mem::ManuallyDrop::new(Jni { env: a.0, ..*self });
+        let view = jni!(s.env, CallStaticObjectMethodA, s.glv, s.instance, std::ptr::null());
+        f(&s, Resolver { env: s.env }.nonnull(view, "no game view")?)
     }
 
     fn now(&self) -> i64 {
@@ -67,58 +96,61 @@ impl Jni {
     /// Hold a drag from `from` to `to` (like a virtual pad) while `hold` returns true (it is
     /// polled every 50ms), then release.
     pub fn drag_while(&self, from: (f32, f32), to: (f32, f32), mut hold: impl FnMut() -> bool) -> Result<(), String> {
-        let j = Resolver { env: self.env };
-        let view = j.nonnull(jni!(self.env, CallStaticObjectMethodA, self.glv, self.instance, std::ptr::null()), "no game view")?;
-        let down = self.now();
-        let r = (|| {
-            self.send(view, down, 0, from.0, from.1)?;
+        self.with_view(|s, view| {
+            let down = s.now();
+            s.send(view, down, 0, from.0, from.1)?;
             for i in 1..=5 {
                 std::thread::sleep(Duration::from_millis(16));
                 let f = i as f32 / 5.0;
-                self.send(view, down, 2, from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f)?;
+                s.send(view, down, 2, from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f)?;
             }
             while hold() {
                 std::thread::sleep(Duration::from_millis(50));
-                self.send(view, down, 2, to.0, to.1)?;
+                s.send(view, down, 2, to.0, to.1)?;
             }
-            self.send(view, down, 1, to.0, to.1)
-        })();
-        jni!(self.env, DeleteLocalRef, view);
-        r
+            s.send(view, down, 1, to.0, to.1)
+        })
     }
 
     /// Press at `from`, move to `to` over `ms` milliseconds (staying put for a tap or hold),
     /// then release.
     pub fn gesture(&self, from: (f32, f32), to: (f32, f32), ms: u64) -> Result<(), String> {
-        let j = Resolver { env: self.env };
-        let view = j.nonnull(jni!(self.env, CallStaticObjectMethodA, self.glv, self.instance, std::ptr::null()), "no game view")?;
-        let down = self.now();
-        let r = (|| {
-            self.send(view, down, 0, from.0, from.1)?;
-            const STEPS: u64 = 10;
+        const STEPS: u64 = 10;
+        self.with_view(|s, view| {
+            let down = s.now();
+            s.send(view, down, 0, from.0, from.1)?;
             for i in 1..=STEPS {
                 std::thread::sleep(Duration::from_millis(ms / STEPS));
                 let f = i as f32 / STEPS as f32;
                 if from != to {
-                    self.send(view, down, 2, from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f)?;
+                    s.send(view, down, 2, from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f)?;
                 }
             }
-            self.send(view, down, 1, to.0, to.1)
-        })();
-        jni!(self.env, DeleteLocalRef, view);
-        r
+            s.send(view, down, 1, to.0, to.1)
+        })
+    }
+
+    /// Tap several points, each after `wait(i)` returns. A tap is a press and a release back
+    /// to back, so that taps without a wait between them reach the game in one frame.
+    pub fn taps(&self, taps: &[(f32, f32)], mut wait: impl FnMut(usize) -> Result<(), String>) -> Result<(), String> {
+        self.with_view(|s, view| {
+            taps.iter().enumerate().try_for_each(|(i, &(x, y))| {
+                wait(i)?;
+                let down = s.now();
+                s.send(view, down, 0, x, y)?;
+                s.send(view, down, 1, x, y)
+            })
+        })
     }
 }
 
 impl Drop for Jni {
-    /// Release the globals and detach (a thread must not exit while still attached).
+    /// Release the globals.
     fn drop(&mut self) {
-        for g in [self.glv, self.event, self.clock] {
-            jni!(self.env, DeleteGlobalRef, g);
-        }
-        let vm = VM.load(Ordering::Relaxed);
-        if !vm.is_null() {
-            unsafe { (**vm).DetachCurrentThread.expect("detach")(vm) };
+        if let Ok(a) = Attached::new() {
+            for g in [self.glv, self.event, self.clock] {
+                jni!(a.0, DeleteGlobalRef, g);
+            }
         }
     }
 }
