@@ -270,7 +270,7 @@ enum View { Screen, Raw, All }
 struct Ctx { view: View, scale: f32, vp: [f32; 16], fw: f32, fh: f32, vpr: [f32; 4], texcache: u64, rescanned: bool, out: Vec<El>, owned: Vec<u64>, list: bool, player: Option<((f32, f32), usize)> }
 
 impl Ctx {
-    /// Screen rect (frame pixels, top-left origin) of a node's content box.
+    /// Screen rect (points, top-left origin) of a node's content box.
     fn rect(&self, m: &[f32; 16], w: f32, h: f32) -> [f32; 4] {
         let t = mul(&self.vp, m);
         let pt = |x: f32, y: f32| {
@@ -882,9 +882,19 @@ pub(crate) fn game_base() -> Option<u64> {
     Some(b)
 }
 
-/// Size of the game's surface in pixels.
+/// All points are in a surface 900 wide, so that sizes hold for a game window of any size.
 fn frame_size() -> Option<[f32; 2]> {
-    rd(p(p(game_base()? + DIRECTOR) + 0x110) + 0x24)
+    surface().map(|[w, h]| [900.0, (h * 900.0 / w).round()])
+}
+
+/// Size of the game's surface in pixels.
+fn surface() -> Option<[f32; 2]> {
+    rd(p(p(game_base()? + DIRECTOR) + 0x110) + 0x24).filter(|s: &[f32; 2]| s[0] > 0.0)
+}
+
+/// Points for one pixel of the surface.
+fn zoom() -> f32 {
+    surface().map_or(1.0, |s| 900.0 / s[0])
 }
 
 /// Walk the running scene: its class name and the walk state (raw elements).
@@ -895,8 +905,8 @@ fn scan(view: View) -> Result<(String, Ctx), &'static str> {
     if gl == 0 || scene == 0 {
         return Err("loading");
     }
-    let f: [f32; 2] = rd(gl + 0x24).unwrap_or([0.0; 2]);
-    let mut cx = Ctx { view, scale: rd(gl + 0x60).unwrap_or(1.0), vp: [0.0; 16], fw: f[0], fh: f[1], vpr: rd(gl + 0x34).unwrap_or([0.0; 4]), texcache: p(dir + 0x118), rescanned: false, out: Vec::new(), owned: Vec::new(), list: false, player: None };
+    let ([fw, fh], zoom) = (frame_size().unwrap_or([0.0; 2]), zoom());
+    let mut cx = Ctx { view, scale: rd(gl + 0x60).unwrap_or(1.0) * zoom, vp: [0.0; 16], fw, fh, vpr: rd(gl + 0x34).unwrap_or([0.0; 4]).map(|v| v * zoom), texcache: p(dir + 0x118), rescanned: false, out: Vec::new(), owned: Vec::new(), list: false, player: None };
     let (mut a, e) = (p(scene + N_CHILD), p(scene + N_CHILD + 8));
     while a < e && a != 0 && e - a <= 8 * 4096 {
         let c = p(a);
@@ -1149,7 +1159,7 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>, all: bool) -> String {
     let panels = buttons.len();
     buttons.extend(
         vis.iter()
-            .filter(|e| matches!(e.k, Kind::Img | Kind::Pic) && !e.s.starts_with('[') && (0.01..if list_row(e) { 0.2 } else { 0.12 }).contains(&(area(&e.r) / (w * h))))
+            .filter(|e| matches!(e.k, Kind::Img | Kind::Pic) && !e.s.starts_with('[') && (0.01..if list_row(e) { 0.2 } else { 0.125 }).contains(&(area(&e.r) / (w * h))))
             .map(|e| Item { r: e.r, state: state(&e.s), row: list_row(e), ..Default::default() }),
     );
     let mut loose: Vec<&El> = Vec::new();
@@ -1538,7 +1548,7 @@ fn handle(cmd: &str, jni: &mut Option<touch::Jni>) -> String {
             chain::command(cmd[5..].trim(), battle_speed().unwrap_or(1))
         }
         ("st", _) => stats::stats(cmd[2..].trim()),
-        // Tap / hold at a surface point, swipe between two.
+        // Tap / hold at a point, swipe between two.
         ("t", [x, y]) => gesture(jni, (*x, *y), (*x, *y), 60),
         ("t", [x, y, ms]) => gesture(jni, (*x, *y), (*x, *y), dur(*ms)),
         ("s", [x, y, ex, ey, ms]) => gesture(jni, (*x, *y), (*ex, *ey), dur(*ms)),

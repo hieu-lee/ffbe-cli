@@ -29,7 +29,7 @@ WaveBattle
 ```
 ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  s            screen (default)        t T          tap
- h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms; D = u|d|l|r[px] (400) or T
+ h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms; D = u|d|l|r[N] (400) or T
  x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22
  k KEY        key (back|home|menu|enter|N)       w ms         wait (up to 600000)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
@@ -62,7 +62,7 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  pull DEV LOCAL  copy a file from the game's /data/data/ directory out (to refresh tables)
 T = id from the last printed screen | x,y | label text (case-insensitive; exact, then
     prefix, then substring), looked up on the live screen after earlier steps settle
--c  show item centers (x y) in screen px
+-c  show item centers (x y); the screen counts as 900 wide at any size
 ```
 
 Any command first launches the game if it is not running and (re)injects the agent when
@@ -242,9 +242,10 @@ Enable ADB in the BlueStacks settings first.
   bitmap-font glyphs (joined into text), atlas sprites (named from their plist frames),
   touch objects, and buttons. It then hides what large opaque sprites cover and what
   scroll layers clip, and groups texts into the buttons or panels under them. Taps and
-  swipes are delivered in-process as `MotionEvent`s to the cocos GL view, in the same
-  coordinates the screen reports. No display rotation or window-offset guessing is
-  needed. Structure offsets come from the exported
+  swipes are delivered in-process as `MotionEvent`s to the cocos GL view. All points are in a
+  surface 900 wide, whatever the size of the game's window, and are converted to its pixels
+  for a touch. No display rotation or window-offset guessing is needed. Structure offsets come
+  from the exported
   getters of the shipped `libgame.so` (cocos2d-x 3.16).
 - `agent/frames.txt` maps (texture, rect) to the atlas frame name, plus the glyphs of the
   bitmap fonts. To regenerate it, copy the packs out with `ffbe pull` (they live under

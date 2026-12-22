@@ -1,5 +1,5 @@
-//! Touch input injected straight into the cocos2d GL view as MotionEvents, in the same
-//! surface coordinates the snapshot reports. This avoids guessing display rotation, window
+//! Touch input injected straight into the cocos2d GL view as MotionEvents, at the points that
+//! the snapshot reports, converted to pixels of the surface. This avoids guessing display rotation, window
 //! position, or how a stale GL frame sits on the display.
 
 use jni_sys::{jclass, jmethodID, jobject, jvalue, JNIEnv, JavaVM, JNI_OK};
@@ -81,10 +81,10 @@ impl Jni {
         jni!(self.env, CallStaticLongMethodA, self.clock, self.uptime, std::ptr::null())
     }
 
-    /// Deliver one MotionEvent (0 down, 1 up, 2 move) at surface point (x, y).
+    /// Deliver one MotionEvent (0 down, 1 up, 2 move) at point (x, y).
     fn send(&self, view: jobject, down: i64, action: i32, x: f32, y: f32) -> Result<(), String> {
-        let j = Resolver { env: self.env };
-        let args = [jvalue { j: down }, jvalue { j: self.now() }, jvalue { i: action }, jvalue { f: x }, jvalue { f: y }, jvalue { i: 0 }];
+        let (j, zoom) = (Resolver { env: self.env }, crate::zoom());
+        let args = [jvalue { j: down }, jvalue { j: self.now() }, jvalue { i: action }, jvalue { f: x / zoom }, jvalue { f: y / zoom }, jvalue { i: 0 }];
         let ev = j.nonnull(jni!(self.env, CallStaticObjectMethodA, self.event, self.obtain, args.as_ptr()), "obtain")?;
         jni!(self.env, CallBooleanMethodA, view, self.on_touch, [jvalue { l: ev }].as_ptr());
         let r = j.check();

@@ -375,6 +375,11 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
             p
         } else if scene == "ConfirmScene" && tapped.is_some() {
             return String::new(); // a question for the player
+        } else if ["StartupScene", "PostStartupScene", "LoginScene"].contains(&&*scene) {
+            screen = crate::stable(500, 3000, 0);
+            continue; // the game starts
+        } else if let Some([w, h]) = crate::frame_size().filter(|_| scene == "TitleScene") {
+            (0.5 * w, 0.65 * h) // clear of its buttons
         } else if waits < 8 && !tiles.is_empty() && !scan(View::All).is_ok_and(|(_, cx)| cx.out.iter().any(|e| place(&tiles, e).is_some())) {
             // The list or map is still being drawn.
             waits += 1;

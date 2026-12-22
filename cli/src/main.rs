@@ -14,7 +14,7 @@ const PORT: u16 = 47123;
 const SETTLE: &str = "d 250 6000 1500";
 const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  s            screen (default)        t T          tap
- h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms; D = u|d|l|r[px] (400) or T
+ h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms; D = u|d|l|r[N] (400) or T
  x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22
  k KEY        key (back|home|menu|enter|N)       w ms         wait
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
@@ -46,7 +46,7 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  raw          debug node dump         pull DEV LOCAL  copy a game data file out
 T = id from the last printed screen | x,y | label text (case-insensitive; exact, then
     prefix, then substring), looked up on the live screen after earlier steps settle
--c  show item centers (x y) in screen px
+-c  show item centers (x y); the screen counts as 900 wide at any size
 Output: scene, then 'id label' top-to-bottom; '~' disabled, '»' dialog, '?x,y' unlabeled
 button, [name] picture/sprite, LBn% limit gauge, +word panel state.";
 
