@@ -37,7 +37,7 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               unit's normal attack; x2 = cast twice), with hits and damage multipliers
  map [R]      exploration map around you, radius R tiles (default 10; no screen, last)
  mv u3 r5 .. walk tiles on a map: up/down/left/right N (stops early at walls)
- go X,Y       walk to map tile X,Y by the shortest path; a blocked target (NPC, object):
+ go X,Y|NAME  walk to a map tile, or to the nearest thing named so (item shop, chest, npc); a blocked target (NPC, object):
               stop next to it (else within 2 tiles) and tap it to talk/open; avoids
               exits/spots that are not the target (use mv to cross one)
  raw          debug node dump         pull DEV LOCAL  copy a game data file out
@@ -89,8 +89,15 @@ impl Dev {
         }
     }
     fn adb(&self, args: &[&str]) -> String {
-        let o = Command::new(&self.adb).arg("-s").arg(&self.serial).args(args).current_dir("/").output();
-        let o = o.unwrap_or_else(|e| die(&format!("adb: {e}")));
+        let run = || Command::new(&self.adb).arg("-s").arg(&self.serial).args(args).current_dir("/").output().unwrap_or_else(|e| die(&format!("adb: {e}")));
+        let mut o = run();
+        // WSL sometimes fails to start a Windows program: nothing has run yet.
+        for _ in 0..2 {
+            if o.status.success() || !String::from_utf8_lossy(&o.stderr).contains("UtilAcceptVsock") {
+                break;
+            }
+            o = run();
+        }
         if !o.status.success() {
             let err = String::from_utf8_lossy(&o.stderr);
             die(&format!("adb {}: {}", args[0], err.trim()));
@@ -109,7 +116,7 @@ impl Dev {
             match (v[0], v.len()) {
                 ("t", 4) | ("s", 6) => v.last()?.parse::<f32>().ok(),
                 ("x", _) => Some(v.iter().skip(3).step_by(3).filter_map(|f| f.parse().ok()).fold(0.0, f32::max) * 50.0 + 20000.0), // may stand still for a cut-in
-                ("g", 3) | ("to", _) => Some(120000.0), // a long walk, many screens
+                ("g" | "to", _) => Some(120000.0), // a long walk, many screens
                 ("mv", n) => Some(30000.0 * (n - 1) as f32),
                 _ => None,
             }
@@ -255,10 +262,10 @@ fn is_move(m: &str) -> bool {
     m.len() > 1 && m.starts_with(['u', 'd', 'l', 'r']) && m[1..].chars().all(|c| c.is_ascii_digit())
 }
 
-/// The words of a place, up to the next command; a quoted name may hold any word.
-fn place<'a>(a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
+/// The words of a name, up to the next command; a quoted name may hold any word.
+fn name<'a>(cmd: &str, a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
     const COMMANDS: [&str; 17] = ["s", "t", "h", "sw", "x", "k", "w", "n", "start", "i", "own", "st", "chain", "map", "mv", "go", "raw"];
-    let mut words = vec![need("to", a.next())];
+    let mut words = vec![need(cmd, a.next())];
     while let Some(w) = a.next_if(|w| !COMMANDS.contains(w)) {
         words.push(w);
     }
@@ -537,13 +544,18 @@ fn main() {
                 s.push(Step::Agent(format!("mv {}", seq.join(" "))));
             }
             "go" => {
-                let t = need(cmd, a.next());
-                let tile = t.split_once(',').and_then(|(x, y)| Some((x.parse::<i32>().ok()?, y.parse::<i32>().ok()?)));
-                let (x, y) = tile.unwrap_or_else(|| die("go: tile X,Y expected"));
-                s.push(Step::Agent(format!("g {x} {y}")));
+                let tile = |t: &str| t.split_once(',').and_then(|(x, y)| Some((x.parse::<i32>().ok()?, y.parse::<i32>().ok()?)));
+                let to = match a.peek().and_then(|t| tile(t)) {
+                    Some((x, y)) => {
+                        a.next();
+                        format!("{x} {y}")
+                    }
+                    None => name(cmd, &mut a),
+                };
+                s.push(Step::Agent(format!("g {to}")));
             }
             "to" => {
-                let place = place(&mut a);
+                let place = name(cmd, &mut a);
                 s.push(Step::Agent(format!("to {place}")));
             }
             "raw" => {
@@ -655,10 +667,10 @@ mod tests {
     }
 
     #[test]
-    fn a_place_takes_words_up_to_the_next_command() {
+    fn a_name_takes_words_up_to_the_next_command() {
         let words = |s: &str| {
             let mut a = s.split('|').peekable();
-            (place(&mut a), a.count())
+            (name("to", &mut a), a.count())
         };
         assert_eq!(words("earth|shrine|t|Next"), ("earth shrine".into(), 2));
         assert_eq!(words("the|road|to|terra"), ("the road to terra".into(), 0));

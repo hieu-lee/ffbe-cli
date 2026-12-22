@@ -18,8 +18,26 @@ pub struct Map {
     blocked: Vec<bool>,
     pub player: (i32, i32),
     pub moving: bool,
-    /// (kind, tile x, tile y, blocks movement)
-    pub events: Vec<(&'static str, i32, i32, bool)>,
+    pub events: Vec<Event>,
+    /// Opened chests: nothing to do there, but they still block.
+    emptied: Vec<(i32, i32)>,
+}
+
+/// Something on the map: a person, a door, a shop ..
+pub struct Event {
+    /// "npc", "obj", "exit", "spot", "chest" or "stairs".
+    kind: &'static str,
+    /// What the minimap's sign beside it says: "item shop", "side quest" ..
+    what: Option<&'static str>,
+    pub at: (i32, i32),
+    /// Blocks movement.
+    solid: bool,
+}
+
+impl Event {
+    pub fn name(&self) -> &'static str {
+        self.what.unwrap_or(self.kind)
+    }
 }
 
 /// Path -> runs of one direction for `mv`: [(1,0),(2,0),(2,1)] from (0,0) -> ["r2", "d1"].
@@ -47,6 +65,8 @@ fn kind(t: i32) -> Option<&'static str> {
     match t {
         0 => Some("obj"),
         1 => Some("npc"),
+        2 => Some("chest"),
+        3 => Some("stairs"),
         15 => Some("exit"),
         30 => Some("spot"),
         _ => None,
@@ -69,12 +89,12 @@ pub fn read(grid: bool) -> Option<Map> {
     let chips = p(p(p(data + 0x38) + 0x30) + 0x10);
     let blocked = if grid { (0..w * h).map(|i| rd::<u8>(p(chips + 8 * i as u64) + 0x7c) != Some(0)).collect() } else { Vec::new() };
     let pos: [f32; 2] = rd(pl + 0xb0)?;
-    let mut events = Vec::new();
+    let (mut events, mut signs, mut emptied) = (Vec::new(), Vec::new(), Vec::new());
     let list = p(p(data + 0x48) + 0x30);
     let (n, arr) = (p(list).min(2000), p(list + 0x10));
     for i in 0..n {
         let e = p(arr + 8 * i);
-        let (Some(k), Some([x, y])) = (rd::<i32>(e + 0xc8).and_then(kind), rd::<[f32; 2]>(e + 0x24)) else { continue };
+        let (Some(t), Some([x, y])) = (rd::<i32>(e + 0xc8), rd::<[f32; 2]>(e + 0x24)) else { continue };
         if rd::<u8>(e + 0xf4) != Some(1) || (x == 0.0 && y == 0.0) {
             continue; // disabled, or not placed on the map
         }
@@ -82,27 +102,78 @@ pub fn read(grid: bool) -> Option<Map> {
         // position; NPC sprites are drawn off their tile).
         let [ox, oy, cw, ch]: [i32; 4] = rd(e + 0xe0).unwrap_or([0, 0, TILE as i32, TILE as i32]);
         let tile = |v: f32, o: i32, s: i32| ((v + o as f32 + s as f32 / 2.0) / TILE).floor() as i32;
-        events.push((k, tile(x, ox, cw), tile(y, oy, ch), rd::<u8>(e + 0x7c) == Some(1)));
+        let at = (tile(x, ox, cw), tile(y, oy, ch));
+        let solid = rd::<u8>(e + 0x7c) == Some(1);
+        // An opened chest shows its open picture (x offset in the texture).
+        if t == 2 && rd::<i32>(e + 0x84) == Some(406) {
+            emptied.push(at);
+        } else if let Some(kind) = kind(t) {
+            events.push(Event { kind, what: None, at, solid });
+        }
+        signs.extend(sign(t).map(|what| (what, at)));
     }
-    Some(Map { id: data, w, h, blocked, player: (pos[0] as i32, pos[1] as i32), moving: rd::<u8>(pl + 0x3c).is_some_and(|b| b & 2 != 0), events })
+    name(&mut events, &signs);
+    Some(Map { id: data, w, h, blocked, player: (pos[0] as i32, pos[1] as i32), moving: rd::<u8>(pl + 0x3c).is_some_and(|b| b & 2 != 0), events, emptied })
+}
+
+/// A sign names the door or person next to it.
+fn name(events: &mut [Event], signs: &[(&'static str, (i32, i32))]) {
+    for (what, at) in signs {
+        let away = |e: &Event| (e.at.0 - at.0).abs() + (e.at.1 - at.1).abs();
+        let near = events.iter_mut().filter(|e| away(e) <= 3 && matches!(e.kind, "exit" | "npc" | "obj"));
+        if let Some(e) = near.min_by_key(|e| (away(e), e.kind)) {
+            e.what = Some(what);
+        }
+    }
+}
+
+/// Event type of a sign (F_MAP_OBJECT_MST names them by their minimap icons) -> what it says.
+fn sign(t: i32) -> Option<&'static str> {
+    Some(match t {
+        4 => "weapon shop",
+        5 => "armor shop",
+        6 => "accessory shop",
+        7 => "item shop",
+        8 => "material shop",
+        9 => "recipe shop",
+        10 => "alchemist",
+        11 => "smith",
+        12 => "ability maker",
+        13 => "medal exchange",
+        17 => "crystal shop",
+        20 => "main quest",
+        21 | 29 => "side quest",
+        22 => "inn",
+        23 => "colosseum",
+        24 => "chocobo farm",
+        27 => "side quest (done)",
+        28 => "side quest (running)",
+        _ => return None,
+    })
 }
 
 impl Map {
     fn wall(&self, x: i32, y: i32) -> bool {
-        x < 0 || y < 0 || x >= self.w || y >= self.h || self.blocked.get((y * self.w + x) as usize).copied().unwrap_or(true)
+        x < 0 || y < 0 || x >= self.w || y >= self.h || self.emptied.contains(&(x, y)) || self.blocked.get((y * self.w + x) as usize).copied().unwrap_or(true)
     }
     /// Walkable on the way: not a wall, not a blocking event, and not an exit or spot
     /// (stepping on those starts something).
     fn free(&self, x: i32, y: i32) -> bool {
-        !self.wall(x, y) && !self.events.iter().any(|e| (e.1, e.2) == (x, y) && (e.3 || matches!(e.0, "exit" | "spot")))
+        !self.wall(x, y) && !self.events.iter().any(|e| e.at == (x, y) && (e.solid || matches!(e.kind, "exit" | "spot")))
     }
 
-    /// One line for the screen: size, player tile and the nearest (listed) events.
+    /// One line for the screen: size, player tile, all events with a name and the nearest others.
     pub fn summary(&self) -> String {
         let (px, py) = self.player;
         let mut ev: Vec<_> = self.events.iter().collect();
-        ev.sort_by_key(|e| (e.1 - px).abs() + (e.2 - py).abs());
-        let near: Vec<String> = ev.iter().take(10).map(|e| format!("{} {},{}", e.0, e.1, e.2)).collect();
+        ev.sort_by_key(|e| (e.at.0 - px).abs() + (e.at.1 - py).abs());
+        let mut plain = 0;
+        ev.retain(|e| {
+            let named = e.what.is_some() || matches!(e.kind, "chest" | "stairs");
+            plain += i32::from(!named);
+            named || plain <= 8
+        });
+        let near: Vec<String> = ev.iter().map(|e| format!("{} {},{}", e.name(), e.at.0, e.at.1)).collect();
         if near.is_empty() {
             return format!("map {}x{} at {px},{py}", self.w, self.h);
         }
@@ -113,10 +184,10 @@ impl Map {
     pub fn ascii(&self, r: i32) -> String {
         let (px, py) = self.player;
         let (x0, x1, y0, y1) = ((px - r).max(0), (px + r).min(self.w - 1), (py - r).max(0), (py + r).min(self.h - 1));
-        let mut o = format!("map {}x{} rows {y0}..{y1} cols {x0}..{x1} (@ you, n npc, x exit, o obj, s spot)\n", self.w, self.h);
+        let mut o = format!("map {}x{} rows {y0}..{y1} cols {x0}..{x1} (@ you, n npc, x exit, o obj, s spot, c chest, t stairs)\n", self.w, self.h);
         for y in y0..=y1 {
             for x in x0..=x1 {
-                let ev = self.events.iter().find(|e| (e.1, e.2) == (x, y)).map(|e| e.0.chars().next().unwrap_or('?'));
+                let ev = self.events.iter().find(|e| e.at == (x, y)).map(|e| if e.kind == "stairs" { 't' } else { e.kind.chars().next().unwrap_or('?') });
                 let c = if (x, y) == (px, py) {
                     '@'
                 } else if let Some(c) = ev {
@@ -133,10 +204,17 @@ impl Map {
         o
     }
 
+    /// The event with a name like this that is the shortest walk away; the exact name wins, and
+    /// one that can only be neared (behind a fence) comes last.
+    pub fn find(&self, name: &str) -> Option<(i32, i32)> {
+        let like = self.events.iter().filter(|e| e.name().contains(name));
+        like.filter_map(|e| Some((e.name() != name, self.bfs(e.at, 1).is_none(), self.path(e.at)?.len(), e.at))).min().map(|e| e.3)
+    }
+
     /// Shortest walkable path from the player to `to` (or, when `to` itself is blocked, e.g.
     /// an NPC, to a free tile next to it, else within 2 tiles), as tiles after the start.
     pub fn path(&self, to: (i32, i32)) -> Option<Vec<(i32, i32)>> {
-        let enterable = !self.wall(to.0, to.1) && !self.events.iter().any(|e| e.3 && (e.1, e.2) == to);
+        let enterable = !self.wall(to.0, to.1) && !self.events.iter().any(|e| e.solid && e.at == to);
         if enterable {
             return self.bfs(to, 0);
         }
@@ -183,8 +261,9 @@ mod tests {
     use super::*;
 
     fn map(rows: &[&str], player: (i32, i32), events: Vec<(&'static str, i32, i32, bool)>) -> Map {
+        let events = events.into_iter().map(|(kind, x, y, solid)| Event { kind, what: None, at: (x, y), solid }).collect();
         let blocked = rows.iter().flat_map(|r| r.chars().map(|c| c == '#')).collect();
-        Map { id: 1, w: rows[0].len() as i32, h: rows.len() as i32, blocked, player, moving: false, events }
+        Map { id: 1, w: rows[0].len() as i32, h: rows.len() as i32, blocked, player, moving: false, events, emptied: Vec::new() }
     }
 
     #[test]
@@ -221,9 +300,29 @@ mod tests {
     }
 
     #[test]
+    fn the_way_leads_around_an_opened_chest() {
+        let mut m = map(&["...", "..."], (0, 0), vec![]);
+        assert_eq!(m.path((2, 0)).unwrap(), [(1, 0), (2, 0)]);
+        m.emptied.push((1, 0));
+        assert_eq!(m.path((2, 0)).unwrap(), [(0, 1), (1, 1), (2, 1), (2, 0)]);
+    }
+
+    #[test]
+    fn signs_name_what_is_beside_them() {
+        let mut m = map(&["......", "......", "......"], (0, 2), vec![("exit", 4, 1, false), ("npc", 1, 1, true), ("chest", 5, 2, true)]);
+        name(&mut m.events, &[("item shop", (4, 0)), ("side quest", (1, 0))]);
+        assert_eq!(m.summary(), "map 6x3 at 0,2: side quest 1,1; item shop 4,1; chest 5,2");
+        m.events[1].what = Some("side quest (done)");
+        m.events[0].what = Some("side quest");
+        assert_eq!(m.find("side quest"), Some((4, 1)), "not the nearer one that is done");
+        m.events[0].what = Some("item shop");
+        assert_eq!([m.find("shop"), m.find("chest"), m.find("inn")], [Some((4, 1)), Some((5, 2)), None]);
+    }
+
+    #[test]
     fn ascii_marks_player_events_and_edges() {
         let m = map(&["...", ".#.", "..."], (0, 0), vec![("exit", 2, 2, false), ("npc", 2, 0, true)]);
-        assert_eq!(m.ascii(1), "map 3x3 rows 0..1 cols 0..1 (@ you, n npc, x exit, o obj, s spot)\n@.\n.#\n");
+        assert_eq!(m.ascii(1), "map 3x3 rows 0..1 cols 0..1 (@ you, n npc, x exit, o obj, s spot, c chest, t stairs)\n@.\n.#\n");
         assert_eq!(m.summary(), "map 3x3 at 0,0: npc 2,0; exit 2,2");
     }
 }

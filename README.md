@@ -51,7 +51,7 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               provoke, dragon, fire ..; a wrong STAT lists all names); takes the rest of the line
  map [R]      exploration map around you, radius R tiles (default 10; no screen, last)
  mv u3 r5 ..  walk tiles on a map: up/down/left/right N (stops early at walls)
- go X,Y       walk to map tile X,Y by the shortest path; a blocked target (NPC, object):
+ go X,Y|NAME  walk to a map tile, or to the nearest thing named so (item shop, chest, npc); a blocked target (NPC, object):
               stop next to it (else within 2 tiles) and tap it to talk/open; avoids
               exits/spots that are not the target (use mv to cross one)
  start        launch the game, or unstick a hung one (screen off/on; relaunch if windowed)
@@ -95,6 +95,9 @@ Steps run in order:
 - A screen without buttons, such as a result page, continues with a tap anywhere
   (`t 450,800`).
 
+Shops: each product is one line, `Potion Held 0 coin 100 ..`; tapping it opens the page to buy it:
+`ffbe t Potion t buy_town t yes t ok`.
+
 Travel: `ffbe to earth shrine`, `ffbe to "Dalnakya Cavern - Exit"` or `ffbe to raids` (a folder
 of vortex events) finds the place on the maps, goes back or Home when it is elsewhere, scrolls,
 and changes vortex tabs. Story places win over their copies in the vortex. `!X is not open (way:
@@ -102,7 +105,8 @@ and changes vortex tabs. Story places win over their copies in the vortex. `!X i
 
 Battle: foes are items with their HP; tap one to make it the `+target`. A unit panel reads
 `name LB-gauge hp/max mp cmd=`. Tap the panel to act with its queued command (`cmd=attack` by
-default); no `cmd=` means the unit has acted. Swiping only changes the command: down for
+default); no `cmd=` means the unit has acted or cannot act. Ailments follow the HP of units and
+foes: `353/581 sleep 2t`. Swiping only changes the command: down for
 defend, or right for abilities, magic, and LB (marked `+LB`), then pick an entry. Tap the
 panel afterwards. The turn ends once every unit has acted. One call can do a whole turn, for
 example an LB, a defend, and an attack: `ffbe sw Rain r250 t +LB t Rain sw Lasswell d150 t
@@ -148,11 +152,12 @@ ellesperis`, `ffbe i life orb /drop`.
   vision cards, and the espers of the active party.
 
 Exploration (towns, dungeons): on a map screen the last line reads like
-`map 83x87 at 10,45: npc 14,41; exit 5,22; obj 7,47`, which gives your tile and the
-nearest events that are not already items (see below). `ffbe map` draws the area as ASCII,
-with `@` for you, `#` blocked, `.` walkable, `n` NPC, `x` exit, `o` object, and `s` spot.
-Plan a route, then send it in one call: `ffbe mv u3 r5 d2`, or `ffbe go 5,22` for the
-shortest path. Walking into an exit
+`map 83x87 at 10,45: npc 14,41; item shop 33,7; obj 7,47`, which gives your tile, everything that
+the minimap names (shops, inn, chests, stairs, quests), and the nearest other events, unless they
+are already items (see below). `ffbe map` draws the area as ASCII,
+with `@` for you, `#` blocked, `.` walkable, `n` NPC, `x` exit, `o` object, `c` chest, `t` stairs, and `s` spot.
+Plan a route, then send it in one call: `ffbe mv u3 r5 d2`, or `ffbe go 5,22` or
+`ffbe go item shop` for the shortest path. Walking into an exit
 changes the map. Events on screen are also items (`7 npc 4,23`): when standing next to
 one, tap it to talk or open it; from farther away `go` to it, which walks next to it
 (or within 2 tiles if nothing nearer is reachable) and taps it. Conversations then show as
