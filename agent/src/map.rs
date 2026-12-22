@@ -27,7 +27,8 @@ pub struct Map {
 pub struct Event {
     /// "npc", "obj", "exit", "spot", "chest" or "stairs".
     kind: &'static str,
-    /// What the minimap's sign beside it says: "item shop", "side quest" ..
+    /// A name that tells more: what the minimap's sign beside it says ("item shop", "side quest"),
+    /// or "locked chest".
     what: Option<&'static str>,
     pub at: (i32, i32),
     /// Blocks movement.
@@ -104,11 +105,16 @@ pub fn read(grid: bool) -> Option<Map> {
         let tile = |v: f32, o: i32, s: i32| ((v + o as f32 + s as f32 / 2.0) / TILE).floor() as i32;
         let at = (tile(x, ox, cw), tile(y, oy, ch));
         let solid = rd::<u8>(e + 0x7c) == Some(1);
-        // An opened chest shows its open picture (x offset in the texture).
+        // An opened chest shows its open picture (x offset in the texture); one that was opened
+        // on an earlier visit for good has no picture at all and does not block.
         if t == 2 && rd::<i32>(e + 0x84) == Some(406) {
             emptied.push(at);
+        } else if t == 2 && rd::<i32>(e + 0x68) == Some(0) {
+            continue;
         } else if let Some(kind) = kind(t) {
-            events.push(Event { kind, what: None, at, solid });
+            // The picture of a chest that needs a key is in the third row of the texture.
+            let what = (t == 2 && rd::<i32>(e + 0x88) == Some(116)).then_some("locked chest");
+            events.push(Event { kind, what, at, solid });
         }
         signs.extend(sign(t).map(|what| (what, at)));
     }
@@ -276,6 +282,13 @@ mod tests {
         let p = m.path((3, 1)).unwrap();
         assert_eq!((p.len(), p.last()), (5, Some(&(3, 1))));
         assert!(p.iter().all(|t| t.1 != 1 || t.0 == 3), "never through the wall row");
+    }
+
+    #[test]
+    fn a_chest_comes_before_a_nearer_locked_one() {
+        let mut m = map(&["....."], (1, 0), vec![("chest", 0, 0, false), ("chest", 4, 0, false)]);
+        m.events[0].what = Some("locked chest");
+        assert_eq!((m.find("chest"), m.find("locked")), (Some((4, 0)), Some((0, 0))));
     }
 
     #[test]
