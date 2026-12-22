@@ -67,6 +67,8 @@ struct Folders {
     /// the tab.
     roots: HashMap<String, (String, usize)>,
     folders: HashMap<String, (String, Vec<Tile>)>,
+    /// The areas that the server opens: some have an older copy of the same name that it does not.
+    served: HashSet<String>,
 }
 
 impl Folders {
@@ -74,6 +76,7 @@ impl Folders {
         let text = rule_text(db, "event_banner_tree.json");
         let tile = |c: &&str| Some(Tile { area: top(c, "area_id")?, dungeon: top(c, "dungeon_id")?, label: top(c, "label"), opens: top(c, "parent_id") });
         Folders {
+            served: summon::events(db).into_iter().map(|e| e.0).collect(),
             roots: elements(&text, "roots").into_iter().filter_map(|r| Some((top(r, "area_id")?, (top(r, "parent_id")?, part(r, "tab").parse().ok()?)))).collect(),
             folders: members(part(&text, "parents"))
                 .into_iter()
@@ -143,7 +146,10 @@ fn name(db: &Db, kind: &str, id: &str) -> String {
 
 /// The way to the best match of "[KIND] NAME|ID", from the world down.
 fn route(db: &Db, q: &str) -> Vec<Step> {
-    let q = q.trim().to_lowercase().replace('\u{2019}', "'");
+    let q = match q.trim().to_lowercase().replace('\u{2019}', "'") {
+        q if q == "vortex" => format!("world {VORTEX}"),
+        q => q,
+    };
     let (level, whole) = find(db, None, &q);
     // A kind word may also start a name: "Land of Darkness".
     match q.split_once(' ').filter(|(k, _)| level > 1 && PLACES.iter().any(|p| p.0 == *k)) {
@@ -155,26 +161,28 @@ fn route(db: &Db, q: &str) -> Vec<Step> {
 /// How well the best match fits (see `fit`), and the way to it.
 fn find(db: &Db, only: Option<&str>, want: &str) -> (u8, Vec<Step>) {
     let level = |id: &str, name: &str| if id == want { Some(0) } else { fit(&name.replace('\u{2019}', "'"), want) };
-    let mut best = None;
-    for (rank, (_, table, key, names, prefix)) in PLACES.iter().enumerate().filter(|p| only.is_none_or(|k| k == p.1 .0)) {
-        db.texts(names, prefix).each(|l| {
-            let Some((id, name)) = field(l, "key").and_then(|k| Some((k.strip_prefix(prefix)?.to_string(), field(l, "v")?))) else { return };
-            let Some(level) = level(&id, &name) else { return };
-            let row = db.mst(table, key).get(&id);
-            // Story places before their copies in the vortex, unless only a copy has that very name.
-            let score = (level != 0, field(&row, "9Pb24aSy").as_deref() == Some(VORTEX), level, rank, id.parse::<u64>().unwrap_or(u64::MAX));
-            if !row.is_empty() && best.as_ref().is_none_or(|(s, _)| score < *s) {
-                best = Some((score, row));
-            }
-        });
-    }
-    // A row names the places above it by their keys.
-    let mut way: Vec<Step> = Vec::new();
-    for kind in ["world", "land", "area", "dungeon", "town", "quest"] {
-        let id = PLACES.iter().find(|p| p.0 == kind).and_then(|p| field(&best.as_ref()?.1, p.2)).filter(|id| !matches!(id.as_str(), "" | "0"));
-        way.extend(id.map(|id| Step { kind, name: name(db, kind, &id), id, folder: false }));
-    }
     folders(db, |f| {
+        let mut best = None;
+        for (rank, (_, table, key, names, prefix)) in PLACES.iter().enumerate().filter(|p| only.is_none_or(|k| k == p.1 .0)) {
+            db.texts(names, prefix).each(|l| {
+                let Some((id, name)) = field(l, "key").and_then(|k| Some((k.strip_prefix(prefix)?.to_string(), field(l, "v")?))) else { return };
+                let Some(level) = level(&id, &name) else { return };
+                let row = db.mst(table, key).get(&id);
+                // Story places before their copies in the vortex, unless only a copy has that very name.
+                let vortex = field(&row, "9Pb24aSy").as_deref() == Some(VORTEX);
+                let closed = vortex && field(&row, "uv60hgDW").is_some_and(|area| !f.served.contains(&area));
+                let score = (level != 0, vortex, level, closed, rank, id.parse::<u64>().unwrap_or(u64::MAX));
+                if !row.is_empty() && best.as_ref().is_none_or(|(s, _)| score < *s) {
+                    best = Some((score, row));
+                }
+            });
+        }
+        // A row names the places above it by their keys.
+        let mut way: Vec<Step> = Vec::new();
+        for kind in ["world", "land", "area", "dungeon", "town", "quest"] {
+            let id = PLACES.iter().find(|p| p.0 == kind).and_then(|p| field(&best.as_ref()?.1, p.2)).filter(|id| !matches!(id.as_str(), "" | "0"));
+            way.extend(id.map(|id| Step { kind, name: name(db, kind, &id), id, folder: false }));
+        }
         // A folder is named only there.
         let named = f.folders.iter().filter(|_| only.is_none()).filter_map(|(id, (label, _))| Some((level("", label)?, f.way(id, 0)?)));
         let named = named.min_by_key(|(level, way)| (*level, way.len(), way[0].id.clone()));
@@ -413,6 +421,9 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
                 screen = crate::stable(500, 6000, 0);
             }
             continue;
+        } else if let Some([w, h]) = crate::frame_size().filter(|_| scene.starts_with("Result")) {
+            // The results of a quest: several pages of one scene, some without a button.
+            item(&UP).unwrap_or((0.5 * w, 0.8 * h))
         } else if waits < 4 && item(&UP).is_none() {
             // The way out may still have to appear, like "Next" after a summon.
             waits += 1;
@@ -459,6 +470,7 @@ fn to_banner(jni: &mut Option<touch::Jni>, q: &str) -> String {
         return r;
     }
     let mut tabs = [&*tab, "pay", "free", "limited"].into_iter();
+    let mut missed = 0;
     for _ in 0..8 {
         let screen = crate::stable(250, 6000, 1500);
         let banners = banners();
@@ -471,6 +483,10 @@ fn to_banner(jni: &mut Option<touch::Jni>, q: &str) -> String {
         } else if banners.iter().any(is) {
             // Its button is disabled, or a window lies over it.
             let off = scan(View::All).is_ok_and(|(_, cx)| cx.out.iter().any(|e| e.k == Kind::Off && banners.iter().any(|b| b.0 == e.node && is(b))));
+            missed += 1;
+            if !off && missed < 3 {
+                continue; // drags get lost when the machine is busy
+            }
             return format!("!{id} {name} {}\n", if off { "is used up" } else { "is covered: close the window first" });
         } else if let Some(p) = item(&screen, &[&entry]) {
             p
@@ -565,16 +581,17 @@ mod tests {
         let mst = |f: &str, s: &str| g.write(&format!("data/static/mst_decoded/F_{f}_MST.ndjson"), s);
         text("WORLD_NAME", &[("DUNGEONS_NAME_1", "Lapis"), ("DUNGEONS_NAME_2", "Dimensional Vortex")]);
         text("LAND_NAME", &[("LAND_NAME_11", "Grandshelt")]);
-        text("AREA_NAME", &[("AREA_NAME_111", "Grandshelt Isles"), ("AREA_NAME_725", "The Gathering"), ("AREA_NAME_729", "A Promise Beyond Time"), ("AREA_NAME_218", "Cactuar Dunes")]);
-        text("DUNGEON_NAME", &[("DUNGEONS_NAME_72902", "Earth Shrine"), ("DUNGEONS_NAME_11101", "Earth Shrine"), ("DUNGEONS_NAME_21801", "Desert"), ("DUNGEONS_NAME_21802", "Quest of Doom")]);
+        text("AREA_NAME", &[("AREA_NAME_111", "Grandshelt Isles"), ("AREA_NAME_725", "The Gathering"), ("AREA_NAME_729", "A Promise Beyond Time"), ("AREA_NAME_218", "Cactuar Dunes"), ("AREA_NAME_950", "Daily Challenge"), ("AREA_NAME_1044", "Daily Challenge")]);
+        text("DUNGEON_NAME", &[("DUNGEONS_NAME_72902", "Earth Shrine"), ("DUNGEONS_NAME_11101", "Earth Shrine"), ("DUNGEONS_NAME_21801", "Desert"), ("DUNGEONS_NAME_21802", "Quest of Doom"), ("DUNGEONS_NAME_21803", "Vortex Dungeon 1")]);
         text("TOWN_NAME", &[("TOWN_NAME_1101", "Town of Mitra")]);
         text("MISSION", &[("MISSION_NAME_1110102", "Earth Shrine - Exit"), ("MISSION_NAME_7290201", "Mitra Under Siege")]);
         mst("WORLD", "{\"9Pb24aSy\":\"1\"}\n{\"9Pb24aSy\":\"2\"}\n");
         mst("LAND", "{\"Esxe71j3\":\"11\",\"9Pb24aSy\":\"1\"}\n");
-        mst("AREA", "{\"uv60hgDW\":\"111\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\"}\n{\"uv60hgDW\":\"729\",\"9Pb24aSy\":\"2\",\"Esxe71j3\":\"21\"}\n{\"uv60hgDW\":\"218\",\"9Pb24aSy\":\"2\",\"Esxe71j3\":\"21\"}\n");
+        mst("AREA", "{\"uv60hgDW\":\"111\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\"}\n{\"uv60hgDW\":\"729\",\"9Pb24aSy\":\"2\",\"Esxe71j3\":\"21\"}\n{\"uv60hgDW\":\"218\",\"9Pb24aSy\":\"2\",\"Esxe71j3\":\"21\"}\n{\"uv60hgDW\":\"950\",\"9Pb24aSy\":\"2\"}\n{\"uv60hgDW\":\"1044\",\"9Pb24aSy\":\"2\"}\n");
+        g.write("rules/event_archive.json", r#"{"events": [{"area": "1044", "name": "Daily Challenge"}]}"#);
         mst(
             "DUNGEON",
-            "{\"U9iHsau3\":\"72902\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"729\"}\n{\"U9iHsau3\":\"11101\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\"}\n{\"U9iHsau3\":\"21801\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n{\"U9iHsau3\":\"21802\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n",
+            "{\"U9iHsau3\":\"72902\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"729\"}\n{\"U9iHsau3\":\"11101\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\"}\n{\"U9iHsau3\":\"21801\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n{\"U9iHsau3\":\"21802\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n{\"U9iHsau3\":\"21803\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n",
         );
         mst("TOWN", "{\"Gh92V3Tx\":\"1101\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\"}\n");
         mst(
@@ -598,6 +615,8 @@ mod tests {
         assert_eq!(way("quest of doom"), "world 2 Dimensional Vortex > area 218 Cactuar Dunes > dungeon 21802 Quest of Doom");
         assert_eq!(way("nowhere"), "");
         let vortex = "world 2 Dimensional Vortex";
+        assert_eq!(way("Vortex"), vortex);
+        assert_eq!(way("daily challenge"), format!("{vortex} > area 1044 Daily Challenge"), "the copy that is open");
         assert_eq!(way("cactuar dunes"), format!("{vortex} > area 218 Cactuar Dunes"), "a tile of the vortex itself");
         assert_eq!(way("story events"), format!("{vortex} > area 725 Story Events"));
         assert_eq!(way("promise beyond"), format!("{vortex} > area 725 Story Events > dungeon 72901 A Promise Beyond Time"));

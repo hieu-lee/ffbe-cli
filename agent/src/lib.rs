@@ -29,14 +29,18 @@ const THREAD: &str = "ffbe-agent";
 const FRAMES_TABLE: &str = include_str!("../frames.txt");
 
 // cocos2d::Node
+const N_SCALE: u64 = 0x44; // x, y
+const N_POS: u64 = 0x50;
+const N_ANCHOR: u64 = 0x70; // in points
 const N_SIZE: u64 = 0x80;
 const N_TF: u64 = 0xcc; // _transform: node-to-parent (Mat4), refreshed every drawn frame
 const N_CHILD: u64 = 0x178; // Vector<Node*> begin,end
 const N_PARENT: u64 = 0x190;
 const N_VIS: u64 = 0x1f9;
+const N_FREE: u64 = 0x1fa; // _ignoreAnchorPointForPosition
 const N_OPA: u64 = 0x218; // _displayedOpacity
-const HDR: u64 = N_SIZE; // node bytes read in one go: N_SIZE ..= N_OPA
-const HDR_LEN: usize = (N_OPA - N_SIZE + 1) as usize;
+const HDR: u64 = N_SCALE; // node bytes read in one go: N_SCALE ..= N_OPA
+const HDR_LEN: usize = (N_OPA - HDR + 1) as usize;
 const LABEL_TXT: u64 = 0x328; // Label::_utf8Text
 const SPR_TEX: u64 = 0x368; // Sprite::_texture
 const SPR_RECT: u64 = 0x408; // Sprite::_rect
@@ -443,9 +447,7 @@ impl Ctx {
         }
         if info.1 {
             let t = sstr(n + LABEL_TXT).split_whitespace().collect::<Vec<_>>().join(" ");
-            // The header makes its numbers anew all the time, and places them a frame later.
-            let unplaced = r[0].abs() < 0.5 && t.bytes().all(|b| b.is_ascii_digit() || b == b',');
-            return (!t.is_empty() && !unplaced).then_some((Kind::Text, t, r));
+            return (!t.is_empty()).then_some((Kind::Text, t, r));
         }
         None
     }
@@ -459,14 +461,25 @@ impl Ctx {
             if stack.len() > 100_000 {
                 break;
             }
-            // One read for the node fields used here (size .. displayed opacity).
+            // One read for the node fields used here (scale .. displayed opacity).
             let Some(h) = rd::<[u8; HDR_LEN]>(n + HDR) else { continue };
             let f32at = |o: u64| f32::from_ne_bytes(h[(o - HDR) as usize..][..4].try_into().unwrap_or_default());
             let u64at = |o: u64| u64::from_ne_bytes(h[(o - HDR) as usize..][..8].try_into().unwrap_or_default());
             if depth > 48 || h[(N_VIS - HDR) as usize] != 1 || h[(N_OPA - HDR) as usize] < 8 {
                 continue;
             }
-            let tf: [f32; 16] = std::array::from_fn(|i| f32at(N_TF + 4 * i as u64));
+            let mut tf: [f32; 16] = std::array::from_fn(|i| f32at(N_TF + 4 * i as u64));
+            if tf == ID {
+                // Maybe not drawn yet, like the numbers of the header, which are made anew all
+                // the time: place it as drawing will.
+                let at = |i: usize| {
+                    let o = 4 * i as u64;
+                    let (scale, anchor) = (f32at(N_SCALE + o), f32at(N_ANCHOR + o));
+                    let free = if h[(N_FREE - HDR) as usize] != 0 { anchor } else { 0.0 };
+                    (scale, f32at(N_POS + o) + free - anchor * scale)
+                };
+                ((tf[0], tf[12]), (tf[5], tf[13])) = (at(0), at(1));
+            }
             let m = mul(&parent, &tf);
             let r = self.rect(&m, f32at(N_SIZE), f32at(N_SIZE + 4));
             let info = class_info(n);
@@ -691,6 +704,10 @@ fn timed_taps(jni: &mut Option<touch::Jni>, taps: &[(f32, f32, u32)]) -> Result<
     })
 }
 
+fn battle_speed() -> Option<u32> {
+    rd(game_base()? + BATTLE_SPEED)
+}
+
 fn battle_manager() -> u64 {
     game_base().map_or(0, |b| p(b + BATTLE_STATE + 0x38))
 }
@@ -782,6 +799,9 @@ fn battle(els: &mut Vec<El>, foes: Vec<Foe>, field: bool, mid: f32) {
             }
         }
     }
+    if let (Some(e), Some(n)) = (els.iter_mut().find(|e| e.s == "speed"), battle_speed()) {
+        e.s = format!("speed x{n}");
+    }
     // Numbers outside the unit panels are damage, healing and effect counters, except the turn's.
     let turn = els.iter().find(|e| e.s == "turn").map(|e| e.r);
     let turn = |e: &El| turn.is_some_and(|r| (r[1]..=r[3]).contains(&center(&e.r).1));
@@ -805,6 +825,15 @@ fn battle(els: &mut Vec<El>, foes: Vec<Foe>, field: bool, mid: f32) {
         })
         .collect();
     els.retain(|e| !drop.contains(&e.node) || e.k != Kind::Text);
+    // Not "Fire Resistance", which would come before the skill "Fire" as a name to tap; only with
+    // a value in its row, as a skill may have such a name too.
+    let values: Vec<[f32; 4]> = els.iter().filter(|e| pct(e)).map(|e| e.r).collect();
+    for e in els.iter_mut() {
+        let valued = values.iter().any(|v| v[0] > e.r[0] && (e.r[1]..e.r[3]).contains(&center(v).1));
+        if let Some(element) = e.s.strip_suffix(" Resistance").filter(|_| valued) {
+            e.s = format!("res {element}");
+        }
+    }
 }
 
 /// Load address of libgame.so (cached once found).
@@ -1301,14 +1330,18 @@ fn loading(s: &str, waiting: usize) -> bool {
 }
 
 /// Whether two screens list the same items at the same places, but for the few pixels that a
-/// button floats up and down.
+/// button floats up and down, a long text that scrolls by in a narrow line, and the money on
+/// Home, whose numbers are made anew all the time.
 fn still(a: &str, b: &str) -> bool {
-    let at = |v: &str| v.parse::<i32>().ok();
-    let near = |(a, b): (&str, &str)| a == b || at(a).zip(at(b)).is_some_and(|(a, b)| (a - b).abs() < 12);
+    let near = |a: &str, b: &str| a == b || a.parse::<i32>().ok().zip(b.parse::<i32>().ok()).is_some_and(|(a, b)| (a - b).abs() < 12);
+    let money = |t: &str| t.starts_with("coin ") && t.contains(" dia");
     let same = |(a, b): (&str, &str)| {
-        let (mut a, mut b) = (a.splitn(4, ' '), b.splitn(4, ' '));
-        let head = a.next() == b.next() && near((a.next().unwrap_or(""), b.next().unwrap_or(""))) && near((a.next().unwrap_or(""), b.next().unwrap_or("")));
-        head && a.next() == b.next()
+        let row = |l: &str| l.splitn(4, ' ').map(String::from).collect::<Vec<_>>();
+        match (&row(a)[..], &row(b)[..]) {
+            ([i, _, _, text], [j, _, _, other]) if money(text) && money(other) => i == j,
+            ([i, x, y, text], [j, u, v, other]) => i == j && text == other && near(y, v) && (near(x, u) || text.len() > 30),
+            _ => a == b,
+        }
     };
     a == b || a.lines().count() == b.lines().count() && a.lines().zip(b.lines()).all(same)
 }
@@ -1325,7 +1358,7 @@ fn plays() -> bool {
 fn stable(settle: u64, max: u64, react: u64) -> String {
     let ms = Duration::from_millis;
     let mark = std::mem::take(&mut *MARK.lock().unwrap_or_else(|e| e.into_inner()));
-    let (t0, mut since, mut last, mut reacted) = (Instant::now(), Instant::now(), String::new(), mark.is_empty());
+    let (t0, mut since, mut first, mut last, mut reacted) = (Instant::now(), Instant::now(), String::new(), String::new(), mark.is_empty());
     let mut opened = false;
     loop {
         let t = Instant::now();
@@ -1338,8 +1371,12 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
             let (old, new) = (mark.split_once('\n').unwrap_or_default(), s.split_once('\n').unwrap_or_default());
             opened = !mark.is_empty() && old.0 != new.0;
             idle = plays || !(opened && old.1 == new.1) && my_move(&s);
-            if !still(&s, &last) {
-                (last, since) = (s, Instant::now());
+            // Compared with the first screen of a still time, so that slow movement adds up; the
+            // newest one with all its numbers is returned.
+            if !still(&s, &first) {
+                (first, last, since) = (s.clone(), s, Instant::now());
+            } else if s.len() >= last.len() {
+                last = s;
             }
         } else {
             reacted = true;
@@ -1455,8 +1492,7 @@ fn handle(cmd: &str, jni: &mut Option<touch::Jni>) -> String {
         ("i", _) => data::info(cmd[1..].trim()),
         ("own", _) => data::own(cmd[3..].trim()),
         ("chain", _) => {
-            let speed = game_base().and_then(|b| rd::<u32>(b + BATTLE_SPEED)).unwrap_or(1);
-            chain::command(cmd[5..].trim(), speed)
+            chain::command(cmd[5..].trim(), battle_speed().unwrap_or(1))
         }
         ("st", _) => stats::stats(cmd[2..].trim()),
         // Tap / hold at a surface point, swipe between two.
@@ -1658,9 +1694,10 @@ mod tests {
             el(Kind::Text, [68.0, 250.0, 182.0, 278.0], "Ice Resistance", 5),
             el(Kind::Text, [290.0, 250.0, 320.0, 278.0], "-50%", 6),
             el(Kind::Text, [600.0, 400.0, 640.0, 428.0], "250%", 9),
+            el(Kind::Text, [80.0, 900.0, 180.0, 930.0], "Crush Resistance", 12),
         ];
         battle(&mut menu, foes(), false, 450.0);
-        assert_eq!(format("1BattleAbilityMenuScene", 900.0, 1600.0, menu, false), "BattleAbilityMenuScene 900 1600\n0 198 72 Ochu 340/850 sleep 2t\n1 553 73 Ochu\n2 194 264 Ice Resistance -50%\n3 620 414 250%\n");
+        assert_eq!(format("1BattleAbilityMenuScene", 900.0, 1600.0, menu, false), "BattleAbilityMenuScene 900 1600\n0 198 72 Ochu 340/850 sleep 2t\n1 553 73 Ochu\n2 194 264 res Ice -50%\n3 620 414 250%\n4 130 915 Crush Resistance\n");
     }
 
     #[test]
@@ -1689,6 +1726,10 @@ mod tests {
         assert!(!still(&s(884, "free 1"), &s(920, "free 1")));
         assert!(!still(&s(884, "3 left"), &s(884, "2 left")));
         assert!(!still(&s(884, "free 1"), ""));
+        let skill = |x: i32, t: &str| format!("UnitTopScene 900 1552\n0 {x} 342 {t}\n");
+        assert!(still(&skill(169, "Boost ATK and MAG by 2000% for units"), &skill(90, "Boost ATK and MAG by 2000% for units")));
+        assert!(!still(&skill(169, "Rain"), &skill(90, "Rain")));
+        assert!(still(&skill(623, "coin 627 dia 3,170"), &skill(568, "coin 627 dia")));
     }
 
     #[test]

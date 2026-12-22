@@ -21,7 +21,7 @@ WaveBattle
 6 auto
 7 memory
 8 reload
-9 speed
+9 speed x1
 ```
 
 ## Usage
@@ -125,9 +125,9 @@ for abilities, magic, and LB (marked `+LB`), then pick an entry; `(unavailable)`
 say why one cannot be used. What needs a target waits for a tap on a unit or foe. Tap the
 panel afterwards. The turn ends once every unit has acted. One call can do a whole turn, for
 example an LB, a defend, and an attack: `ffbe sw Rain r250 t +LB t Rain sw Lasswell d150 t
-Lasswell t Grim`. `auto` toggles auto battle, `speed` cycles the battle speed, and `memory`
-repeats the last turn's commands. The skill menu also lists the target's non-zero
-resistances. Use `i <unit name>` to plan: for example, a companion whose abilities "fill LB
+Lasswell t Grim`. `auto` toggles auto battle, `speed` (`speed x1` to `speed x3`) cycles the
+battle speed, and `memory` repeats the last turn's commands. The skill menu also lists the
+target's non-zero resistances (`res Fire -50%`). Use `i <unit name>` to plan: for example, a companion whose abilities "fill LB
 gauge for all allies" makes LB missions easy.
 
 Chaining: hits of different units on the same foe, at most 20 frames apart, chain for more
