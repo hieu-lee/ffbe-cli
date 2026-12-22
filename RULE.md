@@ -78,9 +78,10 @@ the slow objective is done. If a hit would kill too soon, let the others `defend
 | Objective | How |
 | --- | --- |
 | Use a limit burst, "N or more" | Wait until `LB100%`, then `sw UNIT r250 t +LB t UNIT`. Fill faster with skills that fill LB (`i UNIT /LB+`) and by defending while foes attack |
+| Use a named spell or skill ("Use Fire") | Exactly that one: Fira does not count for Fire. `i Fire` tells who learns it; take that unit along for the quest |
 | Use magic / white / black / green magic | Any spell of that colour. The skill list shows it: `mp 10 black 3`. `Cura` counts as white |
 | Deal fire (ice, ..) damage | A spell or skill of that element. "2 or more times" counts uses. An `En-` spell (`Enfira`) gives the element to normal attacks |
-| Evoke an esper, or a named one | The unit with the esper on it, at `evoke gauge 10/10`: `sw UNIT r250 t ESPER-SKILL t UNIT` |
+| Evoke an esper, or a named one | The unit with the esper on it, at `evoke gauge 10/10`: `sw UNIT r250 t ESPER-SKILL t UNIT`. The esper of the companion counts too: the list of companions shows it |
 | Defeat X with a limit burst, magic, an esper | Weaken X with the others, then finish it with that. Keep the rest on `defend` |
 | No magic, no items, no limit bursts, no recovery magic | Do not use `auto` with units that would. Plain attacks are safe |
 | Clear without an ally being KO'd | Heal in time, `defend` before big attacks; units that are too weak stay home |
@@ -295,6 +296,9 @@ The last line of a map screen lists the places with their tiles. `ffbe go chest`
 - Fights come up on the way: win them and send the same `go` again. Save MP for the boss, heal
   between fights from the unit menu or with items.
 - `locked chest` needs a key; leave it when you have none.
+- `!no path` or `!no way to 'chest'` although the screen lists one: something lies across the way
+  (`#` on `map`), or the way leads through another exit. Go through the exits that you can reach
+  (`go X,Y`) first; a boss, a person, or a switch often clears it.
 - Some walls are hidden paths: `map` shows them as `.`. A chest that seems out of reach usually
   has one.
 - Talk to people in towns when a quest asks for it; `Quest Report` on the area page tells which.
@@ -302,7 +306,8 @@ The last line of a map screen lists the places with their tiles. `ffbe go chest`
 ## 9. Espers
 
 `ffbe i esper NAME /fought` tells the story quest where an esper is won, `ffbe own esper` what you
-have. The quest must be open: play the story up to it.
+have. The quest must be open: play the story up to it. Golem, Shiva, and Ramuh are in hidden dungeons
+that no story quest opens; the same line, and `ffbe to` that dungeon, tell the steps that open them.
 
 1. Before the fight: `ffbe i esper NAME` and `ffbe i MONSTER` for its element, weakness, and
    attacks. Use the weakness, resist its element, and never attack with its own element.
@@ -330,8 +335,9 @@ and what is `NEW` now?
 | --- | --- |
 | `!no item matching '..'` | Read the screen printed below it; use the id or the exact name |
 | The screen does not change | `ffbe w 1500`, then `ffbe`. Still the same: `t 450,800` or `k back` |
-| `!no way out of ..Scene` | `k back`, or tap the button that leaves; tell the maintainer |
-| `the game is not responding` | `ffbe start` |
+| `!no way out of ..Scene` | Back was tried already: look at the screen and tap what leaves it; tell the maintainer |
+| `the game does not respond` | `ffbe start` relaunches it; what a running quest gave so far is lost |
+| `the game slept and is awake again` | The message says whether something was done, and the screen as it is now follows. Compare it before you go on: never repeat a `yes` blindly |
 | A tap did the wrong thing | `k back` or `cancel`; never `yes` to a question you did not want |
 | A battle seems stuck | `ffbe s`: a dialog (`n`), an unfinished pick (`t list_return`), or a unit with `cmd=` left |
 | Wrong or missing information | Compare with `ffbe raw` (all sprites and texts), then tell the maintainer |

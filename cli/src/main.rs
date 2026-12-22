@@ -19,7 +19,7 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  k KEY        key (back|home|menu|enter|N)       w ms         wait
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
               summon up to the list of its results; from that list, closes it
- start        launch the game, or unstick a hung one (screen off/on; relaunch if windowed)
+ start        launch the game; wake it when it sleeps, relaunch it when it hangs
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
               world, or vortex event by name or id; stops where its quests are listed (a quest: at
               its start page). KIND = dungeon town quest area land world. Also the game's pages:
@@ -60,6 +60,11 @@ fn sq(s: &str) -> String {
 
 /// Latest live screen fetched this run, for error output: (agent reply, -c, cache file).
 static LIVE: std::sync::Mutex<Option<(String, bool, PathBuf)>> = std::sync::Mutex::new(None);
+
+/// Without a new picture for so many ms the game does not load, it sleeps or hangs. To wake one
+/// that loads could hang it.
+const SLEEPS: u64 = 8000;
+const HANGS: &str = "the game does not respond (ffbe start relaunches it)";
 
 /// Print "!message" and exit 1. When a live screen was fetched this run (steps may already
 /// have changed the game), it follows the error and replaces the cache, so ids stay current.
@@ -151,6 +156,10 @@ impl Dev {
     fn hung(&self) -> bool {
         self.sh("dumpsys window | grep mCurrentFocus").contains("Not Responding")
     }
+    /// Whether the game has not drawn for `ms`, or is gone and does not answer.
+    fn frozen(&self, ms: u64) -> bool {
+        self.agent("u").trim().parse::<u64>().map_or(true, |t| t > ms)
+    }
     fn wait_ms(ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
     }
@@ -161,16 +170,17 @@ impl Dev {
         if let Some(screen) = self.agent("v;d").strip_prefix(AGENT_VER) {
             return Some(screen.to_string());
         }
-        if self.running() {
-            self.attach();
-        } else {
+        if !self.running() {
             self.start();
+        } else if !self.attach() {
+            die(HANGS);
         }
         None
     }
 
-    /// Push the embedded agent and attach it, replacing an older one.
-    fn attach(&self) {
+    /// Push the embedded agent and attach it, replacing an older one. A game that hangs does not
+    /// take it.
+    fn attach(&self) -> bool {
         if AGENT.is_empty() {
             die("a debug build has no agent: use cargo build --release");
         }
@@ -184,52 +194,62 @@ impl Dev {
         let src = self.host_path(&local.display().to_string());
         let remote = format!("/data/local/tmp/ffbe-{AGENT_VER}.so");
         self.adb(&["push", &src, &remote]);
-        self.sh(&format!(
-            "chmod 755 {remote}; cmd activity attach-agent {} {remote}",
-            self.pkg
-        ));
-        for _ in 0..30 {
+        self.sh(&format!("chmod 755 {remote}"));
+        for i in 0..30 {
+            // Again after a while: a game that was just launched may not have been ready.
+            if i % 10 == 0 {
+                self.sh(&format!("cmd activity attach-agent {} {remote}", self.pkg));
+            }
             if self.agent("v").trim() == AGENT_VER {
                 // Only now: the new agent needs the old file to unload it.
                 self.sh(&format!("for f in /data/local/tmp/ffbe-*.so; do [ $f = {remote} ] || rm -f $f; done"));
-                return;
+                return true;
             }
             Dev::wait_ms(200);
         }
-        die("agent did not start (is the game running and debuggable?)");
+        false
     }
 
-    /// Launch the game, or cycle the screen off/on when it already runs so that it gets a
-    /// fresh pause/resume (a cold start often misses its resume signal and hangs on a black
-    /// screen). A freeform desktop window (BlueStacks Desktop) is switched to fullscreen; the
-    /// game sizes its GL surface only once, so one that started freeform is relaunched, like
-    /// one that Android reports as not responding.
-    fn start(&self) {
-        const CYCLE: &str = "input keyevent 26; sleep 1.5; input keyevent 26; sleep 1; wm dismiss-keyguard"; // a key for the game itself would hang it here
+    /// Bring the game to the front and turn the screen off and on: a fresh pause and resume for
+    /// a game that Android paused and did not resume. Whether it draws then.
+    fn wake(&self) -> bool {
         let p = &self.pkg;
-        let mode = format!("dumpsys activity activities 2>/dev/null | grep -m1 '{p}.*mode=' | grep -o 'mode=[a-z]*'");
-        let freeform = || self.sh(&mode).trim() == "mode=freeform";
-        if self.running() && !freeform() && !self.hung() {
-            self.sh(CYCLE);
-            // BlueStacks may still have been opening its window for the game.
-            if !freeform() {
-                return;
-            }
+        self.sh(&format!("dumpsys activity activities | grep topResumedActivity | grep -q {p}/ || monkey -p {p} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1"));
+        self.sh("input keyevent SLEEP; sleep 1.5; input keyevent WAKEUP; sleep 1; wm dismiss-keyguard"); // a key for the game itself would hang it here
+        (0..20).any(|_| {
+            Dev::wait_ms(500);
+            !self.frozen(500)
+        })
+    }
+
+    /// Launch the game, or wake it when it already runs; one that hangs is relaunched. It gets a
+    /// window of its own size: on BlueStacks Desktop a change of the size, also to the full
+    /// screen, makes Android build the game's screen anew, which can hang it.
+    fn start(&self) {
+        let p = &self.pkg;
+        if self.running() && !self.hung() && (self.agent("v").trim() == AGENT_VER || self.attach()) && (!self.frozen(SLEEPS) || self.wake()) && !self.agent("d").starts_with('!') {
+            return;
         }
-        self.sh(&format!(
-            "am force-stop {p}; monkey -p {p} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; for i in $(seq 50); do m=$({mode}); \
-             [ \"$m\" = mode=fullscreen ] && break; case \"$(dumpsys window | grep mCurrentFocus)\" in *{p}*) \
-             [ \"$m\" = mode=freeform ] && input keycombination KEYCODE_META_LEFT KEYCODE_CTRL_LEFT KEYCODE_DPAD_UP;; esac; sleep 0.2; done"
-        ));
-        self.attach();
-        for _ in 0..90 {
-            if !self.agent("d").starts_with('!') {
-                break;
+        self.sh(&format!("am force-stop {p}; am start --windowingMode 5 -n $(cmd package resolve-activity --brief {p} | tail -1)"));
+        if !self.attach() {
+            die("agent did not start (is the game debuggable?)");
+        }
+        // A start can miss its resume signal, before or after the first picture.
+        let (mut fine, mut failed) = (0, 0);
+        for i in 1..90 {
+            if self.frozen(SLEEPS) || i % 30 == 0 {
+                failed += i32::from(!self.wake());
+                if failed > 2 {
+                    die(HANGS);
+                }
+            }
+            fine = if self.agent("d").starts_with('!') || self.frozen(1000) { 0 } else { fine + 1 };
+            if fine > 4 {
+                return;
             }
             Dev::wait_ms(500);
         }
-        Dev::wait_ms(3000);
-        self.sh(CYCLE);
+        die(HANGS);
     }
 }
 
@@ -373,19 +393,47 @@ struct Session {
 }
 
 impl Session {
+    /// Remember this screen, also for error output.
+    fn keep(&mut self, screen: &str) {
+        if frame(screen).is_some() {
+            (self.screen, self.live) = (screen.to_string(), true);
+            *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.screen.clone(), self.coords, self.dev.file("screen")));
+        }
+    }
     /// Take an agent reply: a screen, or "!error" optionally followed by the screen.
     fn accept(&mut self, out: String) {
         let (err, screen) = match out.strip_prefix('!') {
             Some(e) => e.split_once('\n').unwrap_or((e, "")),
             None => ("", out.as_str()),
         };
-        if frame(screen).is_some() {
-            (self.screen, self.live) = (screen.to_string(), true);
-            *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.screen.clone(), self.coords, self.dev.file("screen")));
+        self.keep(screen);
+        if err == "frozen" {
+            if !self.dev.wake() {
+                die(HANGS);
+            }
+            // Taps that waited may have changed the screen.
+            let now = self.dev.agent(SETTLE);
+            self.keep(&now);
+            die(if self.ran {
+                "the game slept and is awake again: see below which steps were done, then go on"
+            } else {
+                "the game slept and is awake again; nothing was done: run the command again"
+            });
         }
         if !err.is_empty() || !self.live {
             die(if err.is_empty() { "no reply from agent" } else { err });
         }
+    }
+    /// Go to a place. A window without a button that leads out closes with Android's Back.
+    fn travel(&mut self, place: &str) {
+        let to = || Step::Agent(format!("to {place}"));
+        self.push(to());
+        let mut out = self.dev.sh(&script(std::mem::take(&mut self.queue)));
+        if out.starts_with("!no way out") {
+            out = self.dev.sh(&script(vec![Step::Shell("input keyevent 4;".into()), to()]));
+        }
+        self.ran = true;
+        self.accept(out);
     }
     /// Run queued steps in one round trip, then wait for the screen to react and settle.
     fn flush(&mut self) {
@@ -511,7 +559,7 @@ impl Session {
     }
     fn print(&self, coords: bool) {
         if parse_screen(&self.screen).is_empty() && self.dev.hung() {
-            die("the game is not responding (ffbe start relaunches it)");
+            die(HANGS);
         }
         print!("{}", render(&self.screen, coords));
         let _ = std::fs::write(self.dev.file("screen"), &self.screen);
@@ -597,7 +645,7 @@ fn main() {
             }
             "to" => {
                 let place = name(cmd, &mut a);
-                s.push(Step::Agent(format!("to {place}")));
+                s.travel(&place);
             }
             "raw" => {
                 s.settle_pending();
@@ -639,6 +687,7 @@ fn main() {
                     if let Some((x, y)) = play {
                         waited = false;
                         let out = s.dev.agent(&format!("t {x} {y};d 300 700")); // it never settles
+                        s.ran = true;
                         s.accept(out);
                         continue;
                     }

@@ -20,6 +20,18 @@ const PLACES: [(&str, &str, &str, &str, &str); 6] = [
 /// The world whose areas are the vortex's event tiles: many copies of story places.
 const VORTEX: &str = "2";
 
+/// Dungeons that no story quest opens, and what does (the game's texts do not tell).
+const HIDDEN: [(&str, &str); 3] = [
+    ("Zadehl Southersands", "in Zadehl Westersands - Exploration talk to the man who lies in the sand, fetch water from the oasis in the middle of the map, and give it to him"),
+    ("Lanzelt Mountains", "in Wolfsfang Peak - Exploration beat the Frost Dragon in the western cave, which makes a tree fall over the gap in the east; cross it, go on through the caves behind it, and end the exploration at the goal there, not at the western one"),
+    ("Thunder Summit", "in Felicitas Town talk to the woman at the ability shop, the one at the item shop, and the old man at the chocobo ranch, then give him a Turbo Ether (item shop)"),
+];
+
+/// What to add to a line that names a hidden dungeon: how to open it.
+pub fn hidden(line: &str) -> String {
+    HIDDEN.iter().find(|h| line.contains(h.0)).map_or(String::new(), |(place, how)| format!("; {place} is hidden, to open it: {how}"))
+}
+
 /// The vortex's tabs.
 const TABS: [&str; 5] = ["event", "training", "special", "enemy", "trial"];
 /// The tiles of Home's carousel (and the small one above it).
@@ -329,7 +341,11 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
     let way = menu.map_or_else(|| route(&Db::new(package_dir()), q), |t| vec![Step { kind: "menu", id: t.to_string(), name: t.to_string(), folder: false }]);
     let (menu, footer) = (menu.is_some(), menu.is_some_and(|t| FOOTER.contains(t)));
     let Some(goal) = way.last() else { return format!("!no place '{}'\n", q.trim()) };
-    let locked = || format!("!{} is not open (way: {})\n", goal.name, way.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(" > "));
+    let locked = || {
+        let way = way.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(" > ");
+        // One line: the rest of the answer is the screen.
+        format!("!{} is not open (way: {way}){}\n", goal.name, hidden(&way))
+    };
     let vortex = way[0].id == VORTEX;
     // The places from which the way did not go on; the tile tapped last and where it was.
     let (mut left, mut tapped, mut waits) = (HashSet::new(), None, 0);
@@ -340,6 +356,9 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
     let mut screen = crate::stable(250, 6000, 1500);
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(110) {
+        if crate::frozen() {
+            return "!frozen\n".into();
+        }
         let (tiles, scene) = (tiles(), class(scene()).trim_start_matches(|c: char| c.is_ascii_digit()).to_string());
         let at: [i32; 4] = crate::location();
         let here = (scene.clone(), at, tiles.iter().flat_map(|t| t.3.clone()).collect::<Vec<_>>());
@@ -592,6 +611,14 @@ mod tests {
         let at = |id: &str, scene: &str| arrived(&Step { kind: "menu", id: id.into(), name: String::new(), folder: false }, scene, [0; 4]);
         assert!(at("home", "HomeScene") && at("unit", "UnitTopScene") && at("gacha", "GachaTopScene"));
         assert!(!at("unit", "HomeScene") && !at("gacha", "GachaDetailScene"));
+    }
+
+    #[test]
+    fn a_hidden_dungeon_tells_how_it_opens() {
+        let told = hidden("fought in Lanzelt Mountains - Demon's Den, Trial of the Ice Demon");
+        assert!(told.starts_with("; Lanzelt Mountains is hidden, to open it: in Wolfsfang Peak"), "{told}");
+        assert!(!HIDDEN.iter().any(|h| h.1.contains('\n')), "one line, the next would count as the screen");
+        assert_eq!(hidden("fought in Inferno Hollow - Fire Beast's Lair"), "");
     }
 
     #[test]

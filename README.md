@@ -61,7 +61,7 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  go X,Y|NAME  walk to a map tile, or to the nearest thing named so (item shop, chest, harvest, goal, npc); a blocked target (NPC, object):
               stop next to it (else within 2 tiles) and tap it to talk/open; avoids
               exits/goals/spots that are not the target (use mv to cross one)
- start        launch the game, or unstick a hung one (screen off/on; relaunch if windowed)
+ start        launch the game; wake it when it sleeps, relaunch it when it hangs
  raw          debug node dump
  pull DEV LOCAL  copy a file from the game's /data/data/ directory out (to refresh tables)
 T = id from the last printed screen | x,y | label text (case-insensitive; exact, then

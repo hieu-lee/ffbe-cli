@@ -153,9 +153,9 @@ fn class(o: u64) -> std::sync::Arc<str> {
 /// title pictures, the icons of buffs over a battle and empty party slots. (Large mission stars repeat the plate's "+clear".)
 fn decor(n: &str) -> bool {
     const STARTS: [&str; 7] = ["commonR_AreaTitle", "battle_unit_", "battle_bg_", "battle_icon_buff_", "battle_icon_debuff_", "common_tabNavi", "common_ability_gd"];
-    const ENDS: [&str; 23] = [
+    const ENDS: [&str; 24] = [
         "gradation", "line_basic", "status_bonus", "DecoFrame", "frame_bottom", "_separate", "exp_gauge", "status_up_mini", "_bg_black", "tab_bg", "effect_tab_on", "spotLight", "unit_icon_on", "statusbg", "missionstar", "missionstar_frame",
-        "missionstar_silver", "backing_text", "unit_exp", "unit_limit_exp", "unit_magic_lv", "num_slider_bg", "drop_bonus",
+        "missionstar_silver", "backing_text", "unit_exp", "unit_limit_exp", "unit_magic_lv", "num_slider_bg", "drop_bonus", "TitleSub_Plate",
     ];
     STARTS.iter().any(|d| n.starts_with(d)) || ENDS.iter().any(|d| n.ends_with(d))
 }
@@ -969,6 +969,20 @@ fn zoom() -> f32 {
     surface().map_or(1.0, |s| 900.0 / s[0])
 }
 
+/// How long the game has not drawn a frame: it notes the time of each (`Director::_lastUpdate`).
+fn undrawn() -> Duration {
+    let last = game_base().and_then(|b| rd::<u64>(p(b + DIRECTOR) + 0x1a8)).unwrap_or(0);
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    let now = now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64;
+    if last == 0 { Duration::ZERO } else { Duration::from_nanos(now.saturating_sub(last)) }
+}
+
+/// The game hangs, sleeps (Android paused it and never resumed it), or is not on the screen.
+fn frozen() -> bool {
+    undrawn() > Duration::from_secs(10)
+}
+
 /// Walk the running scene: its class name and the walk state (raw elements).
 fn scan(view: View) -> Result<(String, Ctx), &'static str> {
     let base = game_base().ok_or("nogame")?;
@@ -1606,6 +1620,7 @@ fn handle(cmd: &str, jni: &mut Option<touch::Jni>) -> String {
     let dur = |v: f32| v.clamp(0.0, 30000.0) as u64;
     match (name, &n[..]) {
         ("v", _) => VERSION.into(),
+        ("u", _) => undrawn().as_millis().to_string(),
         ("r", _) => snapshot(View::Raw),
         ("a", _) => snapshot(View::All),
         // Scroll the map or list so that the point comes into the middle.
@@ -1660,7 +1675,9 @@ fn handle(cmd: &str, jni: &mut Option<touch::Jni>) -> String {
         }
         ("d", n) => {
             let ms = |i: usize| n.get(i).map_or(0, |v| *v as u64);
-            with_info(stable(ms(0), ms(1), ms(2)))
+            let s = with_info(stable(ms(0), ms(1), ms(2)));
+            // The items stay readable when the game hangs, but no tap works any more.
+            if frozen() { format!("!frozen\n{s}") } else { s }
         }
         _ => format!("!bad command: {cmd}\n"),
     }
@@ -1791,7 +1808,7 @@ mod tests {
 
     #[test]
     fn decoration_is_not_reported() {
-        assert!(["battle_unit_wait", "battle_unit_off", "unit_exp_gauge", "unit_status_up_mini", "battle_icon_buff_attack", "battle_icon_debuff_mind", "commonR_AreaTitle_dungeon-2"].iter().all(|f| decor(f)));
+        assert!(["battle_unit_wait", "battle_unit_off", "unit_exp_gauge", "unit_status_up_mini", "battle_icon_buff_attack", "battle_icon_debuff_mind", "commonR_AreaTitle_dungeon-2", "Expedition_TitleSub_Plate"].iter().all(|f| decor(f)));
         assert!(["unit_wait_icon_on", "battle_com_auto_btn", "quest_missionstar_mini"].iter().all(|f| !decor(f)));
     }
 

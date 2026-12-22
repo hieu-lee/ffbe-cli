@@ -1102,7 +1102,7 @@ fn info_in(root: &str, q: &str) -> String {
         show.lines = summon::event(&db, &best.id);
     }
     if k.tag == "esper" {
-        show.lines.extend(monster::esper(&db, &best.name));
+        show.lines.extend(monster::esper(&db, &best.name).map(|f| f.clone() + &crate::route::hidden(&f)));
     }
     if k.tag == "monster" {
         let ids: Vec<String> = found.iter().filter(|m| m.kind.tag == k.tag && m.name == best.name).map(|m| m.id.clone()).collect();

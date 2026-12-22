@@ -19,8 +19,9 @@ pub struct Map {
     pub player: (i32, i32),
     pub moving: bool,
     pub events: Vec<Event>,
-    /// Opened chests: nothing to do there, but they still block.
-    emptied: Vec<(i32, i32)>,
+    /// Tiles that block without being in `blocked`: opened chests, barriers that the story clears
+    /// later, and all tiles of a solid event that is larger than one (it is in `events` too).
+    shut: Vec<(i32, i32)>,
 }
 
 /// Something on the map: a person, a door, a shop ..
@@ -62,7 +63,8 @@ pub fn runs(from: (i32, i32), path: &[(i32, i32)]) -> Vec<String> {
 }
 
 /// Event type (F_MAP_OBJECT_MST) -> what it is to the player; story triggers and hidden scripts
-/// are skipped, and so are hidden paths (16): the collision grid shows them.
+/// are skipped, and so is 16: a hidden path, which the collision grid shows, or, when solid, an
+/// invisible barrier, which only `shut` shows.
 fn kind(t: i32) -> Option<&'static str> {
     match t {
         0 => Some("obj"),
@@ -93,7 +95,7 @@ pub fn read(grid: bool) -> Option<Map> {
     let chips = p(p(p(data + 0x38) + 0x30) + 0x10);
     let blocked = if grid { (0..w * h).map(|i| rd::<u8>(p(chips + 8 * i as u64) + 0x7c) != Some(0)).collect() } else { Vec::new() };
     let pos: [f32; 2] = rd(pl + 0xb0)?;
-    let (mut events, mut signs, mut emptied) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut events, mut signs, mut shut) = (Vec::new(), Vec::new(), Vec::new());
     let list = p(p(data + 0x48) + 0x30);
     let (n, arr) = (p(list).min(2000), p(list + 0x10));
     for i in 0..n {
@@ -108,10 +110,13 @@ pub fn read(grid: bool) -> Option<Map> {
         let tile = |v: f32, o: i32, s: i32| ((v + o as f32 + s as f32 / 2.0) / TILE).floor() as i32;
         let at = (tile(x, ox, cw), tile(y, oy, ch));
         let solid = rd::<u8>(e + 0x7c) == Some(1);
+        if solid && (kind(t).is_none() || cw.max(ch) > TILE as i32) {
+            shut.extend(covered([x + ox as f32, y + oy as f32], [cw, ch]));
+        }
         // An opened chest shows its open picture (x offset in the texture); one that was opened
         // on an earlier visit for good has no picture at all and does not block.
         if t == 2 && rd::<i32>(e + 0x84) == Some(406) {
-            emptied.push(at);
+            shut.push(at);
         } else if t == 2 && rd::<i32>(e + 0x68) == Some(0) {
             continue;
         } else if let Some(kind) = kind(t) {
@@ -124,7 +129,14 @@ pub fn read(grid: bool) -> Option<Map> {
     name(&mut events, &signs);
     let player = (pos[0] as i32, pos[1] as i32);
     harvest(&mut USED.lock().unwrap_or_else(|e| e.into_inner()), data, player, &mut events);
-    Some(Map { id: data, w, h, blocked, player, moving: rd::<u8>(pl + 0x3c).is_some_and(|b| b & 2 != 0), events, emptied })
+    Some(Map { id: data, w, h, blocked, player, moving: rd::<u8>(pl + 0x3c).is_some_and(|b| b & 2 != 0), events, shut })
+}
+
+/// The tiles under a collision box: its corner and size in map pixels.
+fn covered(corner: [f32; 2], size: [i32; 2]) -> impl Iterator<Item = (i32, i32)> {
+    let [x, y] = corner.map(|v| (v / TILE).round() as i32);
+    let [w, h] = size.map(|v| ((v as f32 / TILE).round() as i32).clamp(1, 20));
+    (0..w * h).map(move |i| (x + i % w, y + i / w))
 }
 
 /// Harvested points stay in the map's data. The player harvests by stepping on one, so those
@@ -182,7 +194,7 @@ fn sign(t: i32) -> Option<&'static str> {
 
 impl Map {
     fn wall(&self, x: i32, y: i32) -> bool {
-        x < 0 || y < 0 || x >= self.w || y >= self.h || self.emptied.contains(&(x, y)) || self.blocked.get((y * self.w + x) as usize).copied().unwrap_or(true)
+        x < 0 || y < 0 || x >= self.w || y >= self.h || self.shut.contains(&(x, y)) || self.blocked.get((y * self.w + x) as usize).copied().unwrap_or(true)
     }
     /// Walkable on the way: not a wall, not a blocking event, and not an exit, goal or spot
     /// (stepping on those starts something).
@@ -303,7 +315,7 @@ mod tests {
     fn map(rows: &[&str], player: (i32, i32), events: Vec<(&'static str, i32, i32, bool)>) -> Map {
         let events = events.into_iter().map(|(kind, x, y, solid)| Event { kind, what: None, at: (x, y), solid }).collect();
         let blocked = rows.iter().flat_map(|r| r.chars().map(|c| c == '#')).collect();
-        Map { id: 1, w: rows[0].len() as i32, h: rows.len() as i32, blocked, player, moving: false, events, emptied: Vec::new() }
+        Map { id: 1, w: rows[0].len() as i32, h: rows.len() as i32, blocked, player, moving: false, events, shut: Vec::new() }
     }
 
     #[test]
@@ -364,8 +376,15 @@ mod tests {
     fn the_way_leads_around_an_opened_chest() {
         let mut m = map(&["...", "..."], (0, 0), vec![]);
         assert_eq!(m.path((2, 0)).unwrap(), [(1, 0), (2, 0)]);
-        m.emptied.push((1, 0));
+        m.shut.push((1, 0));
         assert_eq!(m.path((2, 0)).unwrap(), [(0, 1), (1, 1), (2, 1), (2, 0)]);
+    }
+
+    #[test]
+    fn a_box_covers_its_tiles() {
+        let tiles = |corner, size| covered(corner, size).collect::<Vec<_>>();
+        assert_eq!(tiles([2320.0, 1334.0], [116, 174]), [(40, 23), (41, 23), (40, 24), (41, 24), (40, 25), (41, 25)]);
+        assert_eq!(tiles([255.0, 168.0], [58, 58]), [(4, 3)], "a person stands between tiles");
     }
 
     #[test]
