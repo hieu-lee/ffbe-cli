@@ -7,7 +7,7 @@
 
 use crate::data::{self, field};
 
-/// Highest chain bonus in percent. Passives can raise it to 700, but no table row tells who has them.
+/// Highest chain bonus in percent. Passives raise it to at most 700; `st` tells a unit's own limit.
 const CAP: i32 = 300;
 /// Largest distance in ticks between two hits of a chain.
 const WINDOW: i32 = 20;
@@ -42,6 +42,10 @@ pub struct Attack {
     pub sure: bool,
     /// Tag-team attack (effect 165): the unit chains with itself, and a hit counts as this many.
     tag: i32,
+    /// What passives of the unit add to the highest chain bonus ("chaincap" of `st`).
+    limit: i32,
+    /// How much its multiplier counts for a plan.
+    weight: f32,
 }
 
 /// Decode a row of F_ABILITY_MST, F_MAGIC_MST, F_LIMITBURST_MST or F_UNIT_MST (normal attack).
@@ -55,7 +59,10 @@ pub fn attack(row: &str) -> Option<Attack> {
         list("Ha9G5sCS").split('@').nth(i).and_then(|p| p.split(',').nth(1)?.parse().ok()).unwrap_or(1)
     });
     let mut hits = Vec::new();
-    for (i, effect) in list("a9DvZ70c").split('@').enumerate() {
+    let frames = list("a9DvZ70c");
+    // A single list of frames is that of the effect that deals the damage.
+    let only = types.iter().position(|t| DAMAGE.contains(t)).filter(|_| !frames.contains('@')).unwrap_or(0);
+    for (i, effect) in frames.split('@').enumerate().map(|(i, f)| (i + only, f)) {
         if types.get(i).is_some_and(|t| !t.is_empty() && !DAMAGE.contains(t)) {
             continue;
         }
@@ -79,7 +86,7 @@ pub fn attack(row: &str) -> Option<Attack> {
     };
     // A unit row names its limit burst too.
     let burst = field(row, "PR2HIc71").is_some() && field(row, "3HriTp6B").is_none();
-    (!hits.is_empty()).then_some(Attack { hits, lead, last: 0, sure: sure && !burst, tag })
+    (!hits.is_empty()).then_some(Attack { hits, lead, last: 0, sure: sure && !burst, tag, limit: 0, weight: 1.0 })
 }
 
 impl Attack {
@@ -125,7 +132,7 @@ fn play(attacks: &[Attack], taps: &[i32]) -> Plan {
             _ => (chain, per) = (0, 0),
         }
         last = Some((tick, u, h.elems));
-        let mult = 1.0 + per.min(CAP) as f32 / 100.0;
+        let mult = 1.0 + per.min(CAP + attacks[u].limit) as f32 / 100.0;
         p.chain = p.chain.max(chain);
         p.peak = p.peak.max(mult);
         sums[u].0 += mult * h.share as f32;
@@ -140,7 +147,7 @@ fn play(attacks: &[Attack], taps: &[i32]) -> Plan {
 pub fn plan(attacks: &[Attack], speed: u32) -> Plan {
     let speed = speed.clamp(1, 3) as i32;
     let mut taps: Vec<i32> = Vec::new();
-    let gain = |taps: &[i32]| play(&attacks[..taps.len()], taps).mults.iter().sum::<f32>();
+    let gain = |taps: &[i32]| play(&attacks[..taps.len()], taps).mults.iter().zip(attacks).map(|(m, a)| m * a.weight).sum::<f32>();
     for round in 0..3 {
         for u in 0..attacks.len() {
             if round == 0 {
@@ -180,15 +187,28 @@ impl std::fmt::Display for Plan {
     }
 }
 
+/// One attack of the command: name, casts, what the unit adds to the highest chain bonus, and
+/// whether it is the finisher.
+fn order(part: &str) -> (&str, usize, i32, bool) {
+    let (part, finish) = part.strip_prefix("finish ").map_or((part, false), |p| (p, true));
+    // Names end in "+1" too; chain limits come in steps of 20 or more.
+    let number = |n: &str| n.parse::<i32>().ok().filter(|n| *n >= 20);
+    let (part, limit) = part.rsplit_once(" +").and_then(|(a, n)| Some((a.trim(), number(n)?))).unwrap_or((part, 0));
+    let (name, n) = part.rsplit_once(" x").and_then(|(a, n)| Some((a, n.parse().ok()?))).unwrap_or((part, 1));
+    (name, n, limit, finish)
+}
+
 /// `chain A / B xN / ...`: the best tap frames for `x`, for abilities, magic, limit bursts, or
-/// units (their normal attack) by name or id; "xN" = cast N times in a row.
+/// units (their normal attack) by name or id; "xN" = cast N times in a row, "+N" = the unit's
+/// chaincap, "finish A" = the attack that has to land on the top of the chain.
 pub fn command(q: &str, speed: u32) -> String {
     let (mut attacks, mut names) = (Vec::new(), Vec::new());
     for part in q.split('/').map(str::trim) {
-        let (name, n) = part.rsplit_once(" x").and_then(|(a, n)| Some((a, n.parse::<usize>().ok()?))).unwrap_or((part, 1));
+        let (name, n, limit, finish) = order(part);
         let Some((label, one)) = data::attack(name, attack) else { return format!("!no attack named '{name}'\n") };
         names.push(if one.sure { label } else { format!("~{label}") });
-        attacks.push((1..n.clamp(1, 6)).fold(one.clone(), |a, _| a.then(&one)));
+        let all = (1..n.clamp(1, 6)).fold(one.clone(), |a, _| a.then(&one));
+        attacks.push(Attack { limit: limit.min(400), weight: if finish { 10.0 } else { 1.0 }, ..all });
     }
     if !(2..=6).contains(&attacks.len()) {
         return "!chain: 2 to 6 attacks expected, for example chain bolting strike / 100000202\n".into();
@@ -224,6 +244,28 @@ mod tests {
         assert!(!attack(r#"{"PR2HIc71":"100000102","Af2Pc0Jz":"1","2kq0BpnD":"1","a9DvZ70c":"3:20:3:2-59:80:3:2"}"#).unwrap().sure);
         // Normal attack of a unit: its row also names the limit burst.
         assert!(attack(r#"{"3HriTp6B":"100000102","PR2HIc71":"100000102","rtw4F6hn":"1","a9DvZ70c":"15:60:3:2-36:40:3:2"}"#).unwrap().sure);
+    }
+
+    #[test]
+    fn orders_name_casts_limit_and_finisher() {
+        assert_eq!(order("bolting strike x2"), ("bolting strike", 2, 0, false));
+        assert_eq!(order("finish True Octaslash +200"), ("True Octaslash", 1, 200, true));
+        assert_eq!(order("finish A x3 +100"), ("A", 3, 100, true));
+        assert_eq!(order("True Undermine +1"), ("True Undermine +1", 1, 0, false));
+    }
+
+    #[test]
+    fn a_finisher_lands_on_the_top_of_the_chain() {
+        // One list of frames for several effects: the damage is the last one.
+        let burst = get(r#"{"PR2HIc71":"207002407","2kq0BpnD":"163@24@1","PI18xnkD":"0@0@0","Jn6BbR2P":"0,0,0,0,0,0,0,1","a9DvZ70c":"509:100:2:2"}"#);
+        assert_eq!(burst.hits, [Hit { tick: 509, cast: 0, share: 100, elems: 128 }]);
+        let twice = get(BOLTING).then(&get(BOLTING));
+        let finish = Attack { limit: 200, weight: 10.0, ..burst };
+        let p = plan(&[twice.clone(), twice, finish], 1);
+        assert_eq!((p.mults[2], p.peak), (6.0, 6.0));
+        // It is tapped first, because it takes longest.
+        assert_eq!(p.taps[2], 0);
+        assert!(p.taps[0] > 300);
     }
 
     #[test]

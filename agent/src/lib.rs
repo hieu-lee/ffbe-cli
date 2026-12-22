@@ -149,10 +149,10 @@ fn class(o: u64) -> std::sync::Arc<str> {
     class_info(o).0
 }
 
-/// Frames that only decorate: gradients, borders, gauge bars, lit tabs, stat-up arrows and
-/// empty party slots. (Large mission stars repeat the plate's "+clear".)
+/// Frames that only decorate: gradients, borders, gauge bars, lit tabs, stat-up arrows,
+/// title pictures, the icons of buffs over a battle and empty party slots. (Large mission stars repeat the plate's "+clear".)
 fn decor(n: &str) -> bool {
-    const STARTS: [&str; 4] = ["battle_unit_", "battle_bg_", "common_tabNavi", "common_ability_gd"];
+    const STARTS: [&str; 7] = ["commonR_AreaTitle", "battle_unit_", "battle_bg_", "battle_icon_buff_", "battle_icon_debuff_", "common_tabNavi", "common_ability_gd"];
     const ENDS: [&str; 23] = [
         "gradation", "line_basic", "status_bonus", "DecoFrame", "frame_bottom", "_separate", "exp_gauge", "status_up_mini", "_bg_black", "tab_bg", "effect_tab_on", "spotLight", "unit_icon_on", "statusbg", "missionstar", "missionstar_frame",
         "missionstar_silver", "backing_text", "unit_exp", "unit_limit_exp", "unit_magic_lv", "num_slider_bg", "drop_bonus",
@@ -488,8 +488,8 @@ impl Ctx {
                     }
                     // Animation parts only name a button that has nothing else.
                     let k = if area(&r) > 0.05 * self.fw * self.fh && !path.starts_with("spritestudio/") { Kind::Img } else { Kind::Anon };
-                    // Map tiles, ambient effects and the Home backdrop are scenery.
-                    let scenery = ["mapchip", "map_effect", "battle_bg"].iter().any(|p| stem.starts_with(p));
+                    // Map tiles, ambient effects, sparkling stars and the Home backdrop are scenery.
+                    let scenery = ["mapchip", "map_effect", "battle_bg", "loginbonus_st"].iter().any(|p| stem.starts_with(p));
                     (!scenery && !matches!(stem, "" | "fill" | "cc_2x2_white_image")).then(|| (k, format!("[{stem}]"), r))
                 }
                 None => None,
@@ -1791,7 +1791,7 @@ mod tests {
 
     #[test]
     fn decoration_is_not_reported() {
-        assert!(["battle_unit_wait", "battle_unit_off", "unit_exp_gauge", "unit_status_up_mini"].iter().all(|f| decor(f)));
+        assert!(["battle_unit_wait", "battle_unit_off", "unit_exp_gauge", "unit_status_up_mini", "battle_icon_buff_attack", "battle_icon_debuff_mind", "commonR_AreaTitle_dungeon-2"].iter().all(|f| decor(f)));
         assert!(["unit_wait_icon_on", "battle_com_auto_btn", "quest_missionstar_mini"].iter().all(|f| !decor(f)));
     }
 

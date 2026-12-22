@@ -30,11 +30,11 @@ const HIT: usize = ONE + 4;
 const CHAIN: usize = ONE + 13;
 const NONE: i32 = i32::MAX;
 
-/// Single totals: name, cap.
+/// Single totals: name, cap (that of chaincap depends on the unit: `Totals::cap`).
 const SINGLE: &[(&str, i32)] = &[
     ("evade", 100), ("mevade", 100), ("provoke", 100), ("camouflage", 100), ("accuracy", 300), ("crit", 300),
     ("lbdmg", 300), ("lbfill", 1000), ("lb/turn", 1200), ("mp/turn%", 100), ("jump", NONE), ("evokedmg", NONE),
-    ("evokestats", 300), ("chaincap", 200), ("chaindmg", 300), ("elemchaindmg", 300), ("breakkiller", 300),
+    ("evokestats", 300), ("chaincap", NONE), ("chaindmg", 300), ("elemchaindmg", 300), ("breakkiller", 300),
     ("mbreakkiller", 300), ("counter", 100), ("mcounter", 100), ("hits", NONE), ("exp", 100), ("gil", 100),
     ("drop", 100), ("raredrop", NONE), ("steal", NONE), ("raresteal", NONE), ("encounter", NONE), ("itempotency", 700), ("mpcost-", 80),
 ];
@@ -234,10 +234,18 @@ struct Totals {
     v: Vec<i32>,
     /// Two weapons are held without an ability that allows it.
     overarmed: bool,
+    /// Limit of the chain limit boost: 200%, or 400% with "Master Dual Wield" (type 106).
+    chain_cap: i32,
     /// Inactive conditional effects: condition -> totals it would add.
     off: BTreeMap<String, BTreeMap<usize, i32>>,
     /// Effects that are not totals: a text, and the ability whose game text follows it.
     other: Vec<(String, String)>,
+}
+
+impl Totals {
+    fn cap(&self, i: usize, u: &Unit) -> i32 {
+        if i == CHAIN { self.chain_cap } else { cap(i, u.nv == 2) }
+    }
 }
 
 fn cat_name(c: i32) -> &'static str {
@@ -357,7 +365,7 @@ fn conditional(ty: i32, p: &P, u: &Unit, h: &Hands, esper: i32) -> Option<Effect
             let all = cats.iter().all(|c| take(*c));
             (when(h.dual && all, || format!("two weapons {}", cat_names(&cats)).trim().into()), vec![(DW + dual_stat(p.n(0)), p.n(1))])
         }
-        81 | 106 => (when(h.dual, || "two weapons".into()), vec![(CHAIN, 200)]),
+        81 | 106 => (Err("two weapons".into()), vec![(CHAIN, 200)]), // `totals` handles the active ones
         19 => (when(h.right.is_none() && h.left.is_none(), || "unarmed".into()), vec![(PCT, p.n(0))]),
         10004 => {
             let els = p.list(0);
@@ -424,6 +432,7 @@ fn totals(u: &Unit, gear: &[Option<&Item>], skills: &Skills) -> Totals {
     };
     let mut t = Totals { v: vec![0; N], overarmed, ..Default::default() };
     let (mut chain_sum, mut chain_max, mut unarmed) = (0, 0, 0);
+    let (mut true_dual, mut master_dual) = (false, false);
     for id in &ids {
         for (ty, params) in &skills[*id].fx {
             let p = P(params.split(',').collect());
@@ -450,12 +459,12 @@ fn totals(u: &Unit, gear: &[Option<&Item>], skills: &Skills) -> Totals {
                 }
                 chain_max = v.max(chain_max);
                 chain_sum += if p.n(3) != 0 { v } else { 0 };
-                t.v[CHAIN] = t.v[CHAIN].max(chain_max).max(chain_sum);
+            } else if hands.dual && matches!(*ty, 81 | 106) {
+                *(if *ty == 81 { &mut true_dual } else { &mut master_dual }) = true;
             } else if let Some((on, adds)) = conditional(*ty, &p, u, &hands, esper.map_or(0, |e| e.mst)) {
                 for (i, v) in adds.into_iter().filter(|a| a.1 != 0) {
                     match &on {
                         Ok(()) if *ty == 19 => unarmed += v,
-                        Ok(()) if i == CHAIN => t.v[i] = v,
                         Ok(()) => t.v[i] += v,
                         Err(label) => *t.off.entry(label.clone()).or_default().entry(i).or_default() += v,
                     }
@@ -465,6 +474,15 @@ fn totals(u: &Unit, gear: &[Option<&Item>], skills: &Skills) -> Totals {
             }
         }
     }
+    // `BattleUnit::getChainDamageLimitUpRate`: only "Master Dual Wield" adds to the others.
+    let chain = chain_max.max(chain_sum);
+    t.chain_cap = if master_dual { 400 } else { 200 };
+    t.v[CHAIN] = match (master_dual, true_dual) {
+        (true, true) => 400,
+        (true, false) => 200 + chain,
+        (false, true) => 200,
+        _ => chain,
+    };
     for i in equip.iter().chain(card.iter()).chain(esper.iter()) {
         (0..8).for_each(|e| (t.v[RES + e] += i.res[e], t.v[AILS + e] += i.ail[e]).0);
         t.v[AILS + 11] += i.death;
@@ -489,7 +507,7 @@ fn totals(u: &Unit, gear: &[Option<&Item>], skills: &Skills) -> Totals {
 
 /// Shown value of a total: capped.
 fn capped(t: &Totals, i: usize, u: &Unit) -> i32 {
-    t.v[i].min(cap(i, u.nv == 2))
+    t.v[i].min(t.cap(i, u))
 }
 
 /// `UnitEquipUtil::checkEquipCondition` for worn-item conditions "6@KIND:ID[@1 = or]"
@@ -898,7 +916,6 @@ fn signed(i: usize, v: i32) -> String {
 }
 
 fn detail(w: &World, u: &Unit, g: &Gear, t: &Totals) -> String {
-    let nvp = u.nv == 2;
     let rank = match u.nv { 1 => "NV".into(), 2 => "NV+".into(), _ => format!("{}*", u.rarity) };
     let mut o = format!("{} {} {rank} lv{}/{}{}\n", u.iid, u.name, u.lv, u.max, if u.leader { " leader" } else { "" });
     let _ = writeln!(o, "{}", gear_line(g));
@@ -913,7 +930,7 @@ fn detail(w: &World, u: &Unit, g: &Gear, t: &Totals) -> String {
         p + ")"
     });
     let _ = writeln!(o, "{}", parts.collect::<Vec<_>>().join(" "));
-    let show = |i: usize| match (t.v[i], cap(i, nvp)) {
+    let show = |i: usize| match (t.v[i], t.cap(i, u)) {
         (v, c) if v > c => format!("{c}(+{} over)", v - c),
         (v, _) => v.to_string(),
     };
@@ -921,7 +938,7 @@ fn detail(w: &World, u: &Unit, g: &Gear, t: &Totals) -> String {
     for (start, names, _, title) in GROUPS.iter().filter(|g| g.0 != KP && g.0 != KM) {
         let v: Vec<String> = (0..names.len()).filter(|i| t.v[start + i] != 0).map(|i| format!("{} {}", names[i], show(start + i))).collect();
         if !v.is_empty() {
-            let _ = writeln!(o, "{title}{}: {}", limit(cap(*start, nvp)), v.join(" "));
+            let _ = writeln!(o, "{title}{}: {}", limit(t.cap(*start, u)), v.join(" "));
         }
     }
     // Killers: physical/magic; a value that most races share is given once.
@@ -933,10 +950,10 @@ fn detail(w: &World, u: &Unit, g: &Gear, t: &Totals) -> String {
         v.push(format!("{} {k}", if v.is_empty() { "all" } else { "others" }));
     }
     if !v.is_empty() {
-        let _ = writeln!(o, "killer phys/mag{}: {}", limit(cap(KP, nvp)), v.join(" "));
+        let _ = writeln!(o, "killer phys/mag{}: {}", limit(t.cap(KP, u)), v.join(" "));
     }
     let singles: Vec<String> = (ONE..FIN).filter(|i| t.v[*i] != 0).map(|i| {
-        let c = cap(i, nvp);
+        let c = t.cap(i, u);
         format!("{} {}{}", stat_name(i), show(i), if c == NONE || t.v[i] > c { String::new() } else { format!("/{c}") })
     }).collect();
     if !singles.is_empty() {
@@ -959,12 +976,13 @@ fn suggest(w: &World, u: &Unit, g: &Gear, want: &[usize], q: &str) -> String {
     let owner = w.owners();
     let value = |g: &[Option<&Item>]| {
         let t = totals(u, g, &w.skills);
-        want.iter().map(|i| t.v[*i]).collect::<Vec<i32>>()
+        want.iter().map(|i| capped(&t, *i, u)).collect::<Vec<i32>>() // what is over a cap gains nothing
     };
     let sum = |v: &[i32]| v.iter().sum::<i32>();
     let join = |v: &[i32], plus: bool| v.iter().map(|x| if plus { format!("{x:+}") } else { x.to_string() }).collect::<Vec<_>>().join("/");
+    let worn = totals(u, g, &w.skills);
     let names: Vec<String> = want.iter().map(|i| {
-        let c = cap(*i, u.nv == 2);
+        let c = worn.cap(*i, u);
         stat_name(*i) + &if c == NONE { String::new() } else { format!(" (cap {c})") }
     }).collect();
     let now = value(g);
@@ -1103,7 +1121,7 @@ pub fn stats_in(root: &str, q: &str) -> String {
         if stat.is_some() {
             o = also.clone() + &suggest(&w, u, &g, &want, stat.unwrap_or(""));
         } else if q.is_empty() && nth == 1 {
-            let _ = writeln!(o, "{} {} lv{} {} | {}", i + 1, u.name, u.lv, main_stats(&t), gear_line(&g));
+            let _ = writeln!(o, "{} {} lv{}{} {} | {}", i + 1, u.name, u.lv, if u.leader { " leader" } else { "" }, main_stats(&t), gear_line(&g));
         } else {
             o = also.clone() + &detail(&w, u, &g, &t);
         }
@@ -1168,6 +1186,18 @@ mod tests {
         assert_eq!(totals(&unit(&["boost", "dual"]), &[Some(&a), Some(&b)], &skills).v[FIN], 295);
         assert_eq!(totals(&unit(&["boost", "dual"]), &[Some(&a), None], &skills).v[FIN], 200);
         assert_eq!(totals(&unit(&["boost"]), &[Some(&a), Some(&b)], &skills).v[FIN], 250);
+    }
+
+    #[test]
+    fn only_a_master_dual_wielder_chains_past_the_limit() {
+        let skills = Skills::from([("true".into(), skill(&[(81, "none")])), ("master".into(), skill(&[(106, "none")])), ("half".into(), skill(&[(98, "0,100,0,1")]))]);
+        let (a, b) = (item(HAND, 2, 0, &[]), item(HAND, 2, 0, &[]));
+        let limit = |s: &[&str], left: Option<&Item>| { let t = totals(&unit(s), &[Some(&a), left], &skills); (t.v[CHAIN], t.chain_cap) };
+        assert_eq!(limit(&["half", "half", "half"], None), (300, 200));
+        assert_eq!(limit(&["true", "half"], Some(&b)), (200, 200));
+        assert_eq!(limit(&["master", "half"], Some(&b)), (300, 400));
+        assert_eq!(limit(&["master", "true"], Some(&b)), (400, 400));
+        assert_eq!(limit(&["master", "half"], None), (100, 200));
     }
 
     #[test]
@@ -1261,13 +1291,13 @@ mod tests {
         let own_set = ask("");
         std::fs::remove_dir_all(&dir).unwrap();
         let gear = "R Broadsword; L -; head -; body -; acc -; acc -; card -; esper -; materia -";
-        assert_eq!(party, format!("1 Rain lv6 HP558 MP20 ATK33 DEF17 MAG17 SPR16 | {gear}\n"));
+        assert_eq!(party, format!("1 Rain lv6 leader HP558 MP20 ATK33 DEF17 MAG17 SPR16 | {gear}\n"));
         assert_eq!(one, format!("100000102 Rain 2* lv6/30 leader\n{gear}\nHP558 (508+10%) MP20 (20) ATK33 (18+15) DEF17 (17) MAG17 (17) SPR16 (16)\nstat% (cap 400): hp 10\nBroadsword: sword dmg 105-125%\n"));
         assert_eq!(def, format!("Rain def 17\n{gear}\n+7 head Bronze Helm free x2\n"));
         // The sword of the shift set is owned too; the ATK 5 one is worse than the worn one.
         assert_eq!(atk, format!("Rain atk 33\n{gear}\n+6 hand Long Sword [Rain]\nworn +15 hand Broadsword [Rain]\n"));
         assert!(bad.starts_with("!st UNIT +STAT; stats: atk def"));
-        assert!(own_set.starts_with("1 Rain lv6 HP558 MP20 ATK18 DEF24 MAG17 SPR16 | R -; L -; head Bronze Helm; body -;"), "{own_set}");
+        assert!(own_set.starts_with("1 Rain lv6 leader HP558 MP20 ATK18 DEF24 MAG17 SPR16 | R -; L -; head Bronze Helm; body -;"), "{own_set}");
     }
 
     #[test]
@@ -1288,5 +1318,16 @@ mod tests {
         assert_eq!(ask(&["dual"], [Some("1"), None]), ["+100 hand Big free x2", "+50 hand Small free", "+10 acc Ring free x3", "worn +100 hand Big"]);
         assert_eq!(ask(&[], [Some("1"), None]), ["+10 acc Ring free x3", "worn +100 hand Big"], "no second weapon without dual wield");
         assert_eq!(ask(&[], [Some("2"), Some("3")]), ["+50 hand Big free x2", "+10 acc Ring free x3", "worn +50 hand Small", "worn +10 acc Ring"]);
+    }
+
+    #[test]
+    fn a_suggestion_ends_at_the_cap() {
+        let db = Db::new(String::new());
+        let mut w = World::new(&db, r#"{"inventory": {"equipment": [{"item_id": "1", "count": 1}]}}"#);
+        w.items = HashMap::from([((0, "1"), Item { name: "Cape".into(), ..item(5, 60, 0, &["dodge"]) })]);
+        w.skills = Skills::from([("dodge".into(), skill(&[(22, "30")])), ("most".into(), skill(&[(22, "90")]))]);
+        let ask = |skills: &[&str]| suggest(&w, &Unit { equips: vec![60], ..unit(skills) }, &vec![None; 8], &[EVADE], "evade").lines().nth(2).map(String::from);
+        assert_eq!(ask(&["most"]).as_deref(), Some("+10 acc Cape free"));
+        assert_eq!(ask(&["most", "most"]).as_deref(), Some("nothing owned raises evade more"));
     }
 }

@@ -38,7 +38,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  st UNIT +STAT   owned gear, materia, cards, espers that raise STAT (atk, evade, provoke,
               dragon, fire ..; a wrong STAT lists all), best first
  chain A / B x2 ..   best tap frames for `x` to chain 2-6 attacks (ability, LB, magic, or a
-              unit's normal attack; x2 = cast twice), with hits and damage multipliers
+              unit's normal attack; x2 = cast twice), with hits and damage multipliers;
+              `finish C +200` = C has to land on the top of the chain, its chaincap is 200
  map [R]      exploration map around you, radius R tiles (default 10; no screen, last)
  mv u3 r5 .. walk tiles on a map: up/down/left/right N (stops early at walls)
  go X,Y|NAME  walk to a map tile, or to the nearest thing named so (item shop, chest, harvest, goal, npc); a blocked target (NPC, object):

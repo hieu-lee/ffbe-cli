@@ -1,0 +1,340 @@
+# How to play with `ffbe`
+
+Rules and know-how for an LLM that plays FINAL FANTASY BRAVE EXVIUS (Exvius Offline) with the
+`ffbe` command. `ffbe --help` lists the commands; `README.md` explains the output in detail. This
+file tells how to use them to play well. Read it once in full, then act.
+
+## 1. Hard rules
+
+1. **Never spend lapis unless the player told you what to buy.** Anything that asks to spend
+   lapis gets `no`: summons, energy refills, more unit slots, a "continue" after a defeat, and
+   the unlocking of a summon banner after its free pull. Read the question on the screen before
+   every `t yes`.
+2. **Never use up a thing that cannot come back without a reason**: rare units (as fusion
+   material, in `Convert`, or for EX awakening), summon tickets, trust and ability materials.
+   Never sell or convert a unit of `NV`, `NV+`, or `7*` (see `own unit`) without an order.
+3. **Never edit the save or the game's files.** `own`, `st`, and `i` only read them.
+4. One program plays at a time. Do not run two `ffbe` commands in parallel.
+5. Believe the screen, not your memory of it. Every call prints the settled screen; act on that.
+   If a result surprises you, run `ffbe` again before the next tap.
+6. When a command fails twice in the same way, stop repeating it. See section 11.
+
+## 2. Work with few tokens
+
+- **Put a whole plan in one call.** Steps run in order, and each text target waits for its screen:
+  `ffbe to quest "Earth Shrine - Exit" t Next`. Ask for a screen only where you need to decide.
+- **Prefer ids** of the screen you just saw (`t 4`): exact and short. After any step that changes
+  the screen, use names.
+- **Type whole words in lists.** `t Cura` finds the skill `Cura` also when it is out of sight. A
+  part of a word searches the whole list first, which can take a minute.
+- Cut long output with a filter instead of reading all of it: `ffbe i "Red Mage Ingus /LB+"`,
+  `ffbe own gear sword`, `ffbe st rain +atk`.
+- No waiting is needed between steps. `w MS` is only for effects that never settle.
+- Story and dialog (`»` lines, `skip`): `n` goes through all of it.
+- A page that only shows something, such as the results of a battle, goes on with `t Next` or a tap
+  anywhere: `t 450,800`. `ffbe to PLACE` goes through all result pages by itself.
+
+## 3. Find your way
+
+| Want | Do |
+| --- | --- |
+| Any quest, dungeon, town, event, page | `ffbe to NAME`, from anywhere outside a quest |
+| What does this place give? | `ffbe i quest NAME` (energy, objectives, lapis) |
+| Where is this monster, item, or material? | `ffbe i NAME /fought`, `/from`, `/drop` |
+| What do I have? | `ffbe own unit`, `own gear`, `own card`, `own esper`, `own item NAME` |
+| How strong is my party? | `ffbe st` |
+
+`!X is not open (way: ..)` names the last known step that is locked: play the story quests marked
+`NEW` before it. `!finish or leave this quest first` means that a battle or exploration is still
+running: finish it, or give it up (`t menu t escape`; what it gave so far is lost).
+
+A quest row reads `★2/3 .. energy 5 battles 3 difficulty 10`: two of three objectives are done.
+`NEW` was never played. Energy shows on `Home` (`NRG 45 /62`). A quest that costs more than you
+have asks for a refill: answer `no`, and do something without energy.
+
+## 4. Play a quest
+
+1. `ffbe to QUEST` stops at its start page, which lists the **objectives**. Those with `+clear` are
+   done. Each open one is worth something (usually 10 lapis; completing the quest 20), so plan the
+   fight for them.
+2. `t Next`: choose a **companion**. Take one whose skills help with the objectives or whose damage
+   carries the fight. An unknown unit: `ffbe i UNIT`. The same companion is not offered again for
+   a while.
+3. The next page shows the party, espers and items. `t departure` starts. Change the party before
+   that if the objectives ask for it.
+4. Fight (section 5). `n` skips talks between the waves.
+5. After the last wave come the results. Read what you need (`t "Damage Details"`), then
+   `ffbe to` the next place: it goes through them. A window that asks to add the companion as a
+   friend or to buy something is answered with `no` or `close`.
+6. Check the row: is it `★3/3`? If not, look at the objectives again and replay it once with a
+   plan for the missing one.
+
+### Objectives and how to meet them
+
+Meet the special ones **early, in the first wave that allows it**: strong units end a fight before
+the slow objective is done. If a hit would kill too soon, let the others `defend`
+(`sw UNIT d150`), and let the unit with the task act first.
+
+| Objective | How |
+| --- | --- |
+| Use a limit burst, "N or more" | Wait until `LB100%`, then `sw UNIT r250 t +LB t UNIT`. Fill faster with skills that fill LB (`i UNIT /LB+`) and by defending while foes attack |
+| Use magic / white / black / green magic | Any spell of that colour. The skill list shows it: `mp 10 black 3`. `Cura` counts as white |
+| Deal fire (ice, ..) damage | A spell or skill of that element. "2 or more times" counts uses. An `En-` spell (`Enfira`) gives the element to normal attacks |
+| Evoke an esper, or a named one | The unit with the esper on it, at `evoke gauge 10/10`: `sw UNIT r250 t ESPER-SKILL t UNIT` |
+| Defeat X with a limit burst, magic, an esper | Weaken X with the others, then finish it with that. Keep the rest on `defend` |
+| No magic, no items, no limit bursts, no recovery magic | Do not use `auto` with units that would. Plain attacks are safe |
+| Clear without an ally being KO'd | Heal in time, `defend` before big attacks; units that are too weak stay home |
+| Party of N or less, only units of a kind | Change the party on the start page |
+| Clear within N turns | Buff on turn 1, then full damage |
+| No continues | Never continue; it costs lapis anyway |
+
+## 5. Battle
+
+The screen gives everything: foes with HP, the `+target`, and one line per unit:
+`Rain LB75% 531/558 20 cmd=attack` = LB gauge, HP, MP, the queued command. No `cmd=`: this unit has
+acted. The turn ends when all have acted; the next screen comes when the foes are done.
+
+- **Attack**: `t UNIT` carries out the queued command. Tap a foe first to aim.
+- **Skill, magic, LB**: `sw UNIT r250` opens the list, `t NAME` queues it (a skill for an ally or
+  a single foe then waits for a tap on the target), and `t UNIT` casts it.
+- **Defend**: `sw UNIT d150 t UNIT`. **Items** (packed before the quest): `sw UNIT l250`.
+- **Skills cast several times a turn** ("cast 3/turn"): pick that skill, then the picks, one by
+  one: `sw Ingus r250 t "Triple Determined Knight" t Fira t Fira t Fira t Ingus`.
+- **Brave Shift** (units with it): `sw UNIT r250 t "brave shift" t list_return`. The other form has
+  other skills and often its own role; `st "UNIT shift"` shows it.
+- **Repeat**: `t reload` queues everybody's commands of the last turn, `t memory` carries them out.
+- `auto` attacks without thought. Use it only for foes that cannot hurt you and when no objective
+  is open. Set `speed x3` once; it stays.
+
+### Deal damage
+
+Damage of an attack is the product of these factors. **Because they multiply, one bonus of each kind
+beats a second bonus of the same kind.** The formula shows where the next point is worth most:
+
+```
+ATK² / DEF  (magic: MAG² / SPR)
+ x modifier        what `i` prints as `phys x400`
+ x level, weapon damage range, a random 0.85-1
+ x (1 + killer)  x (1 + LB damage, for a limit burst)  x (1 + jump or evoke bonus)
+ x (1 + element amplify)  x (1 + weapon imperil)  x (1 + element weakness)
+ x chain
+```
+
+1. **ATK/MAG counts squared.** Passive stat % adds up to a cap (400%, Neo Vision+ 600%); `st` shows
+   `(+25 over)` for what is wasted. The leader skill comes on top of that cap.
+2. **Buffs and breaks**: only the highest ATK buff, DEF break, and element imperil count, so two
+   casters of the same effect waste a turn. LB damage boosts are different: those active at the
+   same time add up.
+3. **Break** DEF against physical attackers and SPR against magical ones.
+4. **Element**: imperil it, hit a weakness (`res Fire -50%` in the skill list), avoid a
+   resistance. Amplify fields are for one element: build the party around one element.
+5. **Killers**: a bonus against a race, capped at 300. `ffbe i MONSTER` tells the race,
+   `st UNIT +dragon` the gear that helps. A killer for the wrong race is worth nothing.
+6. **Chain**: a hit chains when it comes from **another unit** than the last hit on that foe, at
+   most 20 frames later. It adds 10%, +20% for each element that both hits share, and +30% when
+   both land on the same frame (spark). Two hits in a row of one unit break the chain, so pair
+   units with the same chain family. `ffbe chain SKILL / SKILL` gives the frames for `x`.
+7. The **finisher** lands on the top of the chain (next section).
+
+Order in a turn: imperils and breaks, buffs, then the chainers together, then the finisher.
+
+### Land the finisher on the top of the chain
+
+The strongest attack of the party should not start the chain, it should land when the chain is at
+its limit, with everything else active: stat buffs, LB damage boosts, DEF or SPR break, element
+and weapon imperil, amplify field. Too early, and the chain is still low; more than 20 frames too
+late, and the chain is over, so it hits for x1.
+
+1. One turn, or the turns before: all buffs, breaks, imperils, and the field. Check how many turns
+   they last (`4t` in `i UNIT`), so that all are active together on the turn of the finisher.
+2. Choose two or more chainers with the same family, and let them cast several times. Two that
+   hit on the same frames add 50% with each pair of hits, 90% with one shared element. So x4 takes
+   about 6 pairs (4 with the element), x6 about 10 (6), and x8 about 14 (8).
+3. Let the planner find the frames. Name the finisher last, with its present chaincap from
+   `st UNIT`, which is the first number (`chaincap 100/200` is `+100`; none there: no `+N`):
+   `ffbe chain bolting strike x2 / bolting strike x2 / finish True Octaslash +200` prints
+   `x @360 @360 @0: 37 hits chain 36 spark 18 x3.63 x3.72 x6.00 peak x6.00`: the taps for each,
+   then the average multiplier that each gets. The finisher should be near its limit.
+   `xN` is how often the unit performs the skill in the turn. The planner does not know the
+   weapons: a physical skill of a dual wielder is `x2`, cast three times it is `x6`. The second
+   weapon does not repeat magic or a limit burst, but magic cast twice is `x2` too.
+4. Queue all commands (`sw UNIT r250 t SKILL ..`), then tap with these frames:
+   `ffbe x A@360 B@360 FINISHER@0`. The finisher is often tapped **first**, because a limit burst
+   hits seconds after the tap.
+5. `~` before a name means that its delay is an estimate. Test it once on a weak foe, compare the
+   damage (`Damage Details`), and shift the tap by 10 to 20 frames if it missed.
+
+- **One-hit finishers** need one exact moment: right after the last chain hit that reaches the limit,
+  at most 20 frames later.
+- **Finishers with several hits** (for example Supreme Deva Akstar) need the chain to go on *during*
+  their attack: two hits in a row of one unit break it, so the chainers' hits must fall in
+  between. Take chainers with many hits and more casts (`x3`), and look for a high multiplier of
+  the finisher in the plan. If the damage sits in the last hit, only that one has to be on top.
+- A finisher with a high share of the party's damage is worth waiting for; a weak one is not. Then
+  let all chain.
+- Turn Options > Limit Burst Display off: cut scenes stop the clock.
+
+### The fine points of builds
+
+**Chain limit.** A chain stops at x4. "Chain cap" passives raise that by at most +200%, to x6, and
+one kind of unit gets further:
+
+| Setup | Limit |
+| --- | --- |
+| One weapon, magic, or two weapons without the passives below | x4, plus `chain cap+..%` from passives, gear, materia: at most x6 |
+| Two weapons with "Dual Wield Boost" (True Dual Wield) | x6 at once; chain cap gear adds nothing |
+| Two weapons with the higher form (Master Dual Wield) | x6, **plus** chain cap passives: at most **x8** |
+| Both dual wield forms on one unit | x8 at once |
+
+- `st UNIT` prints it: `chaincap 100/200` is x5 now and x6 possible; `300/400` is x7 of x8.
+- So a master dual wielder without +200% from passives leaves damage behind: find the rest with
+  `st UNIT +chaincap` (materia such as Chain Comprehension +50% or United Souls +100%, some
+  accessories). Many units have it in their own passives; then a slot for it is wasted.
+- A two-handed unit has nothing to gain past x6. Its strength is the weapon's damage range.
+- The two dual wield forms need two real weapons: a shield or an empty hand turns them off. The
+  `chain cap+..%` passives work with any weapon, unless `st` shows them behind `if <weapon>:`.
+- `chaindmg` and `elemchaindmg` are another thing: how fast the chain grows. The higher the
+  limit, the more they help, because a short chain never reaches the limit otherwise.
+
+**Weapon damage range.** Most one-handed weapons do 100-130% (115 on average), two-handed ones about
+150% (bows 160%). `st` and `i` show it. This factor (x1.5 against x1.15) shows
+in no stat. It counts for physical attacks only.
+
+**One hand, two hands.** `doublehand%` and `dualwield%` multiply only the stats of the equipment (cap
+400), and only in their setup: one weapon with an empty hand, or two weapons. A
+shield ends both, except for doublehand passives that `st` marks `(shield ok)`.
+Some doublehand passives need a one-handed weapon: the line `if ..:` in `st` tells what is missing.
+With doublehand at its cap, a weapon with 50 ATK more gives 250.
+
+**Dual wield** makes a unit use its physical abilities once per weapon, but not limit bursts,
+magic, or evocations. For an LB attacker one strong setup counts, not the second swing.
+
+**Damage limit: 9,999,999,999 for each hit** (10 billion). Everything above it is lost. It is a limit
+per hit, not per attack: an attack of 10 hits can do 100 billion.
+
+- **One-hit finishers** meet it first. Once their hit reaches 10 billion, more ATK, killers,
+  or a better chain do nothing for them.
+- Then **take gear away from the finisher and give it to a unit with many hits**, as long as the
+  finisher still reaches the limit. Damage grows with ATK squared: with twice the needed damage
+  it can lose about 30% of its ATK, with four times half.
+- Leave a margin for the random 0.85 and the low end of the weapon range: aim at about 1.3 times
+  the limit on average, or use a weapon with a narrow range.
+- `t "Damage Details"` on the result page lists each unit's damage. A one-hit finisher that shows
+  exactly 9,999,999,999 is at the limit: it has gear to give. `i UNIT` shows `9hit` for the
+  number of hits.
+- Once the party reaches the limit, only more hits do more damage: then a unit with many hits
+  beats a one-hit finisher.
+
+**Slots that are easy to waste**
+
+- A passive over its cap (`st` prints `over`), a killer over 300, a second item with the same
+  ability that does not stack. `st UNIT +STAT` counts all that: it lists the real change.
+- Conditional passives (`if katana: atk+140%`): count them before you choose the weapon.
+- An element on the weapon changes all physical attacks: it helps with a weakness and ruins
+  damage against a foe that resists or absorbs it. Check the boss first.
+- One copy of a piece can serve several parties, but only one unit in the same party. Give the
+  best pieces to the unit that gains most from them, not to the strongest one.
+- Resisting one ailment 100% keeps a unit acting; resisting it 60% does not.
+
+### Survive
+
+- Against bosses bring: one unit that heals and removes ailments, one that lowers damage or
+  guards (cover, provoke), one that buffs or breaks, and one or two that deal damage.
+- `ffbe i MONSTER` shows HP, attacks, immunities, and what triggers its big attacks. Read it before
+  a hard fight, not after a defeat.
+- Ailments show behind the HP (`353/581 sleep 2t`). Gear and materia that resist them:
+  `st UNIT +sleep`.
+- A defeat asks to continue for lapis: `no`. Then change something: level, gear, companion, or
+  plan. Do not try the same again.
+
+## 6. Make the party strong
+
+Cheapest first:
+
+1. **Gear**: on `Unit`, `t UNIT t equip t equipment t strongest` opens "Optimize"; select the slots
+   and the stat (each shows `+selected`), then `t decide`. Or look for the best single piece:
+   `st UNIT +atk`. **Each party keeps its own gear**, and it is saved when you go Home. A question
+   about the Brave Shift form means that the other form is still bare: equip it too.
+2. **Esper** in the slot below each unit (`no esper` on the Unit page), and a **vision card**
+   (`visioncard` tab of the unit).
+3. **Leader**: its leader skill counts for all units that match. `st` marks the leader; the unit
+   menu has `leaderchange`. A leader skill of +500% ATK is more than any gear.
+4. **Level**: experience units and quests. Spend them on the units that you keep, damage dealers
+   first. `awaken to` in `i UNIT` lists what the next step needs.
+5. **Trust and Super Trust rewards**, abilities and materia: long projects, only for units of the
+   final party.
+6. **EX awakening** needs fragments of the same unit (from converting copies) and pearls. Ask
+   before you convert.
+
+Choose units by role and by what they share: same element, category (leader skill!), and chain
+family. `i UNIT` shows all of it.
+
+## 7. Lapis for free, in order of worth
+
+1. **Story quests**: 20 for completing each, 10 for each objective. They also open the maps,
+   espers, and features (arena, expeditions). `NEW` rows and rows below `★3/3` are your list.
+2. **Explorations** (`.. - Exploration`): the same objectives, plus treasure (section 8).
+3. **Story events and raids in the vortex** (`ffbe to vortex`, tabs `event`, `special`, ..): each
+   quest pays like the story. `i event NAME` lists the quests; `i quest NAME` the lapis. Easy
+   difficulty first; many ask for no energy.
+4. **Daily**: login bonus, `mission` and `panel quests` on Home, the mail (`mail`), the
+   `Chamber of Riches` (`yes` only if the question says that the unlock is free, which it is once
+   a day; else `no`), and the free summon of each banner (`to gacha`; the button says `free`).
+5. **Trials** and towns' quests when the party can do them.
+
+Collect what is ready each time you pass Home: a number before `mission`, `mail`, or `news` says
+that something waits.
+
+## 8. Explorations and towns
+
+The last line of a map screen lists the places with their tiles. `ffbe go chest`, `go harvest`,
+`go 25,13`; `ffbe map 20` draws the surroundings when a way is unclear.
+
+- Order: all chests, then harvest points, then the boss, then `goal`. The goal ends the visit;
+  the question "end your exploration" gets `yes` only when you are done.
+- Fights come up on the way: win them and send the same `go` again. Save MP for the boss, heal
+  between fights from the unit menu or with items.
+- `locked chest` needs a key; leave it when you have none.
+- Some walls are hidden paths: `map` shows them as `.`. A chest that seems out of reach usually
+  has one.
+- Talk to people in towns when a quest asks for it; `Quest Report` on the area page tells which.
+
+## 9. Espers
+
+`ffbe i esper NAME /fought` tells the story quest where an esper is won, `ffbe own esper` what you
+have. The quest must be open: play the story up to it.
+
+1. Before the fight: `ffbe i esper NAME` and `ffbe i MONSTER` for its element, weakness, and
+   attacks. Use the weakness, resist its element, and never attack with its own element.
+2. Bring a healer. Defend on the turn before its big attack.
+3. The esper joins after the win. Put it on a unit, and evoke it when an objective asks for it.
+4. Esper page (`ffbe to espers`): cryst raise its level, points open its board. First the stats of
+   the unit that wears it, then killers.
+5. Its trials (`Trial of ..`) raise its rank. They are much harder than the story fight.
+
+## 10. Plan like a player
+
+Keep a short list and work it from the top: (a) what the player asked for, (b) what opens it (a
+locked place: which quest is next?), (c) free lapis on the way. Before each quest ask: which
+objectives are open, who meets them, is the party strong enough? After each quest: did it work,
+and what is `NEW` now?
+
+- Note what you learn about a fight in one line, so that a second try starts from it.
+- Prefer quests that serve two goals, such as a `NEW` story quest with objectives that you can
+  meet.
+- When all is blocked by strength, do section 6 for the main party, then try again.
+
+## 11. When something goes wrong
+
+| Symptom | Do |
+| --- | --- |
+| `!no item matching '..'` | Read the screen printed below it; use the id or the exact name |
+| The screen does not change | `ffbe w 1500`, then `ffbe`. Still the same: `t 450,800` or `k back` |
+| `!no way out of ..Scene` | `k back`, or tap the button that leaves; tell the maintainer |
+| `the game is not responding` | `ffbe start` |
+| A tap did the wrong thing | `k back` or `cancel`; never `yes` to a question you did not want |
+| A battle seems stuck | `ffbe s`: a dialog (`n`), an unfinished pick (`t list_return`), or a unit with `cmd=` left |
+| Wrong or missing information | Compare with `ffbe raw` (all sprites and texts), then tell the maintainer |
+
+A useful report has: the command, its full output, what you expected, and the scene name (first
+line). Then go on with something else that does not need the broken part.

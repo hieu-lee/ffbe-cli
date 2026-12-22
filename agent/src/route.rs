@@ -27,7 +27,7 @@ pub const TILES: [&str; 7] = ["world", "craft", "espers", "vortex", "expedition"
 /// The tabs of the bar at the bottom of Home and of the pages next to it.
 const FOOTER: [&str; 6] = ["home", "unit", "item", "shop", "gacha", "friend"];
 /// What leads out of a page, best first.
-const UP: [&str; 10] = ["return", "close", "back", "cancel", "no", "home", "menu", "ok", "OK", "Next"];
+const UP: [&str; 11] = ["return", "close", "Close", "back", "cancel", "no", "home", "menu", "ok", "OK", "Next"];
 /// The scenes that list the quests of a dungeon.
 const QUESTS: [&str; 2] = ["DungeonScene", "GateMissionScene"];
 /// SpDungeonCondMstList::shared(): type and dates of each event.
@@ -363,7 +363,14 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
         let carousel = scene == "HomeScene" && !footer;
         let item = |want: &[&str]| item(&screen, want);
         let next = way.iter().enumerate().rev().find(|(_, s)| s.id.parse().is_ok_and(|id| tiles.iter().any(|t| t.2 == s.kind && t.3.contains(&id))));
-        let tap = if scene.contains("Battle") || (scene == "MapScene" && item(&["townmenu"]).is_none()) {
+        // A map with "skip" is only a scene of the story, which any tap here may start; the button
+        // comes after a while. Any other map outside of towns is a quest that is on.
+        let map = scene == "MapScene" && item(&["townmenu", "skip"]).is_none();
+        let tap = if map && before.is_some() && waits < 4 {
+            waits += 1;
+            screen = crate::stable(500, 3000, 0);
+            continue;
+        } else if map || scene.contains("Battle") {
             return "!finish or leave this quest first\n".into();
         } else if let Some(p) = item(&["skip", "»*", "tuto_close*"]).filter(|_| told != screen) {
             told = screen.clone();

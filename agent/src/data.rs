@@ -1229,7 +1229,9 @@ fn owned(db: &Db, save: &str, only: Option<&str>, want: &str) -> String {
         for (x, n) in wears {
             *worn.entry(x).or_default() += n;
         }
-        let mut l = format!("{id} unit {} {}* L{} LB{}", db.name("unit", &id), get(&db.mst("UNIT", "3HriTp6B").get(&id), "9fW0TePj"), get(u, "level"), get(u, "lb_level"));
+        let row = db.mst("UNIT", "3HriTp6B").get(&id);
+        let rank = match &*get(&row, "5Mgpv8hJ") { "1" => "NV".into(), "2" => "NV+".into(), _ => get(&row, "9fW0TePj") + "*" };
+        let mut l = format!("{id} unit {} {rank} L{} LB{}", db.name("unit", &id), get(u, "level"), get(u, "lb_level"));
         let ex = get(u, "nv_ex_level");
         if !ex.is_empty() {
             let _ = write!(l, " EX{ex}");
@@ -1530,6 +1532,10 @@ pub mod tests {
         assert_eq!(own_in(&g, "elixir"), "!nothing owned matches\n");
         g.write("state/campaign.json", r#"{"roster":[{"master_id":"100000202","level":1,"lb_level":1},{"master_id":"100000202","level":6,"lb_level":1},{"master_id":"100000202","level":1,"lb_level":1}]}"#);
         assert_eq!(own_in(&g, "unit"), "100000202 unit Lasswell 2* L1 LB1 x2\n100000202 unit Lasswell 2* L6 LB1\n");
+        g.write("state/campaign.json", r#"{"roster":[{"master_id":"1","level":1,"lb_level":1},{"master_id":"2","level":1,"lb_level":1}]}"#);
+        g.write("data/static/text_decoded/F_TEXT_UNITS_NAME.ndjson", "{\"key\":\"MST_UNIT_NAME_1\",\"v\":[\"A\"]}\n{\"key\":\"MST_UNIT_NAME_2\",\"v\":[\"B\"]}\n");
+        g.write("data/static/mst_decoded/F_UNIT_MST.ndjson", "{\"3HriTp6B\":\"1\",\"9fW0TePj\":\"7\",\"5Mgpv8hJ\":\"1\"}\n{\"3HriTp6B\":\"2\",\"9fW0TePj\":\"7\",\"5Mgpv8hJ\":\"2\"}\n");
+        assert_eq!(own_in(&g, "unit"), "1 unit A NV L1 LB1\n2 unit B NV+ L1 LB1\n");
     }
 
     #[test]

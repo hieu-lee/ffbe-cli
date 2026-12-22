@@ -24,6 +24,8 @@ WaveBattle
 9 speed x1
 ```
 
+`RULE.md` is the guide for an LLM that plays: rules, strategy, and mechanics.
+
 ## Usage
 
 ```
@@ -47,7 +49,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  own [KIND] [NAME]   what the save owns, with counts (worn = in the active party; each party
               has its own gear)
  chain A / B x2 ..   best tap frames for `x` to chain 2-6 attacks (ability, LB, magic, or a
-              unit's normal attack; x2 = cast twice), with hits and damage multipliers
+              unit's normal attack; x2 = cast twice), with hits and damage multipliers;
+              `finish C +200` = C has to land on the top of the chain, its chaincap is 200
  st           effective stats and gear of the active party, one line per unit
  st UNIT      all totals of an owned unit: party slot 1-6, name part, or NAME#2 for the second
               match; `NAME shift` = its Brave Shift form
@@ -146,8 +149,9 @@ follows the game's own tick counter, so neither a slow emulator nor the battle s
 the taps. `ffbe chain
 bolting strike / absolute mirror of equity` works the frames out from the game's tables:
 `x @22 @0: 17 hits chain 16 spark 8 x3.27 x3.31 peak x4.00` gives the taps, the average
-multiplier of each attacker, and the highest one. Weapon elements and passives
-that raise the 300% cap are not counted. `~` marks a limit burst or a jump, whose
+multiplier of each attacker, and the highest one. Weapon elements are not
+counted. Pass the chaincap of a unit as `+N`, and mark the attack that matters most with `finish`:
+`ffbe chain bolting strike x2 / bolting strike x2 / finish True Octaslash +200`. `~` marks a limit burst or a jump, whose
 delay is an estimate. Chains need Options > Limit
 Burst Display off, because cutscenes stop the clock.
 
