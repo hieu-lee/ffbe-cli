@@ -33,8 +33,22 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22
  k KEY        key (back|home|menu|enter|N)       w ms         wait (up to 600000)
  n            skip cutscenes / tap through dialog ('»' items) until none is left
- u NAME|ID    unit info (ID = unit master id, as `u` prints it): best match's stats, LB
-              and abilities by level, plus other matches ("also:"); takes the rest of the line
+ to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
+              world, or vortex event by name or id; stops where its quests are listed (a quest:
+              at its start page). KIND = dungeon town quest area land world;
+              other commands may follow; quote a name that holds a command word (map)
+ i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
+              as 'id kind name'; /TEXT = only lines with that text (/from, /chain, /drop)
+              KIND = unit gear materia card esper item key magic abi lb recipe quest shop
+              banner event monster; takes the rest of the line, like own
+ own [KIND] [NAME]   what the save owns, with counts
+ chain A / B x2 ..   best tap frames for `x` to chain 2-6 attacks (ability, LB, magic, or a
+              unit's normal attack; x2 = cast twice), with hits and damage multipliers
+ st           effective stats and gear of the active party, one line per unit
+ st UNIT      all totals of an owned unit: party slot 1-6, name part, or NAME#2 for the second
+              match; `NAME shift` = its Brave Shift form
+ st UNIT +STAT   owned gear, materia, cards and espers that raise STAT, best first (atk, evade,
+              provoke, dragon, fire ..; a wrong STAT lists all names); takes the rest of the line
  map [R]      exploration map around you, radius R tiles (default 10; no screen, last)
  mv u3 r5 ..  walk tiles on a map: up/down/left/right N (stops early at walls)
  go X,Y       walk to map tile X,Y by the shortest path; a blocked target (NPC, object):
@@ -51,7 +65,8 @@ T = id from the last printed screen | x,y | label text (case-insensitive; exact,
 Any command first launches the game if it is not running and (re)injects the agent when
 needed. Errors print one `!message` line and exit with status 1. When the run fetched a
 live screen (for example after earlier steps, or while looking up a text target), that
-screen follows and becomes the one ids refer to. `u`, `map`, `raw` and `pull` print
+screen follows and becomes the one ids refer to. `i`, `own`, `st`, `chain`, `map`, `raw`
+and `pull` print
 other output and end the run; if steps ran before them, the screen comes first.
 
 How to read the output:
@@ -67,15 +82,23 @@ How to read the output:
 
 Steps run in order:
 
+- After the last step the CLI waits until the game takes input again: scene changes, server
+  calls, sliding layers, and in battle running attacks and the foes' turn. No `w` is needed.
 - Input steps are queued and sent in one round trip. Ids refer to the last printed screen,
   so on the screen above `ffbe t 3 t 4 t 5` sends three units in one call.
 - A text target first runs and settles the earlier steps, then searches the live screen.
-  If the text is not there, it waits a few seconds more, or up to a minute while a loading
-  screen shows. For example, `ffbe t menu t Items` works.
+  Items scrolled out of a map or list are found and scrolled to. If the text is not there,
+  it waits a few seconds more, or up to a minute while a loading screen shows. For example,
+  `ffbe t menu t Items` works.
 - Exact matches win, then prefixes, then substrings (plain labels before `[pictures]`). If a
   name is on screen twice, use the id (`t 4`) or a longer text (`t "Rain LB"`).
 - A screen without buttons, such as a result page, continues with a tap anywhere
   (`t 450,800`).
+
+Travel: `ffbe to earth shrine`, `ffbe to "Dalnakya Cavern - Exit"` or `ffbe to raids` (a folder
+of vortex events) finds the place on the maps, goes back or Home when it is elsewhere, scrolls,
+and changes vortex tabs. Story places win over their copies in the vortex. `!X is not open (way:
+..)` means that the last known step of the way is still locked. `to` never leaves a running quest.
 
 Battle: foes are items with their HP; tap one to make it the `+target`. A unit panel reads
 `name LB-gauge hp/max mp cmd=`. Tap the panel to act with its queued command (`cmd=attack` by
@@ -85,24 +108,78 @@ panel afterwards. The turn ends once every unit has acted. One call can do a who
 example an LB, a defend, and an attack: `ffbe sw Rain r250 t +LB t Rain sw Lasswell d150 t
 Lasswell t Grim`. `auto` toggles auto battle, `speed` cycles the battle speed, and `memory`
 repeats the last turn's commands. The skill menu also lists the target's non-zero
-resistances. Use `u <unit name>` to plan: for example, a companion whose abilities "fill LB
+resistances. Use `i <unit name>` to plan: for example, a companion whose abilities "fill LB
 gauge for all allies" makes LB missions easy.
 
 Chaining: hits of different units on the same foe, at most 20 frames apart, chain for more
 damage (+10% each, +20% per shared element, +30% when they land on the same frame). Queue the
 skills, then tap the units at exact game frames with `x`: `ffbe x Rain@0 Lasswell@0` for the
 same skill, or `x Rain@0 Lasswell@32` when the second one's hits come 32 frames sooner. It
-follows the game's own frame counter, so a slow emulator does not shift the taps.
+follows the game's own tick counter, so neither a slow emulator nor the battle speed shifts
+the taps. `ffbe chain
+bolting strike / absolute mirror of equity` works the frames out from the game's tables:
+`x @22 @0: 17 hits chain 16 spark 8 x3.27 x3.31 peak x4.00` gives the taps, the average
+multiplier of each attacker, and the highest one. Weapon elements and passives
+that raise the 300% cap are not counted. `~` marks a limit burst or a jump, whose
+delay is an estimate. Chains need Options > Limit
+Burst Display off, because cutscenes stop the clock.
+
+Lookup: `i` searches every kind of thing by English name (exact, then prefix, then
+substring) or id. An owned form of a unit wins, else its highest form. `recipe`, `banner`,
+and `event` names are searched when their kind is given (banners and events also when nothing
+else matches). For example, `ffbe i excalibur`, `ffbe i 100044937 /stance`, `ffbe i banner
+ellesperis`, `ffbe i life orb /drop`.
+
+- `phys x400 ice 8hit` is a damage modifier of 400 (LB: at its highest level), `3t` is three
+  turns, `*` cannot be dispelled, and `[every 4t]` and `[1/battle]` limit the use. `chain` names
+  the chain family. LB costs and fills are in gauge points (100 for each crystal).
+- A unit's lines start with the condition: rarity (`6*`), level (`L80`), or EX awakening
+  (`EX2`). `+` lines are skills that other skills unlock; `enhanced` is the last tier of an
+  ability enhancement.
+- `from` lines tell how to get something: featured banner with price (`500 lapis`, or one
+  `price/summons` for each step), exchange, quest objective, or drop. Follow the ids: to get
+  "Blood Dancer Ellesperis", look up the unit, then `i banner 9500129` for the rates and
+  `i item B.D.Ellesperis` for the ticket that its exchange takes.
+- Drops need slow tables: they show with `/drop`, or when nothing else gives the item. A
+  banner that has a unit in its pool but does not feature it is not listed.
+- `x9` before a mission line counts equal missions. Long lists end with `+N more`; with a
+  `/TEXT` they are complete.
+- `own gear sword` lists what the save has. `(2 worn)` counts equipped copies, also of materia,
+  vision cards, and the espers of the active party.
 
 Exploration (towns, dungeons): on a map screen the last line reads like
 `map 83x87 at 10,45: npc 14,41; exit 5,22; obj 7,47`, which gives your tile and the
 nearest events that are not already items (see below). `ffbe map` draws the area as ASCII,
-with `@` for you, `#` blocked, `.` walkable, `n` NPC, `x` exit, `o` object, and `s` spot. Plan a route, then send it in one
-call: `ffbe mv u3 r5 d2`, or `ffbe go 5,22` for the shortest path. Walking into an exit
+with `@` for you, `#` blocked, `.` walkable, `n` NPC, `x` exit, `o` object, and `s` spot.
+Plan a route, then send it in one call: `ffbe mv u3 r5 d2`, or `ffbe go 5,22` for the
+shortest path. Walking into an exit
 changes the map. Events on screen are also items (`7 npc 4,23`): when standing next to
 one, tap it to talk or open it; from farther away `go` to it, which walks next to it
 (or within 2 tiles if nothing nearer is reachable) and taps it. Conversations then show as
 `»` dialog (`n` to advance), and choices as plain items to tap.
+
+Gearing: `ffbe st rain` prints what the unit really has with its present gear:
+
+```
+100000102 Rain 2* lv6/30
+R Broadsword; L -; head Bronze Helm; body Leather Plate; acc Iron Gloves; acc -; card -; esper -; materia -
+HP558 (508+10%) MP20 (20) ATK33 (18+15) DEF41 (17+24) MAG17 (17) SPR16 (16)
+stat% (cap 400): hp 10
+Broadsword: sword dmg 105-125%
+```
+
+- `-` is an empty slot. `ATK33 (18+15)` is the total, then the base (level, pots, card), the
+  passive % and what no % applies to (equipment, esper, flat boosts).
+- A total over its cap reads `evade 100(+25 over)`; `lbdmg 200/300` is value/cap. Killers read
+  `dragon 75/50` (physical/magic).
+- `doublehand%` and `dualwield%` raise equipment stats only, and only with that weapon setup.
+- `if bow: mag+20%` lines are passives that do not count now. `-` lines are effects without a
+  total (counters, start-of-battle effects), in the game's words.
+- `ffbe st rain +def` lists each owned item that would raise the total, with the real change
+  against what the unit wears now in that slot: `+7 head Bronze Helm free x2 [Lasswell]`, with
+  the unworn copies and the wearers. When all slots of a kind are full, it replaces the item
+  that matters least. `worn +12 body Leather Plate` lines at the end are what the unit wears
+  for this stat, and what it would lose without them.
 
 ## Build
 
@@ -112,10 +189,13 @@ Requirements: Rust, the Android NDK (found through `ANDROID_NDK_HOME`, or the ne
 
 ```
 cargo build --release      # also builds the agent and embeds it in target/release/ffbe
+cargo test                 # about a second after the first time; needs neither the NDK nor the game
 ```
 
+A debug build leaves the agent out, so only a release build can talk to the game.
+
 `ffbe` pushes and attaches the agent by itself, and replaces it when the agent changes.
-The agent stays loaded until the game restarts.
+A new agent unloads the one it replaces, so the game can keep running during development.
 
 ## Configuration
 
@@ -149,5 +229,14 @@ Enable ADB in the BlueStacks settings first.
 - `cli/` talks to the agent through `adb exec-out … | nc`. Queued steps go in one
   round trip: consecutive gestures share one agent request, while key events
   (`input keyevent`) and waits (`sleep`) run in the device shell between them.
-- `u` reads the decoded master tables shipped with Exvius Offline (`mst_decoded`,
-  `text_decoded`) on the device itself.
+- `i` and `own` read the files of Exvius Offline on the device itself: the decoded master
+  tables (`mst_decoded`, `text_decoded`), the save (`state/campaign.json`, never written), and,
+  for banners, events, and drops, the server's rule files inside `game-assets.apk` (through
+  `unzip`). `agent/src/data.rs` describes each kind in one table (`KINDS`); `fx.rs` turns
+  effect parameters into text with the game's own explain templates. To try a query on host
+  copies: `ROOT=<exvius dir> Q="i rain" cargo test real -- --ignored --nocapture` in `agent/`.
+- `to` (`agent/src/route.rs`) takes the way from the master tables (and the vortex's folders from
+  the rule file `event_banner_tree.json`) and finds each place on the screen by its id: every
+  map scene keeps a list of its places, and the node tag of a tile is its position there.
+- `st` (`agent/src/stats.rs`) computes stats from the offline save and the master tables. The
+  formulas and caps are those of `libgame.so` (`BattleUnitPassive`, `BattleUnit::getTotal*`).

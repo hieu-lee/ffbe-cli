@@ -19,7 +19,7 @@ fn main() {
     // injected agent apart.
     let mut inputs: Vec<PathBuf> = std::fs::read_dir(root.join("agent/src")).expect("agent/src").flatten().map(|e| e.path()).collect();
     inputs.sort();
-    inputs.extend(["agent/frames.txt", "agent/Cargo.toml", "Cargo.toml", "Cargo.lock"].map(|p| root.join(p)));
+    inputs.extend(["agent/build.rs", "agent/frames.txt", "agent/Cargo.toml", "Cargo.toml", "Cargo.lock"].map(|p| root.join(p)));
     let mut h: u64 = 0xcbf29ce484222325;
     for p in &inputs {
         for b in std::fs::read(p).unwrap_or_default() {
@@ -28,6 +28,14 @@ fn main() {
     }
     let ver = format!("{h:016x}");
     println!("cargo:rustc-env=FFBE_AGENT_VER={ver}");
+    for p in ["agent/src", "agent/build.rs", "agent/frames.txt", "agent/Cargo.toml", "Cargo.toml", "Cargo.lock"] {
+        println!("cargo:rerun-if-changed={}", root.join(p).display());
+    }
+    // Tests and lints do without the agent, which would take most of their build time.
+    if env::var("PROFILE").as_deref() == Ok("debug") {
+        println!("cargo:rustc-env=FFBE_AGENT_SO=/dev/null");
+        return;
+    }
     let mut cmd = Command::new(env::var("CARGO").unwrap());
     cmd.env("FFBE_AGENT_VER", &ver);
     cmd.current_dir(&root).args(["build", "-p", "agent", "--release", "--target", "x86_64-linux-android", "--target-dir"]).arg(&out);
@@ -36,7 +44,4 @@ fn main() {
     }
     assert!(cmd.status().expect("cargo").success(), "agent build failed (install the Android NDK and `rustup target add x86_64-linux-android`)");
     println!("cargo:rustc-env=FFBE_AGENT_SO={}", out.join("x86_64-linux-android/release/libffbe_agent.so").display());
-    for p in ["agent/src", "agent/frames.txt", "agent/Cargo.toml", "Cargo.toml", "Cargo.lock"] {
-        println!("cargo:rerun-if-changed={}", root.join(p).display());
-    }
 }

@@ -1,29 +1,266 @@
-//! Unit lookup from the game's decoded master tables (NDJSON with obfuscated keys).
+//! Lookup (`i`) and inventory (`own`) from the game's decoded tables (NDJSON with obfuscated
+//! keys) and the offline server's save. Tables are streamed: a query keeps only row offsets.
 
-use std::collections::{HashMap, HashSet};
+use crate::fx::{names, percents, skill, strip};
+use crate::{monster, summon};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
 
-fn root() -> String {
-    let cmd = std::fs::read("/proc/self/cmdline").unwrap_or_default();
-    let pkg = String::from_utf8_lossy(cmd.split(|&b| b == 0).next().unwrap_or_default()).into_owned();
-    format!("/data/data/{pkg}/files/exvius/data/static")
+pub const ELEM: [&str; 8] = ["fire", "ice", "lightning", "water", "wind", "earth", "light", "dark"];
+/// Ailments in the order of the game's lists of 8, then the others.
+pub const BAD: [&str; 16] = ["poison", "blind", "sleep", "silence", "paralysis", "confusion", "disease", "petrify",
+    "stop", "charm", "berserk", "death", "atkbreak", "defbreak", "magbreak", "sprbreak"];
+pub const TRIBE: [&str; 12] = ["beast", "avian", "aquatic", "demon", "human", "machina", "dragon", "fairy", "insect", "stone", "plant", "reaper"];
+pub const EQUIP: &[(&str, &str)] = &[
+    ("0", "any weapon"), ("1", "dagger"), ("2", "sword"), ("3", "greatsword"), ("4", "katana"), ("5", "staff"), ("6", "rod"), ("7", "bow"),
+    ("8", "axe"), ("9", "hammer"), ("10", "spear"), ("11", "instrument"), ("12", "whip"), ("13", "throwing"), ("14", "gun"),
+    ("15", "mace"), ("16", "fist"), ("30", "light shield"), ("31", "heavy shield"), ("40", "hat"), ("41", "helm"),
+    ("50", "clothes"), ("51", "light armor"), ("52", "heavy armor"), ("53", "robe"), ("60", "accessory"),
+];
+
+/// One detail of a kind's row. `{}` in a pattern is replaced with the value; an empty or zero
+/// value prints nothing.
+enum F {
+    /// Value; its nth csv item.
+    V(&'static str, &'static str),
+    N(&'static str, &'static str, usize),
+    /// Value or csv of values, by (id, name) table; ids without a name are left out.
+    Ids(&'static str, &'static str, &'static [(&'static str, &'static str)]),
+    /// Csv of percentages by name; csv of flags by name.
+    Pct(&'static str, &'static str, &'static [&'static str]),
+    Set(&'static str, &'static str, &'static [&'static str]),
+    /// "kind:id:count,..." goods; goods by (kind key, id key); csv of ids of a kind; csv of rules
+    /// or unit categories; csv of skill ids, names only.
+    Goods(&'static str, &'static str),
+    Made(&'static str, &'static str),
+    Ref(&'static str, &'static str, &'static str),
+    Rule(&'static str, &'static str),
+    Names(&'static str, &'static str),
+    /// Text by this value: (pattern, key, text table, key prefix).
+    Text(&'static str, &'static str, &'static str, &'static str),
+    /// Csv of skill ids, one line each: (label, key).
+    Skills(&'static str, &'static str),
+    /// Neo Vision shift: the other form and the turn limits.
+    Shift,
+    /// Esper board node; shop product; exchange offer as "prize price".
+    Node,
+    Product,
+    Offer,
+    /// Everything that gives this thing (`SOURCES` and summon banners).
+    From,
+    /// "for 10 Ticket, max 1" of an exchange row; the shop that has an exchange product.
+    Price,
+    Store(&'static str),
+    Rows(Rows),
+}
+use F::*;
+
+/// The rows of `table` (keyed by `key`) whose field `by` holds this row's field `own` ("" = its
+/// id), written as in `find`; "" = `by` holds one id only, so an index finds the rows.
+struct Rows {
+    table: &'static str,
+    key: &'static str,
+    by: &'static str,
+    own: &'static str,
+    find: &'static str,
+    /// Pattern to join all rows on one line; "" = own lines for each row, equal rows once.
+    join: &'static str,
+    fields: &'static [F],
 }
 
-/// Value of a top-level JSON string field (`"k":"v"` or `"k": "v"`), unescaped.
-fn field(line: &str, key: &str) -> Option<String> {
-    let i = line.find(&format!("\"{key}\""))? + key.len() + 2;
-    let rest = line[i..].trim_start().strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('[').map_or(rest, str::trim_start).strip_prefix('"')?;
+const fn rows(table: &'static str, key: &'static str, by: &'static str, own: &'static str, fields: &'static [F]) -> F {
+    Rows(Rows { table, key, by, own, find: "{}", join: "", fields })
+}
+
+const fn list(join: &'static str, table: &'static str, key: &'static str, by: &'static str, find: &'static str, fields: &'static [F]) -> F {
+    Rows(Rows { table, key, by, own: "", find, join, fields })
+}
+
+struct Kind {
+    tag: &'static str,
+    /// Type number in "kind:id:count" lists.
+    num: &'static str,
+    /// Text table and key prefix of the names; master table and its key.
+    name: (&'static str, &'static str),
+    mst: (&'static str, &'static str),
+    fields: &'static [F],
+}
+
+const ELEM_RES: F = Pct("res {}", "hn42BL3Q", &ELEM);
+const BAD_RES: F = Pct("res {}", "D9Nb7jgd", &BAD);
+const PHYS_RES: F = V("phys res {}%", "f67khsQZ");
+const MAG_RES: F = V("mag res {}%", "Q1qLbx93");
+const MATS: F = Goods("{}", "HS7V6Ww1");
+const GIL: F = V("{} gil", "7UR4J2SE");
+const EX: F = V("EX{}", "f8vk4JrD");
+/// The recipe that makes this row's thing, and where the recipe comes from.
+const MADE_BY: F = rows("RECIPE", "MpNE6gB5", "6uIYE15X", "", &[
+    V("recipe {}:", "MpNE6gB5"), MATS, GIL, V("makes {}", "Qy5EvcK1"), Text("({})", "MpNE6gB5", "RECIPE_EXPLAIN_LONG", "MST_RECIPE_EXPLAINLONG_"),
+]);
+const fn used_for(find: &'static str) -> F {
+    list("used for {}", "RECIPE", "MpNE6gB5", "HS7V6Ww1", find, &[Made("gak9Gb3N", "6uIYE15X")])
+}
+const fn reward(join: &'static str, key: &'static str, find: &'static str) -> F {
+    list(join, "UNIT", "3HriTp6B", key, find, &[Ref("{}", "unit", "3HriTp6B")])
+}
+const TMR: &str = "9mu4boy7";
+const STMR: &str = "C74EmZ1I";
+
+/// All kinds, in the order in which equal matches are preferred.
+const KINDS: &[Kind] = &[
+    Kind { tag: "unit", num: "10", name: ("UNITS_NAME", "MST_UNIT_NAME_"), mst: ("UNIT", "3HriTp6B"), fields: &[
+        V("{}*", "9fW0TePj"), V("max L{}:", "aU3o2D4t"),
+        N("hp{}", "em5hx4FX", 1), N("mp{}", "L0MX7edB", 1), N("atk{}", "o7Ynu1XP", 1), N("def{}", "6tyb58Kc", 1), N("mag{}", "Y9H6TWnv", 1), N("spr{}", "sa8Ewx3H", 1),
+        Ids("{}", "UbSL8C7i", &[("1", "male"), ("2", "female")]),
+        Ids("{}", "27GkYdEu", ROLE), ELEM_RES, BAD_RES, PHYS_RES, MAG_RES,
+        N("white magic {}", "5VtY0SIU", 0), N("black magic {}", "5VtY0SIU", 1), N("green magic {}", "5VtY0SIU", 2), N("blue magic {}", "5VtY0SIU", 3),
+        V("{} ability slots", "19ykfMgL"), Ids("equip {}", "yY7U9TsP", EQUIP),
+        Rule("tags {}", "GPUkhv72"), Goods("TMR {}", TMR), Goods("STMR {}", STMR), Shift,
+        rows("UNIT_CLASS_UP", "3HriTp6B", "3HriTp6B", "", &[V("awaken to {}:", "t74crqAL"), Goods("{}", "KCk8u0am"), GIL]),
+        rows("NV_EX_CLASS_UP", "JPW8Vs40", "JPW8Vs40", "JPW8Vs40", &[V("awaken to EX{}:", "f8vk4JrD"), Goods("{}", "KCk8u0am"), GIL, Goods("gives {}", "dX6cor8j")]),
+        Skills("LB", "PR2HIc71"),
+        rows("LEADER_SKILL", "Uv6Rj1b0", "Uv6Rj1b0", "Uv6Rj1b0", &[V("leader", "Uv6Rj1b0"), Rule("of {}", "SVT5aU9n"), Skills("", "Ga5V42LZ")]),
+        rows("UNIT_SERIES_LV_ACQUIRE", "woghJa61", "woghJa61", "woghJa61", &[
+            EX, V("EX-bonus", "59kRbpKz"), V("{}*", "2EusAP6T"), V("L{}", "7wV3QZ80"), Skills("", "1Zsh27mS"), Skills("", "i6kc1jN0"),
+        ]),
+        rows("OVER_DRIVE", "woghJa61", "woghJa61", "woghJa61", &[V("overdrive", "woghJa61"), EX, Skills("", "Ga5V42LZ")]),
+        rows("UNIT_SERIES_HIDDEN_SKILL", "woghJa61", "woghJa61", "woghJa61", &[
+            rows("HIDDEN_SKILL", "uNQgv5QM", "uNQgv5QM", "uNQgv5QM", &[V("hidden {}EP", "3V7vwrcM"), Skills("", "ULAYukCb")]),
+        ]),
+        rows("SUBLIMATION_RECIPE", "SJ56uhz2", "25oxcKwN", "woghJa61", &[V("enhanced", "SJ56uhz2"), Skills("", "Q1n9iYgz")]),
+        From,
+    ] },
+    Kind { tag: "gear", num: "21", name: ("ITEM_EQUIP_NAME", "MST_EQUIP_ITEM_NAME_"), mst: ("EQUIP_ITEM", "J1YX9kmM"), fields: &[
+        V("+{}", "uj0xM8dH"), V("{}*", "52KBR9qV"), Ids("{}", "8DZGF4Nn", EQUIP), Ids("{}", "fUnkv59o", &[("1", "2-handed")]),
+        V("hp{}", "fh31sk7B"), V("mp{}", "PC97pWQj"), V("atk{}", "9NBV1XCS"), V("def{}", "Pn5w9dfh"), V("mag{}", "84FJM3PD"), V("spr{}", "T8xMDAZ4"),
+        V("roll {}%", "u2I6pR9T"), Set("{} element", "Jn6BbR2P", &ELEM), Pct("inflict {}", "SxREt1M0", &BAD), ELEM_RES, BAD_RES, PHYS_RES, MAG_RES,
+        Ids("{}", "zPu2iUK8", &[("1", "KO immune"), ("1:50", "KO res 50%")]),
+        Skills("", "t42Xb3jV"), Skills("", "GiBvPK84"), MADE_BY, used_for("21:{}"), reward("TMR of {}", TMR, "21:{}"), reward("STMR of {}", STMR, "21:{}"), From,
+    ] },
+    Kind { tag: "materia", num: "22", name: ("MATERIA_NAME", "MST_MATERIA_NAME_"), mst: ("MATERIA", "H5jBL0Vf"), fields: &[
+        rows("MATERIA_LIMIT", "H5jBL0Vf", "H5jBL0Vf", "", &[V("max {} per unit", "cNSmWmn1")]),
+        Skills("", "t42Xb3jV"), Skills("", "GiBvPK84"), MADE_BY, used_for("22:{}"), reward("TMR of {}", TMR, "22:{}"), reward("STMR of {}", STMR, "22:{}"), From,
+    ] },
+    Kind { tag: "card", num: "27", name: ("VISION_CARD_NAME", "MST_VISION_CARD_NAME_"), mst: ("VISION_CARD", "5giCMUd2"), fields: &[
+        V("max L{}:", "aU3o2D4t"),
+        N("hp{}", "em5hx4FX", 1), N("mp{}", "L0MX7edB", 1), N("atk{}", "o7Ynu1XP", 1), N("def{}", "6tyb58Kc", 1), N("mag{}", "Y9H6TWnv", 1), N("spr{}", "sa8Ewx3H", 1),
+        ELEM_RES, BAD_RES, PHYS_RES, MAG_RES,
+        rows("VISION_CARD_LV_ACQUIRE", "5giCMUd2", "5giCMUd2", "", &[V("L{}", "7wV3QZ80"), Skills("", "1Zsh27mS"), Skills("", "i6kc1jN0")]),
+        rows("VISION_CARD_ABILITY_ACT_COND", "5giCMUd2", "5giCMUd2", "", &[Names("{}", "a4hXTIm0"), Rule("only for {}", "9qQg2zjH")]),
+        reward("STMR of {}", STMR, "27:{}"), From,
+    ] },
+    Kind { tag: "esper", num: "", name: ("BEAST_NAME", "MST_BEAST_NAME_"), mst: ("BEAST", "Iwfx42Wo"), fields: &[
+        rows("BEAST_STATUS", "Iwfx42Wo", "Iwfx42Wo", "", &[
+            V("{}*", "9fW0TePj"), V("max L{}:", "aU3o2D4t"),
+            N("hp{}", "em5hx4FX", 1), N("mp{}", "L0MX7edB", 1), N("atk{}", "o7Ynu1XP", 1), N("def{}", "6tyb58Kc", 1), N("mag{}", "Y9H6TWnv", 1), N("spr{}", "sa8Ewx3H", 1),
+            ELEM_RES, BAD_RES, Skills("", "76LymtEu"),
+        ]),
+        rows("BEAST_BOARD_PIECE", "wY0Wj9Bt", "Iwfx42Wo", "", &[Node]),
+    ] },
+    Kind { tag: "item", num: "20", name: ("ITEM_NAME", "MST_ITEM_NAME_"), mst: ("ITEM", "tL6G9egd"), fields: &[
+        Text("{}", "tL6G9egd", "ITEM_EXPLAIN_SHORT", "MST_ITEM_SHORTDESCRIPTION_"), V("sells for {}", "bz6RS3pI"), MADE_BY, used_for("20:{}"),
+        list("buys {}", "MEDAL_EXCHANGE", "S21FT3L8", "ak2dhKm3", "{}", &[Offer]), From,
+    ] },
+    Kind { tag: "key", num: "23", name: ("IMPORTANT_ITEM_NAME", "MST_IMPORTANT_ITEM_NAME_"), mst: ("IMPORTANT_ITEM", "2dfixko3"), fields: &[
+        Text("{}", "2dfixko3", "IMPORTANT_ITEM_EXPLAIN_SHORT", "MST_IMPORTANT_ITEM_SHORTDESCRIPTION_"), From,
+    ] },
+    Kind { tag: "abi", num: "", name: ("ABILITY_NAME", "MST_ABILITY_NAME_"), mst: ("ABILITY", "Ga5V42LZ"), fields: SKILL },
+    Kind { tag: "magic", num: "", name: ("MAGIC_NAME", "MST_MAGIC_NAME_"), mst: ("MAGIC", "QV1HE7Wq"), fields: &[
+        Skills("", "QV1HE7Wq"),
+        list("from {}", "MATERIA", "H5jBL0Vf", "GiBvPK84", "{}", &[Ref("materia {}", "materia", "H5jBL0Vf")]),
+        list("from {}", "EQUIP_ITEM", "J1YX9kmM", "GiBvPK84", "{}", &[Ref("gear {}", "gear", "J1YX9kmM")]),
+        list("learned by {}", "UNIT_SERIES_LV_ACQUIRE", "woghJa61", "i6kc1jN0", "{}", &[Ref("{}", "unit", "woghJa61")]),
+    ] },
+    Kind { tag: "lb", num: "", name: ("LIMIT_BURST_NAME", "MST_LIMITBURST_NAME_"), mst: ("LIMITBURST", "PR2HIc71"), fields: &[
+        Skills("", "PR2HIc71"), list("LB of {}", "UNIT", "3HriTp6B", "PR2HIc71", "{}", &[Ref("{}", "unit", "3HriTp6B")]),
+    ] },
+    Kind { tag: "recipe", num: "60", name: ("RECIPE_BOOK_NAME", "MST_RECIPE"), mst: ("RECIPE", "MpNE6gB5"), fields: &[
+        V("makes {}", "Qy5EvcK1"), Made("gak9Gb3N", "6uIYE15X"), Goods("from {}", "HS7V6Ww1"), GIL,
+        Text("({})", "MpNE6gB5", "RECIPE_EXPLAIN_LONG", "MST_RECIPE_EXPLAINLONG_"),
+    ] },
+    Kind { tag: "quest", num: "", name: ("DUNGEON_NAME", "MST_DUNGEONS_NAME_"), mst: ("DUNGEON", "U9iHsau3"), fields: &[
+        rows("MISSION", "qo3PECw6", "U9iHsau3", "", &[
+            Text("{}:", "qo3PECw6", "MISSION", "MST_MISSION_NAME_"), V("{}NRG", "B6kyCQ9M"), V("{} rank exp", "B6H34Mea"), V("{} gil", "7UR4J2SE"),
+            list("objectives: {}", "CHALLENGE", "V36ygRYs", "qo3PECw6", "", &[
+                Text("{}", "V36ygRYs", "CHALLENGE_NAME", "MST_CHALLENGE_NAME_"), Goods("= {}", "dX6cor8j"),
+            ]),
+        ]),
+    ] },
+    Kind { tag: "shop", num: "", name: ("TOWN_STORE", "MST_TOWNSTORE_NAME_"), mst: ("TOWN_STORE", "Z20mNDvL"), fields: &[
+        Text("in {}", "Gh92V3Tx", "TOWN_NAME", "MST_TOWN_NAME_"),
+        list("sells {}", "STORE_ITEM", "Z20mNDvL", "Z20mNDvL", "{}", &[Product]),
+    ] },
+    Kind { tag: "banner", num: "", name: ("", ""), mst: ("", ""), fields: &[] },
+    Kind { tag: "event", num: "", name: ("", ""), mst: ("", ""), fields: &[] },
+    Kind { tag: "monster", num: "", name: ("MONSTER_NAME", "MST_MONSTER_NAME_"), mst: ("MONSTER_SKILL_SET", "A5x02C6a"), fields: &[] },
+];
+
+/// Where things come from: tables whose field holds "kind:id" goods.
+const fn source(join: &'static str, table: &'static str, key: &'static str, by: &'static str, fields: &'static [F]) -> F {
+    Rows(Rows { table, key, by, own: "", find: "{k}:{}", join, fields })
+}
+const SOURCES: &[F] = &[
+    source("from exchange {}", "MEDAL_EXCHANGE", "S21FT3L8", "7iJpH5zZ", &[Price, Store("S21FT3L8")]),
+    source("from quest objective {}", "CHALLENGE", "V36ygRYs", "dX6cor8j", &[Text("{}", "qo3PECw6", "MISSION", "MST_MISSION_NAME_")]),
+    source("from side quest {}", "QUEST", "Z34jU7ue", "dX6cor8j", &[Text("{}", "Z34jU7ue", "QUEST", "MST_QUEST_NAME_")]),
+    source("from event points {}", "SEASON_EVENT_REWARD", "rYGk3Q7t", "dX6cor8j", &[Text("{}", "pvS5A4kE", "SEASON_EVENT_NAME", "MST_SEASON_EVENT_NAME_")]),
+    source("from daily quest {}", "SP_CHALLENGE", "V36ygRYs", "dX6cor8j", &[Text("{}", "V36ygRYs", "SPCHALLENGE", "MST_SPCHALLENGE_NAME_")]),
+];
+
+const SKILL: &[F] = &[
+    Skills("", "Ga5V42LZ"),
+    rows("SUBLIMATION_RECIPE", "SJ56uhz2", "hxu12ZFS", "", &[V("enhances to {}:", "Q1n9iYgz"), Names("{}", "Q1n9iYgz"), Goods("for {}", "HS7V6Ww1"), GIL]),
+    list("from {}", "MATERIA", "H5jBL0Vf", "t42Xb3jV", "{}", &[Ref("materia {}", "materia", "H5jBL0Vf")]),
+    list("from {}", "EQUIP_ITEM", "J1YX9kmM", "t42Xb3jV", "{}", &[Ref("gear {}", "gear", "J1YX9kmM")]),
+    list("from {}", "VISION_CARD_LV_ACQUIRE", "5giCMUd2", "1Zsh27mS", "{}", &[Ref("card {}", "card", "5giCMUd2")]),
+    list("learned by {}", "UNIT_SERIES_LV_ACQUIRE", "woghJa61", "1Zsh27mS", "{}", &[Ref("{}", "unit", "woghJa61")]),
+];
+
+pub const ROLE: &[(&str, &str)] = &[
+    ("1", "phys attacker"), ("2", "mag attacker"), ("3", "phys tank"), ("4", "mag tank"), ("5", "healer"), ("6", "support"),
+    ("7", "debuffer"), ("8", "versatile"),
+];
+
+pub fn package_dir() -> String {
+    let cmd = std::fs::read("/proc/self/cmdline").unwrap_or_default();
+    let pkg = String::from_utf8_lossy(cmd.split(|&b| b == 0).next().unwrap_or_default()).into_owned();
+    format!("/data/data/{pkg}/files/exvius")
+}
+
+/// Value of the first JSON string or number field with this key (`"k":"v"`, `"k": ["v"`, `"k": 5`), unescaped.
+pub fn field(line: &str, key: &str) -> Option<String> {
+    let mut at = 0;
+    let rest = loop {
+        let i = at + line[at..].find(key)?;
+        at = i + key.len();
+        if let Some(r) = line[at..].strip_prefix('"').and_then(|r| r.trim_start().strip_prefix(':')).filter(|_| line[..i].ends_with('"')) {
+            break r;
+        }
+    };
+    text(rest)
+}
+
+/// The JSON string or number at the start of the text, or the first one of a list, unescaped.
+fn text(json: &str) -> Option<String> {
+    let rest = json.trim_start();
+    let rest = rest.strip_prefix('[').map_or(rest, str::trim_start);
+    let Some(rest) = rest.strip_prefix('"') else {
+        let n = &rest[..rest.find(|c: char| !c.is_ascii_digit() && c != '-').unwrap_or(rest.len())];
+        return (!n.is_empty()).then(|| n.to_string());
+    };
     let (mut out, mut it) = (String::new(), rest.chars());
     while let Some(c) = it.next() {
         match c {
-            '"' => return Some(out.replace("<br>", " ")),
+            '"' => return Some(out),
             '\\' => match it.next()? {
                 'n' => out.push(' '),
                 'u' => {
                     let hex = |it: &mut std::str::Chars| u32::from_str_radix(&it.take(4).collect::<String>(), 16).ok();
                     let mut c = hex(&mut it)?;
-                    // UTF-16 surrogate pair: "\uD83D\uDE00".
+                    // UTF-16 surrogate pair: "😀".
                     if (0xD800..0xDC00).contains(&c) && it.next() == Some('\\') && it.next() == Some('u') {
                         c = 0x10000 + ((c - 0xD800) << 10) + hex(&mut it)?.wrapping_sub(0xDC00);
                     }
@@ -37,42 +274,1053 @@ fn field(line: &str, key: &str) -> Option<String> {
     None
 }
 
-fn lines(path: &str) -> String {
-    std::fs::read_to_string(path).unwrap_or_default()
+/// The elements of the JSON array or object that follows `"key":`.
+pub fn elements<'a>(json: &'a str, key: &str) -> Vec<&'a str> {
+    let pat = format!("\"{key}\"");
+    members(json.match_indices(&pat).find_map(|(i, _)| json[i + pat.len()..].trim_start().strip_prefix(':')).unwrap_or(""))
 }
 
-/// English texts `MST_<kind>_<id>` for the wanted ids, from one text table.
-fn texts(root: &str, table: &str, kind: &str, ids: &HashSet<String>) -> HashMap<String, String> {
-    let prefix = format!("MST_{kind}_");
-    let mut m = HashMap::new();
-    for l in lines(&format!("{root}/text_decoded/{table}.ndjson")).lines().filter(|l| l.contains(&prefix)) {
-        if let Some(id) = field(l, "key").and_then(|k| k.strip_prefix(&prefix).map(str::to_string)) {
-            if ids.contains(&id) {
-                m.insert(id, field(l, "v").unwrap_or_default());
+/// The elements of the JSON array or object at the start of the text.
+pub fn members(json: &str) -> Vec<&str> {
+    let mut v = Vec::new();
+    each_member(json, |m| {
+        v.push(m);
+        true
+    });
+    v
+}
+
+/// Text of a member of a JSON object, those of nested objects left out; "" when there is none.
+pub fn part<'a>(json: &'a str, key: &str) -> &'a str {
+    let mut found = "";
+    each_member(json, |m| {
+        let value = m.strip_prefix('"').and_then(|m| m.strip_prefix(key)?.strip_prefix('"')?.trim_start().strip_prefix(':'));
+        found = value.unwrap_or("").trim_start();
+        value.is_none()
+    });
+    found
+}
+
+/// `part` as an unescaped string; None when it is empty or zero.
+pub fn top(json: &str, key: &str) -> Option<String> {
+    text(part(json, key)).filter(|v| !v.is_empty() && v != "0")
+}
+
+/// Call `f` with each element of the JSON array or object at the start of the text until it
+/// returns false.
+fn each_member<'a>(json: &'a str, mut f: impl FnMut(&'a str) -> bool) {
+    let body = json.trim_start();
+    if !body.starts_with(['[', '{']) {
+        return;
+    }
+    let (mut depth, mut start, mut quoted, mut escaped) = (0, 1, false, false);
+    for (i, c) in body.bytes().enumerate() {
+        match c {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 || (depth == 1 && c == b',' && !quoted) {
+            let e = body[start..i].trim();
+            if depth == 0 && e.is_empty() || !f(e) || depth == 0 {
+                return;
+            }
+            start = i + 1;
+        }
+    }
+}
+
+/// A table file, read line by line on demand; only the index of its rows stays in memory.
+pub struct Table {
+    file: Option<std::fs::File>,
+    key: String,
+    prefix: String,
+    /// (id, line start, line length), sorted.
+    index: OnceCell<Vec<(u64, u32, u32)>>,
+}
+
+/// Call `f` with blocks of whole lines and their position, in one reused buffer, until it
+/// returns false.
+fn each_block(mut source: impl Read, mut f: impl FnMut(u64, &[u8]) -> bool) {
+    let (mut buf, mut len, mut at) = (vec![0; 1 << 18], 0, 0);
+    loop {
+        if len == buf.len() {
+            buf.resize(len * 2, 0); // a line longer than the buffer
+        }
+        let n = source.read(&mut buf[len..]).unwrap_or(0);
+        let new = buf[len..len + n].iter().rposition(|&c| c == b'\n').map(|i| len + i + 1);
+        len += n;
+        let end = if n == 0 { len } else { new.unwrap_or(0) };
+        if (end > 0 && !f(at, &buf[..end])) || n == 0 {
+            return;
+        }
+        buf.copy_within(end..len, 0);
+        (len, at) = (len - end, at + end as u64);
+    }
+}
+
+/// The lines of a block with their positions.
+fn lines(b: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let rest = b.get(at..).filter(|r| !r.is_empty())?;
+        let l = &rest[..find(rest, b"\n").unwrap_or(rest.len())];
+        at += l.len() + 1;
+        Some((at - l.len() - 1, l))
+    })
+}
+
+/// Call `f` with the position and bytes of each line until it returns false.
+pub fn each_line(source: impl Read, mut f: impl FnMut(u64, &[u8]) -> bool) {
+    each_block(source, |at, b| lines(b).all(|(i, l)| f(at + i as u64, l)));
+}
+
+impl Table {
+    fn open(path: &str, key: &str, prefix: &str) -> Table {
+        Table { file: std::fs::File::open(path).ok(), key: format!("\"{key}\""), prefix: format!("\"{prefix}"), index: OnceCell::new() }
+    }
+
+    /// The file from its start.
+    fn start(&self) -> impl Read + use<'_> {
+        let mut file = self.file.as_ref();
+        if let Some(f) = file.as_mut() {
+            let _ = f.seek(SeekFrom::Start(0));
+        }
+        // No file reads as empty.
+        file.map_or(Box::new(std::io::empty()) as Box<dyn Read>, |f| Box::new(f))
+    }
+
+    /// Call `f` with each row.
+    pub fn each(&self, mut f: impl FnMut(&str)) {
+        each_line(self.start(), |_, l| {
+            f(std::str::from_utf8(l).unwrap_or(""));
+            true
+        });
+    }
+
+    /// Row id: the number at the end of the key field, when the field starts with the prefix.
+    fn id(&self, line: &[u8]) -> Option<u64> {
+        let mut v = &line[find(line, self.key.as_bytes())? + self.key.len()..];
+        v = &v[v.iter().position(|&c| c == b'"')?..];
+        let v = v.strip_prefix(self.prefix.as_bytes())?;
+        let v = &v[..v.iter().position(|&c| c == b'"')?];
+        let digits = v.iter().rev().take_while(|c| c.is_ascii_digit()).count();
+        std::str::from_utf8(&v[v.len() - digits..]).ok()?.parse().ok()
+    }
+
+    /// The row with an id; "" when there is none.
+    pub fn get(&self, id: &str) -> String {
+        self.all(id).into_iter().next().unwrap_or_default()
+    }
+
+    /// All rows with an id.
+    pub fn all(&self, id: &str) -> Vec<String> {
+        let (Ok(id), Some(file)) = (id.parse::<u64>(), self.file.as_ref()) else { return Vec::new() };
+        let index = self.index.get_or_init(|| {
+            let mut v = Vec::new();
+            each_line(self.start(), |at, l| {
+                v.extend(self.id(l).map(|id| (id, at as u32, l.len() as u32)));
+                true
+            });
+            v.sort_unstable();
+            v
+        });
+        let same = index[index.partition_point(|x| x.0 < id)..].iter().take_while(|x| x.0 == id);
+        same.filter_map(|x| {
+            let mut line = vec![0; x.2 as usize];
+            file.read_exact_at(&mut line, x.1 as u64).ok()?;
+            String::from_utf8(line).ok()
+        }).collect()
+    }
+
+    /// The rows whose field `key` holds `what` as a whole list item (not as part of a number).
+    pub fn rows(&self, key: &str, what: &str) -> Vec<String> {
+        let mut v = Vec::new();
+        each_block(self.start(), |_, b| {
+            let mut at = 0;
+            while let Some(i) = find(&b[at..], what.as_bytes()) {
+                let start = b[..at + i].iter().rposition(|&c| c == b'\n').map_or(0, |n| n + 1);
+                let l = &b[start..start + find(&b[start..], b"\n").unwrap_or(b.len() - start)];
+                at = start + l.len();
+                v.extend(std::str::from_utf8(l).ok().filter(|l| field(l, key).is_some_and(|f| holds(&f, what))).map(String::from));
+            }
+            true
+        });
+        v
+    }
+}
+
+/// Does a list text hold `what`, not as part of a longer number?
+pub fn holds(list: &str, what: &str) -> bool {
+    let digit = |c: char| c.is_ascii_digit();
+    list.match_indices(what).any(|(i, _)| !list[..i].ends_with(digit) && !(what.ends_with(digit) && list[i + what.len()..].starts_with(digit)))
+}
+
+pub fn find(b: &[u8], what: &[u8]) -> Option<usize> {
+    let p = match what {
+        [c] => unsafe { libc::memchr(b.as_ptr() as *const _, *c as i32, b.len()) },
+        _ => unsafe { libc::memmem(b.as_ptr() as *const _, b.len(), what.as_ptr() as *const _, what.len()) },
+    };
+    (!p.is_null()).then(|| p as usize - b.as_ptr() as usize)
+}
+
+/// The tables opened by one query.
+pub struct Db {
+    pub root: String,
+    tables: RefCell<HashMap<(String, String), Box<Table>>>,
+}
+
+impl Db {
+    pub fn new(root: String) -> Db {
+        Db { root, tables: RefCell::default() }
+    }
+
+    fn table(&self, file: String, key: &str, prefix: &str) -> &Table {
+        let mut t = self.tables.borrow_mut();
+        let id = (file, format!("{key}{prefix}"));
+        let t = t.entry(id).or_insert_with_key(|k| Box::new(Table::open(&format!("{}/data/static/{}.ndjson", self.root, k.0), key, prefix)));
+        // Boxed tables do not move and stay until the Db is dropped.
+        unsafe { &*(&**t as *const Table) }
+    }
+
+    /// Master table `F_<name>_MST` with its id field.
+    pub fn mst(&self, name: &str, key: &str) -> &Table {
+        self.table(format!("mst_decoded/F_{name}_MST"), key, "")
+    }
+
+    pub fn texts(&self, name: &str, prefix: &str) -> &Table {
+        self.table(format!("text_decoded/F_TEXT_{name}"), "key", prefix)
+    }
+
+    /// English text `<prefix><id>` of a text table, with the game's markup.
+    pub fn text(&self, name: &str, prefix: &str, id: &str) -> String {
+        field(&self.texts(name, prefix).get(id), "v").unwrap_or_default()
+    }
+
+    /// Name of a thing by kind and id; the id when it has none.
+    pub fn name(&self, tag: &str, id: &str) -> String {
+        KINDS.iter().find(|k| k.tag == tag).map_or(id.into(), |k| self.kind_name(k, id))
+    }
+
+    fn kind_name(&self, k: &Kind, id: &str) -> String {
+        let n = clean(&self.text(k.name.0, k.name.1, id));
+        if n.is_empty() { id.into() } else { n }
+    }
+
+    /// Name of "kind number, id" goods.
+    pub fn goods_name(&self, num: &str, id: &str) -> String {
+        match num {
+            "30" => "gil".into(),
+            "50" => "lapis".into(),
+            _ => KINDS.iter().find(|k| k.num == num && !num.is_empty()).map_or(format!("{num}:{id}"), |k| self.kind_name(k, id)),
+        }
+    }
+
+    /// Goods list "kind:id:count,..." as "Name x3, ...".
+    fn goods(&self, csv: &str) -> String {
+        let one = |g: &str| {
+            let v: Vec<&str> = g.trim().split(':').collect();
+            let n = self.goods_name(v[0], v.get(1)?);
+            Some(match v.get(2) {
+                None | Some(&"1") => n,
+                Some(c) => format!("{n} x{c}"),
+            })
+        };
+        csv.split(',').filter_map(one).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Unit condition: rule text or unit category.
+    pub fn rule(&self, id: &str) -> String {
+        for (table, prefix) in [("RULE_DESCRIPTION", "MST_RULE_NAME_"), ("UNIT_SUB_CATEGORY_NAME", "MST_UNIT_SUB_CATEGORY_NAME_"), ("RULE_DESCRIPTION", "MST_RULE_COND_"), ("UNITS_NAME", "MST_UNIT_NAME_")] {
+            let t = clean(&self.text(table, prefix, id));
+            if !t.is_empty() {
+                return t;
+            }
+        }
+        String::new()
+    }
+
+    /// Kind and row of a skill id: an ability, magic, LB or ("b" + id) esper skill.
+    pub fn skill_row(&self, id: &str) -> Option<(&'static str, String)> {
+        if let Some(id) = id.strip_prefix('b') {
+            return Some(("evoke", self.mst("BEAST_SKILL", "76LymtEu").get(id)));
+        }
+        SKILL_TAGS.iter().find_map(|tag| {
+            let k = kind(tag)?;
+            Some((k.tag, self.mst(k.mst.0, k.mst.1).get(id))).filter(|r| !r.1.is_empty())
+        })
+    }
+
+    pub fn skill_name(&self, id: &str) -> String {
+        if let Some(id) = id.strip_prefix('b') {
+            return self.text("BEAST_SKILL_NAME", "MST_BEASTSKILL_NAME_", id);
+        }
+        let mut names = SKILL_TAGS.iter().map(|tag| self.name(tag, id));
+        names.find(|n| n != id).unwrap_or(id.into())
+    }
+
+    /// The game's short text of a skill.
+    pub fn skill_text(&self, id: &str) -> String {
+        let t = [
+            ("ABILITY_EXPLAIN_SHORT", "MST_ABILITY_SHORTDESCRIPTION_"), ("MAGIC_EXPLAIN_SHORT", "MST_MAGIC_SHORTDESCRIPTION_"),
+            ("LIMIT_BURST_DES", "MST_LIMITBURST_DESCRIPTION_"), ("BEAST_SKILL_DES", "MST_BEASTSKILL_DESCRIPTION_"),
+        ];
+        let t = if id.starts_with('b') { &t[3..] } else { &t[..3] };
+        let id = id.trim_start_matches('b');
+        t.iter().map(|t| self.text(t.0, t.1, id)).find(|t| !t.is_empty()).unwrap_or_default().replace("<br>", " ")
+    }
+
+    /// The game's template that explains an effect type.
+    pub fn effect(&self, passive: bool, ty: &str) -> String {
+        if passive {
+            self.text("PROCESS_PASSIVE_TYPE_EXPLAIN_LONG", "MST_PROCESS_PASSIVE_TYPE_EXPLAIN_LONG_", ty)
+        } else {
+            self.text("PROCESS_TYPE_EXPLAIN_LONG", "MST_PROCESS_TYPE_EXPLAIN_LONG_", ty)
+        }
+    }
+}
+
+const SKILL_TAGS: [&str; 3] = ["abi", "magic", "lb"];
+
+/// Kind by the word a player may use: its tag, a plural, or a longer form.
+fn kind(word: &str) -> Option<&'static Kind> {
+    let w = word.to_lowercase();
+    let tag = match w.as_str() {
+        "equip" | "equipment" => "gear",
+        "ability" | "abilities" => "abi",
+        "vc" => "card",
+        w => w.trim_end_matches('s'),
+    };
+    KINDS.iter().find(|k| k.tag == tag)
+}
+
+/// Master id and user card id of a worn vision card: "MASTER-USER", or only the user card id.
+pub fn card_ids(worn: &str) -> (&str, &str) {
+    worn.trim_matches('"').split_once('-').unwrap_or_else(|| (worn.trim_matches('"'), worn.trim_matches('"')))
+}
+
+/// Keep the first 20 names and count the others, unless `all`.
+pub fn shorten(names: &mut Vec<String>, all: bool) {
+    let more = names.len().saturating_sub(20);
+    if more > 0 && !all {
+        names.truncate(20);
+        names.push(format!("+{more} more"));
+    }
+}
+
+/// Text on one line, without markup.
+fn clean(s: &str) -> String {
+    strip(&s.replace("<br>", " ")).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Details of one row while its fields are written.
+struct Show<'a> {
+    db: &'a Db,
+    /// Finished lines, skills already written, skills to add because others unlock them.
+    lines: Vec<String>,
+    seen: HashSet<String>,
+    refs: Vec<String>,
+    /// Kind of the thing shown; look for drops; the currency written last.
+    num: &'static str,
+    drops: bool,
+    /// The `/TEXT` filter (lower case): long lists keep what has it, others are complete.
+    filter: String,
+    currency: String,
+}
+
+impl Show<'_> {
+    /// Shorten a list (unless it is wanted `whole`), or keep the entries of a long one that the
+    /// filter wants.
+    fn cut(&self, names: &mut Vec<String>, whole: bool) {
+        let wanted = |n: &String| n.to_lowercase().contains(&self.filter);
+        if self.filter.is_empty() {
+            shorten(names, whole);
+        } else if names.len() > 20 && names.iter().any(wanted) {
+            names.retain(wanted);
+        }
+    }
+
+    /// Write the fields of a row; returns the parts that go on the row's own line. The parts of
+    /// a `nested` row label its skills.
+    fn row(&mut self, id: &str, row: &str, fields: &[F], nested: bool) -> Vec<String> {
+        let db = self.db;
+        let get = |k: &str| field(row, k).unwrap_or_default();
+        let mut head: Vec<String> = Vec::new();
+        for f in fields {
+            let (pattern, value) = match f {
+                V(p, k) => (*p, get(k).replace(',', "-")),
+                N(p, k, n) => (*p, get(k).split(',').nth(*n).unwrap_or("").to_string()),
+                Ids(p, k, names) => {
+                    let v = get(k);
+                    let name = |id: &str| names.iter().find(|n| n.0 == id).map(|n| n.1);
+                    (*p, v.split(',').filter_map(name).collect::<Vec<_>>().join(","))
+                }
+                Pct(p, k, n) => (*p, percents(&get(k), n)),
+                Set(p, k, n) => (*p, names(&get(k), n).join("/")),
+                Goods(p, k) => (*p, db.goods(&get(k))),
+                Made(k, i) => ("{}", db.goods_name(&get(k), &get(i))),
+                Ref(p, tag, k) => (*p, db.name(tag, &get(k))),
+                Rule(p, k) => {
+                    // Categories 2000000x repeat the role.
+                    let v = get(k);
+                    let v = v.split(',').filter(|r| !r.starts_with("2000000")).map(|r| db.rule(r)).filter(|r| !r.is_empty());
+                    (*p, v.collect::<Vec<_>>().join(", "))
+                }
+                Names(p, k) => (*p, get(k).split(',').map(|i| db.skill_name(i)).collect::<Vec<_>>().join(", ")),
+                Text(p, k, table, prefix) => (*p, clean(&db.text(table, prefix, &get(k)))),
+                Skills(label, k) => {
+                    let label = if nested { head.join(" ") } else { label.to_string() };
+                    for s in get(k).split(',') {
+                        let s = if *k == "76LymtEu" { format!("b{s}") } else { s.to_string() };
+                        self.skill(label.trim(), &s);
+                    }
+                    continue;
+                }
+                Shift => ("{}", self.shift(id, row)),
+                Offer => ("{}", self.offer(row, false)),
+                Product => ("{}", self.product(row)),
+                Price => {
+                    let count = get("7iJpH5zZ").split(':').nth(2).filter(|n| *n != "1").map_or(String::new(), |n| format!("x{n} "));
+                    ("{}", format!("{count}for {} {}{}", get("Qy5EvcK1"), db.name("item", &get("ak2dhKm3")), limit(row)))
+                }
+                Store(k) => {
+                    let id = get(k);
+                    let shop = db.mst("STORE_ITEM", "6uIYE15X").all(&id).into_iter().find(|l| field(l, "YWF08vZS").as_deref() == Some("50"));
+                    ("at shop {}", shop.and_then(|l| field(&l, "Z20mNDvL")).map(|s| format!("{s}{}", self.closed(&s))).unwrap_or_default())
+                }
+                From => {
+                    self.from(id, row);
+                    continue;
+                }
+                Node => {
+                    self.node(row);
+                    continue;
+                }
+                Rows(r) => {
+                    let own = if r.own.is_empty() { id.to_string() } else { get(r.own) };
+                    if matches!(own.as_str(), "" | "0") {
+                        continue;
+                    }
+                    let mut rows = match r.find {
+                        "" => db.mst(r.table, r.by).all(&own),
+                        find => db.mst(r.table, r.key).rows(r.by, &find.replace("{k}", self.num).replace("{}", &own)),
+                    };
+                    let num = |l: &str, k: &str| field(l, k).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    // By EX level, rarity, level; the file order is arbitrary.
+                    rows.sort_by_cached_key(|l| ["f8vk4JrD", "2EusAP6T", "9fW0TePj", "7wV3QZ80"].map(|k| num(l, k)));
+                    // Of a chain of ability enhancements, only the last one.
+                    if r.table == "SUBLIMATION_RECIPE" && !r.own.is_empty() {
+                        let from: HashSet<String> = rows.iter().filter_map(|l| field(l, "hxu12ZFS")).collect();
+                        rows.retain(|l| field(l, "Q1n9iYgz").is_some_and(|to| !from.contains(&to)));
+                    }
+                    let mut joined: Vec<String> = Vec::new();
+                    let mut blocks: Vec<(String, usize)> = Vec::new();
+                    for l in rows {
+                        let row_id = field(&l, r.key).unwrap_or_default();
+                        let n = self.lines.len();
+                        let parts = self.row(&row_id, &l, r.fields, true).join(" ");
+                        if r.join.is_empty() {
+                            // A row with skills has its parts on the skill lines.
+                            if !parts.is_empty() && !r.fields.iter().any(|f| matches!(f, Skills(..))) {
+                                let block = std::iter::once(parts).chain(self.lines.drain(n..)).collect::<Vec<_>>().join("\n");
+                                match blocks.iter_mut().find(|b| b.0 == block) {
+                                    Some(b) => b.1 += 1,
+                                    None => blocks.push((block, 1)),
+                                }
+                            }
+                        } else if !parts.is_empty() && !joined.contains(&parts) {
+                            joined.push(parts);
+                        }
+                    }
+                    self.cut(&mut joined, r.fields.iter().any(|f| matches!(f, Offer | Product | Made(..))));
+                    let mut blocks = blocks.into_iter().map(|(b, n)| if n > 1 { format!("x{n} {b}") } else { b }).collect();
+                    shorten(&mut blocks, !self.filter.is_empty());
+                    self.lines.extend(blocks.iter().flat_map(|b| b.split('\n')).map(String::from));
+                    if !joined.is_empty() {
+                        self.lines.push(r.join.replace("{}", &joined.join(", ")));
+                    }
+                    continue;
+                }
+            };
+            // "L1" is no information: known from the start.
+            if !matches!(value.as_str(), "" | "0") && !(pattern == "L{}" && value == "1") {
+                head.push(pattern.replace("{}", &value));
+            }
+        }
+        head
+    }
+
+    /// "prize price", with the currency when it is not the last one written.
+    fn offer(&mut self, row: &str, currency: bool) -> String {
+        let get = |k: &str| field(row, k).unwrap_or_default();
+        let mut o = format!("{} {}", self.db.goods(&get("7iJpH5zZ")), get("Qy5EvcK1"));
+        let c = get("ak2dhKm3");
+        // A filter may drop the entry that names it.
+        if currency && (c != self.currency || !self.filter.is_empty()) {
+            let _ = write!(o, " {}", self.db.name("item", &c));
+            self.currency = c;
+        }
+        o + &limit(row)
+    }
+
+    /// Product of a shop with its price.
+    fn product(&mut self, row: &str) -> String {
+        let (kind, id) = (field(row, "YWF08vZS").unwrap_or_default(), field(row, "6uIYE15X").unwrap_or_default());
+        if kind == "50" {
+            let offer = self.db.mst("MEDAL_EXCHANGE", "S21FT3L8").get(&id);
+            return self.offer(&offer, true);
+        }
+        let Some(k) = KINDS.iter().find(|k| k.num == kind && !kind.is_empty()) else { return String::new() };
+        let thing = self.db.mst(k.mst.0, k.mst.1).get(&id);
+        let name = self.db.kind_name(k, &id);
+        match field(&thing, "E61qF5Lp") {
+            _ if k.tag == "recipe" => format!("recipe {name}"),
+            Some(price) => format!("{name} {price}gil"),
+            None => name,
+        }
+    }
+
+    /// Mark of a shop that no schedule in the tables opens.
+    fn closed(&self, shop: &str) -> &'static str {
+        let open = matches!(shop, "7000458" | "900105") || !self.db.mst("GACHA_STORE", "Z20mNDvL").get(shop).is_empty();
+        if open { "" } else { " (maybe closed)" }
+    }
+
+    /// Everything that gives this thing; for a unit, also as its base and shifted form.
+    fn from(&mut self, id: &str, row: &str) {
+        let mut ids = vec![id.to_string()];
+        if self.num == "10" {
+            ids.extend(["JPW8Vs40", "woghJa61"].iter().filter_map(|k| field(row, k)).filter(|v| v != "0"));
+            ids.sort();
+            ids.dedup();
+        }
+        // Units a ticket buys: their banners may give the ticket.
+        let mut buys: Vec<String> = Vec::new();
+        if self.num == "20" {
+            for l in self.db.mst("MEDAL_EXCHANGE", "S21FT3L8").rows("ak2dhKm3", id) {
+                buys.extend(field(&l, "7iJpH5zZ").and_then(|p| p.strip_prefix("10:")?.split(':').next().filter(|u| !u.starts_with('9')).map(String::from)));
+            }
+            buys.sort();
+            buys.dedup();
+        }
+        let mut banners = match self.num {
+            "10" => summon::featuring(self.db, &ids),
+            "20" if (1..=3).contains(&buys.len()) => summon::giving(self.db, &buys, id),
+            _ => Vec::new(),
+        };
+        self.cut(&mut banners, false);
+        if !banners.is_empty() {
+            self.lines.push(format!("from banner {}", banners.join(", ")));
+        }
+        let before = self.lines.len();
+        for id in &ids {
+            self.row(id, "", SOURCES, false);
+        }
+        // The drop tables are slow to read: only on request, or when nothing else gives it.
+        if self.num != "10" && (self.drops || (banners.is_empty() && self.lines.len() == before)) {
+            let d = monster::drops(self.db, &format!("{}:{id}:", self.num), !self.filter.is_empty());
+            if !d.is_empty() {
+                self.lines.push(format!("from drop {}", d.join(", ")));
             }
         }
     }
-    m
-}
 
-/// Monster and unit names by id, cached after the first load.
-static NAMES: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
+    /// One skill on its own line, once.
+    fn skill(&mut self, label: &str, id: &str) {
+        if matches!(id, "" | "0") || !self.seen.insert(id.to_string()) {
+            return;
+        }
+        let name = self.db.skill_name(id);
+        let body = skill(self.db, id, 0, &mut self.refs);
+        let label = if label.is_empty() { String::new() } else { format!("{label} ") };
+        self.lines.push(format!("{label}{name}: {body}"));
+    }
 
-/// Free the name cache (when this agent is replaced).
-pub fn clear() {
-    *NAMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
-}
+    /// Id of the form a unit shifts to or from. Turns: wait at battle start, length, cooldown.
+    fn shift(&self, id: &str, row: &str) -> String {
+        let own = field(row, "JPW8Vs40").unwrap_or_default();
+        if matches!(own.as_str(), "" | "0") {
+            return String::new();
+        }
+        let units = self.db.mst("UNIT", "3HriTp6B");
+        let other = if own != id { own } else {
+            let base = units.rows("JPW8Vs40", id).into_iter().filter_map(|l| field(&l, "3HriTp6B")).find(|x| x != id);
+            let Some(base) = base else { return String::new() };
+            base
+        };
+        let s = self.db.mst("NV_SHIFT", "rZhG3M4b").get(&field(row, "rZhG3M4b").unwrap_or_default());
+        let turns = field(&s, "f7yISEz8").unwrap_or_default();
+        let t: Vec<&str> = turns.split(':').collect();
+        let mut o = format!("{} {other}", if field(&s, "4fbM3gWc").as_deref() == Some("3") { "super LB form" } else { "shift form" });
+        for (i, what) in ["ready after", "lasts", "cooldown"].iter().enumerate() {
+            if let Some(n) = t.get(i).filter(|n| !matches!(**n, "" | "0")) {
+                let _ = write!(o, " {what} {n}t");
+            }
+        }
+        o
+    }
 
-fn name(key: &str) -> Option<String> {
-    let mut guard = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    let names = guard.get_or_insert_with(|| {
-        let mut m = HashMap::new();
-        for table in ["F_TEXT_MONSTER_NAME", "F_TEXT_UNITS_NAME"] {
-            for l in lines(&format!("{}/text_decoded/{table}.ndjson", root())).lines() {
-                if let (Some(k), Some(v)) = (field(l, "key"), field(l, "v")) {
-                    m.insert(k, v);
+    fn node(&mut self, row: &str) {
+        let get = |k: &str| field(row, k).unwrap_or_default();
+        let (ty, value) = (get("5oQ2TBpX").parse().unwrap_or(0usize), get("Hxy8VP56"));
+        let label = format!("board {}* {}CP", get("9fW0TePj"), get("0A1BkNWb"));
+        match ty {
+            // Stat nodes of the same cost share a line.
+            10..=15 => {
+                let (label, stat) = (format!("{label} each: "), format!("{}+{value}", ["HP", "MP", "ATK", "DEF", "MAG", "SPR"][ty - 10]));
+                match self.lines.iter_mut().find(|l| l.starts_with(&label)) {
+                    Some(l) => l.push_str(&format!(", {stat}")),
+                    None => self.lines.push(label + &stat),
                 }
             }
+            20 | 21 => self.skill(&label, &value),
+            100..=107 => self.lines.push(format!("{label} {}+{value}% res", ELEM[ty - 100])),
+            _ => {}
+        }
+    }
+
+    /// Tribe, lore and skill names of a monster: from all monsters with its name.
+    fn monster(&mut self, ids: &[String], name: &str) {
+        let dict = self.db.texts("MONSTER_DICTIONARY_NAME", "MST_MONSTERDICTIONARY_NAME_");
+        let same = dict.rows("v", name).into_iter().find(|l| field(l, "v").is_some_and(|v| clean(&v) == name));
+        if let Some(id) = same.as_ref().and_then(|l| dict.id(l.as_bytes())).map(|i| i.to_string()) {
+            let row = self.db.mst("MONSTER_DICTIONARY", "V9j8wJcC").get(&id);
+            let tribe = field(&row, "a9qg8vnP").unwrap_or_default();
+            let tribe = tribe.split(',').filter_map(|t| TRIBE.get(t.parse::<usize>().ok()?.wrapping_sub(1)).copied()).collect::<Vec<_>>().join("/");
+            let text = clean(&self.db.text("MONSTER_DIC_EXPLAIN_SHORT", "MST_MONSTERDICTIONARY_SHORTDESCRIPTION_", &id));
+            self.lines.push(format!("{tribe}: {text}"));
+        }
+        let (lines, sets) = monster::stats(self.db, ids, !self.filter.is_empty());
+        self.lines.extend(lines);
+        let mut skills: Vec<String> = Vec::new();
+        for id in &sets {
+            let set = field(&self.db.mst("MONSTER_SKILL_SET", "A5x02C6a").get(id), "7qxLC5hP").unwrap_or_default();
+            for s in set.split(',').filter(|s| !s.is_empty()) {
+                let n = clean(&self.db.text("MONSTER_SKILL_NAME", "MST_MONSTER_SKILL_NAME_", s));
+                if !n.is_empty() && !skills.contains(&n) {
+                    skills.push(n);
+                }
+            }
+        }
+        if !skills.is_empty() {
+            self.lines.push(format!("skills: {}", skills.join(", ")));
+        }
+    }
+}
+
+/// Purchase limit of an exchange offer.
+fn limit(row: &str) -> String {
+    match (field(row, "kR4n5DxP").as_deref(), field(row, "x0NDnEC9")) {
+        (Some("1"), Some(n)) => format!(" (max {n})"),
+        _ => String::new(),
+    }
+}
+
+struct Match {
+    /// Lower is better: exact, prefix, substring; kind; preference within the kind.
+    rank: (u8, usize, u64),
+    kind: &'static Kind,
+    id: String,
+    name: String,
+}
+
+/// How well a name fits: 0 exact, 1 prefix, 2 substring, 3 all words. `want` is lower case.
+pub fn fit(name: &str, want: &str) -> Option<u8> {
+    let (n, w) = (name.as_bytes(), want.as_bytes());
+    let at = |i: usize| n.get(i..i + w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w));
+    match () {
+        _ if w.is_empty() => None,
+        _ if at(0) => Some((n.len() > w.len()) as u8),
+        _ if (1..n.len().saturating_sub(w.len() - 1)).any(|i| n[i].eq_ignore_ascii_case(&w[0]) && at(i)) => Some(2),
+        _ => (w.contains(&b' ') && want.split(' ').all(|w| fit(name, w).is_some())).then_some(3),
+    }
+}
+
+/// Does each word of a name (lower case) occur with at most one wrong letter in four?
+fn near(name: &str, want: &str) -> Option<u8> {
+    let distance = |a: &[u8], b: &[u8]| {
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, x) in a.iter().enumerate() {
+            let mut diagonal = std::mem::replace(&mut row[0], i + 1);
+            for (j, y) in b.iter().enumerate() {
+                let new = (diagonal + !x.eq_ignore_ascii_case(y) as usize).min(row[j] + 1).min(row[j + 1] + 1);
+                diagonal = std::mem::replace(&mut row[j + 1], new);
+            }
+        }
+        row[b.len()]
+    };
+    let close = |w: &str| name.split(' ').any(|n| n.len().abs_diff(w.len()) <= w.len() / 4 && distance(n.as_bytes(), w.as_bytes()) <= w.len() / 4);
+    want.split(' ').all(close).then_some(0)
+}
+
+/// All things whose id is `q`, or whose name matches it by `fit`.
+fn search(db: &Db, q: &str, only: Option<&'static Kind>, owned: &dyn Fn(&str) -> bool, fit: fn(&str, &str) -> Option<u8>) -> Vec<Match> {
+    let want = q.to_lowercase().replace('\u{2019}', "'");
+    let by_id = !q.is_empty() && q.bytes().all(|c| c.is_ascii_digit());
+    let mut v: Vec<Match> = Vec::new();
+    for (i, k) in KINDS.iter().enumerate().filter(|(_, k)| only.is_none_or(|o| o.tag == k.tag)) {
+        let mut add = |id: String, level: u8, name: &str| {
+            let n: u64 = id.parse().unwrap_or(0);
+            // Units: an owned one, else the highest form (ids 700000000+ are event copies).
+            let prefer = match k.tag {
+                "unit" if owned(&id) => 0,
+                "unit" => 1 + if n < 700_000_000 { 700_000_000 - n } else { n },
+                _ => n,
+            };
+            let name = clean(name);
+            // Recipes share the name of what they make: only when asked for.
+            if !name.is_empty() && (k.tag != "recipe" || only.is_some() || by_id) {
+                v.push(Match { rank: (level, i, prefer), kind: k, id, name });
+            }
+        };
+        // The rule files are slow to read: only when asked for or when no table has the name.
+        let listed = match k.tag {
+            "banner" => Some(summon::banners as fn(&Db) -> Vec<(String, String)>),
+            "event" => Some(summon::events as _),
+            _ => None,
+        };
+        if let Some(list) = listed {
+            if only.is_some() {
+                for (id, name) in list(db) {
+                    if let Some(level) = if by_id { (id == q).then_some(0) } else { fit(&name, &want) } {
+                        add(id, level, &name);
+                    }
+                }
+            }
+            continue;
+        }
+        let table = db.texts(k.name.0, k.name.1);
+        if by_id {
+            let row = table.rows("key", &format!("_{q}")).into_iter().find(|l| table.id(l.as_bytes()).is_some());
+            if let Some(l) = row {
+                add(q.into(), 0, &field(&l, "v").unwrap_or_default());
+            }
+            continue;
+        }
+        each_line(table.start(), |_, l| {
+            // The first text after "v": is the English one; compare it before any decoding.
+            let Some(at) = find(l, b"\"v\":").map(|i| i + 4) else { return true };
+            let Some(start) = l[at..].iter().position(|&c| c == b'"').map(|i| at + i + 1) else { return true };
+            let end = find(&l[start..], b"\"").map_or(l.len(), |e| start + e);
+            let Ok(raw) = std::str::from_utf8(&l[start..end]) else { return true };
+            let level = if raw.is_ascii() && !raw.contains('\\') { fit(raw, &want) } else {
+                std::str::from_utf8(l).ok().and_then(|l| field(l, "v")).and_then(|n| fit(&n.replace('\u{2019}', "'"), &want))
+            };
+            if let Some((level, id)) = level.and_then(|x| Some((x, table.id(l)?))) {
+                let name = std::str::from_utf8(l).ok().and_then(|l| field(l, "v")).unwrap_or_default();
+                add(id.to_string(), level, &name);
+            }
+            true
+        });
+    }
+    v.sort_by_key(|m| m.rank);
+    v
+}
+
+/// `i [KIND] NAME|ID [/TEXT]`: details of the best match and a list of the others. `/TEXT`
+/// keeps only the lines with that text.
+pub fn info(q: &str) -> String {
+    info_in(&package_dir(), q)
+}
+
+/// Ids of the units in the save.
+fn owned_units(root: &str) -> HashSet<String> {
+    let save = std::fs::read_to_string(format!("{root}/state/campaign.json")).unwrap_or_default();
+    members(part(&save, "roster")).iter().filter_map(|u| field(u, "master_id")).collect()
+}
+
+fn info_in(root: &str, q: &str) -> String {
+    let db = Db::new(root.into());
+    if db.texts("UNITS_NAME", "MST_UNIT_NAME_").file.is_none() {
+        return format!("!no game tables under {root}\n");
+    }
+    let q = q.trim();
+    // The filter starts at the last " /": a few names have one.
+    let (name, filter) = q.rsplit_once(" /").map_or((q, ""), |(n, f)| (n.trim(), f.trim()));
+    let roster = owned_units(root);
+    let owned = |id: &str| roster.contains(id);
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let tries = [
+        words.split_first().and_then(|(k, rest)| Some((kind(k)?, rest.join(" ")))),
+        // "ID KIND ...", as the list of matches prints it.
+        words.get(1).filter(|_| words[0].bytes().all(|c| c.is_ascii_digit())).and_then(|k| Some((kind(k)?, words[0].into()))),
+    ];
+    // A name that starts with the whole text wins over a kind word: "Magic Break".
+    let mut found = search(&db, name, None, &owned, fit);
+    if found.first().is_none_or(|m| m.rank.0 > 1) {
+        let mut kinds = tries.into_iter().flatten().filter(|t| !t.1.is_empty()).map(|(k, rest)| search(&db, &rest, Some(k), &owned, fit));
+        found = kinds.find(|v| !v.is_empty()).unwrap_or(found);
+    }
+    let mut filter = filter;
+    if found.is_empty() && !filter.is_empty() {
+        found = search(&db, q, None, &owned, fit);
+        if !found.is_empty() {
+            filter = "";
+        }
+    }
+    for tag in ["banner", "event"] {
+        if found.is_empty() {
+            found = search(&db, name, kind(tag), &owned, fit);
+        }
+    }
+    if let Some(k) = kind("monster").filter(|_| found.is_empty()) {
+        let want = name.trim_start_matches("monster ").trim_end_matches(" monster").to_lowercase();
+        found.extend(monster::event_names(&db).into_iter().filter_map(|(id, name)| Some(Match { rank: (if id == want { 0 } else { fit(&name, &want)? }, 0, id.parse().unwrap_or(0)), kind: k, id, name })));
+        found.sort_by_key(|m| m.rank);
+        found.dedup_by(|a, b| a.id == b.id);
+    }
+    if found.is_empty() {
+        found = search(&db, name, None, &owned, near);
+    }
+    let Some(best) = found.first() else { return "!no match\n".into() };
+    let k = best.kind;
+    let mut show = Show { db: &db, lines: Vec::new(), seen: HashSet::new(), refs: Vec::new(), num: k.num, drops: filter.starts_with("drop"), filter: filter.to_lowercase(), currency: String::new() };
+    let head = show.row(&best.id, &db.mst(k.mst.0, k.mst.1).get(&best.id), k.fields, false);
+    if k.tag == "banner" {
+        show.lines = summon::banner(&db, &best.id, !filter.is_empty());
+    }
+    if k.tag == "event" {
+        show.lines = summon::event(&db, &best.id);
+    }
+    if k.tag == "monster" {
+        let ids: Vec<String> = found.iter().filter(|m| m.kind.tag == k.tag && m.name == best.name).map(|m| m.id.clone()).collect();
+        show.monster(&ids, &best.name);
+    }
+    while !show.refs.is_empty() {
+        for id in std::mem::take(&mut show.refs) {
+            show.skill("+", &id);
+        }
+    }
+    let mut o = format!("{} {} {}", best.id, k.tag, best.name);
+    if !head.is_empty() {
+        let _ = write!(o, " {}", head.join(" "));
+    }
+    o.push('\n');
+    for l in show.lines.iter().filter(|l| l.to_lowercase().contains(&show.filter)) {
+        o.push_str(l);
+        o.push('\n');
+    }
+    if filter.is_empty() {
+        o.push_str(&others(&found));
+    }
+    o
+}
+
+/// The attack that a name or id stands for, as `decode` reads it from its row: an ability,
+/// limit burst, magic, or the normal attack of a unit, an owned form first; with "id name".
+pub fn attack<T>(q: &str, decode: impl Fn(&str) -> Option<T>) -> Option<(String, T)> {
+    attack_in(&package_dir(), q, decode)
+}
+
+fn attack_in<T>(root: &str, q: &str, decode: impl Fn(&str) -> Option<T>) -> Option<(String, T)> {
+    let (db, roster) = (Db::new(root.into()), owned_units(root));
+    let mut found: Vec<Match> = ["abi", "lb", "magic", "unit"].iter().flat_map(|tag| search(&db, q, kind(tag), &|id| roster.contains(id), fit)).collect();
+    found.sort_by_key(|m| m.rank.0); // stable: the better match first, then the kinds in this order
+    found.iter().find_map(|m| Some((format!("{} {} {}", m.id, m.kind.tag, m.name), decode(&db.mst(m.kind.mst.0, m.kind.mst.1).get(&m.id))?)))
+}
+
+/// The matches after the best one, as "id,id kind name" lines; same names share a line.
+fn others(found: &[Match]) -> String {
+    let mut groups: Vec<(&Match, Vec<&str>)> = Vec::new();
+    let mut at: HashMap<(&str, &str), usize> = HashMap::new();
+    for (i, m) in found.iter().enumerate() {
+        let g = *at.entry((m.kind.tag, &m.name)).or_insert_with(|| {
+            groups.push((m, Vec::new()));
+            groups.len() - 1
+        });
+        if i > 0 {
+            groups[g].1.push(&m.id);
+        }
+    }
+    groups.retain(|g| !g.1.is_empty() && !(g.0.kind.tag == "monster" && std::ptr::eq(g.0, &found[0])));
+    let mut o = String::new();
+    for (m, ids) in groups.iter().take(12) {
+        let more = if ids.len() > 4 { format!("(+{})", ids.len() - 4) } else { String::new() };
+        let _ = writeln!(o, "{}{more} {} {}", ids[..ids.len().min(4)].join(","), m.kind.tag, m.name);
+    }
+    if groups.len() > 12 {
+        let _ = writeln!(o, "+{} more names", groups.len() - 12);
+    }
+    if o.is_empty() { o } else { format!("also:\n{o}") }
+}
+
+/// `own [KIND] [NAME]`: what the save holds, one line per kind; one line per unit.
+pub fn own(q: &str) -> String {
+    own_in(&package_dir(), q)
+}
+
+fn own_in(root: &str, q: &str) -> String {
+    let Ok(save) = std::fs::read_to_string(format!("{root}/state/campaign.json")) else { return format!("!no save under {root}\n") };
+    let db = Db::new(root.into());
+    let q = q.trim();
+    let list = |only: Option<&str>, want: &str| owned(&db, &save, only, &want.to_lowercase());
+    let Some(k) = kind(q.split_whitespace().next().unwrap_or("")) else { return list(None, q) };
+    let rest = q.split_once(' ').map_or("", |x| x.1).trim();
+    // A kind word may also start a name: "Magic Choker".
+    let whole = if rest.is_empty() { None } else { Some(list(None, q)).filter(|o| !o.starts_with('!')) };
+    whole.unwrap_or_else(|| list(Some(k.tag), rest))
+}
+
+/// What the save holds of one kind or all, with `want` (lower case) in its line.
+fn owned(db: &Db, save: &str, only: Option<&str>, want: &str) -> String {
+    let shown = |tag: &str| only.is_none_or(|o| o == tag);
+    let matches = |s: &str| want.is_empty() || s.to_lowercase().contains(want);
+    let get = |o: &str, k: &str| field(o, k).filter(|v| v != "0").unwrap_or_default();
+    // Values of a `"slot": "id"` object or an id array.
+    let ids = |list: &str| members(list).into_iter().filter_map(|e| e.rsplit([':', ' ']).next()).map(|v| v.trim_matches('"').to_string()).filter(|v| !matches!(v.as_str(), "" | "0")).collect::<Vec<_>>();
+    let mut o = String::new();
+    // (id, level) of the vision cards by user card id and of the espers by id.
+    let cards: HashMap<String, (String, String)> = members(part(save, "vision_cards")).iter().map(|c| (get(c, "user_vc_id"), (get(c, "vc_id"), format!(" L{}", get(c, "level"))))).collect();
+    let espers: HashMap<String, (String, String)> = members(part(save, "beasts")).iter()
+        .map(|b| (get(b, "esper_id"), (get(b, "esper_id"), format!(" {}* L{} {}CP", get(b, "rarity"), get(b, "level"), field(b, "cp").unwrap_or_default())))).collect();
+    // A worn thing without a row of its own has no level.
+    let entry = |of: &HashMap<String, (String, String)>, key: &str, id: &str| of.get(key).cloned().unwrap_or((id.into(), String::new()));
+    let mut worn: HashMap<(&str, (String, String)), i64> = HashMap::new();
+    for u in members(part(save, "roster")) {
+        let id = get(u, "master_id");
+        let mut parts: Vec<String> = Vec::new();
+        // A shifted form can wear its own set; the same piece in both sets counts once.
+        let mut wears: HashMap<(&str, (String, String)), i64> = HashMap::new();
+        for (tag, key) in [("gear", "equipment"), ("materia", "materia"), ("card", "vision_card")] {
+            for shift in ["", "shift_"] {
+                let set = part(u, &format!("{shift}{key}"));
+                let list: Vec<_> = match (tag, card_ids(set)) {
+                    ("card", (_, "" | "0")) => Vec::new(),
+                    ("card", (id, own)) => vec![entry(&cards, own, id)],
+                    _ => ids(set).into_iter().map(|x| (x, String::new())).collect(),
+                };
+                if !list.is_empty() {
+                    let names: Vec<String> = list.iter().map(|x| db.name(tag, &x.0) + &x.1).collect();
+                    parts.push(format!("{}{tag}: {}", shift.replace('_', " "), names.join(", ")));
+                }
+                let mut n: HashMap<_, i64> = HashMap::new();
+                list.into_iter().for_each(|x| *n.entry(x).or_default() += 1);
+                for (x, c) in n {
+                    let w = wears.entry((tag, x)).or_default();
+                    *w = c.max(*w);
+                }
+            }
+        }
+        for (x, n) in wears {
+            *worn.entry(x).or_default() += n;
+        }
+        let mut l = format!("{id} unit {} {}* L{} LB{}", db.name("unit", &id), get(&db.mst("UNIT", "3HriTp6B").get(&id), "9fW0TePj"), get(u, "level"), get(u, "lb_level"));
+        let ex = get(u, "nv_ex_level");
+        if !ex.is_empty() {
+            let _ = write!(l, " EX{ex}");
+        }
+        if !parts.is_empty() {
+            let _ = write!(l, "; {}", parts.join("; "));
+        }
+        if shown("unit") && matches(&l) {
+            o.push_str(&l);
+            o.push('\n');
+        }
+    }
+    let active = part(part(save, "party"), "active_deck").trim_matches('"');
+    worn.extend(ids(part(part(save, "beast_decks"), active)).into_iter().map(|e| (("esper", entry(&espers, &e, &e)), 1)));
+    let inventory = part(save, "inventory");
+    let items = members(part(inventory, "items"));
+    for k in KINDS.iter().filter(|k| k.tag != "unit" && shown(k.tag)) {
+        // Owned and worn count by (id, level); equal cards share an entry.
+        let mut have: BTreeMap<(String, String), (i64, i64)> = BTreeMap::new();
+        let mut add = |x: (String, String), n: i64| have.entry(x).or_default().0 += n;
+        let mut row = |i: &str| add((get(i, "item_id"), String::new()), get(i, "count").parse().unwrap_or(0));
+        match k.tag {
+            "gear" => members(part(inventory, "equipment")).into_iter().for_each(row),
+            "card" => cards.values().for_each(|c| add(c.clone(), 1)),
+            "esper" => espers.values().for_each(|e| add(e.clone(), 1)),
+            "recipe" => elements(save, "books").iter().filter(|b| b.ends_with("true")).filter_map(|b| b.split('"').nth(1)).for_each(|b| add((b.into(), String::new()), 1)),
+            _ => items.iter().filter(|i| !k.num.is_empty() && get(i, "item_type") == k.num).for_each(|i| row(i)),
+        }
+        // Worn things are owned even when the save has no row for them.
+        for ((_, x), n) in worn.iter().filter(|w| w.0.0 == k.tag) {
+            let h = have.entry(x.clone()).or_default();
+            *h = (h.0.max(*n), *n);
+        }
+        let v: Vec<String> = have.into_iter().filter(|h| h.1.0 > 0).filter_map(|((id, level), (n, worn))| {
+            let mut s = format!("{id} {}{level}", db.kind_name(k, &id));
+            if !matches(&s) {
+                return None;
+            }
+            if n > 1 {
+                let _ = write!(s, " x{n}");
+            }
+            if worn > 0 {
+                let _ = write!(s, " ({worn} worn)");
+            }
+            Some(s)
+        }).collect();
+        if !v.is_empty() {
+            let _ = writeln!(o, "{}: {}", k.tag, v.join(", "));
+        }
+    }
+    if o.is_empty() { "!nothing owned matches\n".into() } else { o }
+}
+
+/// Monster, unit and vision card names by id, cached after the first load.
+static NAMES: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+/// Names of the things that item, gear, materia and chain family icons show, by picture file ("" = several
+/// things share the picture), cached after the first load.
+static ICONS: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+/// Name of what a picture file (without its extension) shows.
+pub fn picture_name(stem: &str) -> Option<String> {
+    if let Some(id) = stem.strip_prefix("vc_vignette_icon_s_") {
+        return cached_name(&format!("MST_VISION_CARD_NAME_{id}"));
+    }
+    // Skills share their pictures: a name would mislead.
+    if ["ability_", "global_ability_", "limit_"].iter().any(|p| stem.starts_with(p)) {
+        return None;
+    }
+    let mut guard = ICONS.lock().unwrap_or_else(|e| e.into_inner());
+    let icons = guard.get_or_insert_with(|| icon_names(&Db::new(package_dir())));
+    icons.get(stem).filter(|n| !n.is_empty()).cloned()
+}
+
+fn icon_names(db: &Db) -> HashMap<String, String> {
+    let (mut files, mut names) = (HashMap::new(), HashMap::new());
+    let file = |l: &str| Some(field(l, "qtkvrS60")?.trim_end_matches(".png").to_string());
+    db.mst("ICON", "0HUPxDf1").each(|l| files.extend(field(l, "0HUPxDf1").zip(file(l))));
+    db.mst("CHAIN_FAMILY", "wNqUFdyn").each(|l| {
+        let family = field(l, "wNqUFdyn").map(|id| format!("chain {}", db.text("CHAIN_FAMILY_NAME", "MST_CHAIN_FAMILY_NAME_", &id)));
+        names.extend(file(l).zip(family));
+    });
+    for k in KINDS.iter().filter(|k| ["item", "key", "gear", "materia"].contains(&k.tag)) {
+        let mut shown: HashMap<String, &String> = HashMap::new();
+        db.mst(k.mst.0, k.mst.1).each(|l| {
+            if let (Some(id), Some(file)) = (field(l, k.mst.1), field(l, "0HUPxDf1").and_then(|icon| files.get(&icon))) {
+                shown.insert(id, file);
+            }
+        });
+        db.texts(k.name.0, k.name.1).each(|l| {
+            let Some(file) = field(l, "key").and_then(|key| shown.get(key.strip_prefix(k.name.1)?).copied()) else { return };
+            let name = clean(&field(l, "v").unwrap_or_default());
+            names.entry(file.clone()).and_modify(|n: &mut String| if *n != name { n.clear() }).or_insert(name);
+        });
+    }
+    names
+}
+
+/// Free the name caches (when this agent is replaced).
+pub fn clear() {
+    *ICONS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *NAMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    summon::clear();
+    crate::route::clear();
+}
+
+pub fn cached_name(key: &str) -> Option<String> {
+    let mut guard = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let names = guard.get_or_insert_with(|| {
+        let (db, mut m) = (Db::new(package_dir()), HashMap::new());
+        for table in ["MONSTER_NAME", "UNITS_NAME", "VISION_CARD_NAME", "AREA_NAME", "DUNGEON_NAME"] {
+            db.texts(table, "MST_").each(|l| m.extend(field(l, "key").zip(field(l, "v").map(|v| v.replace("<br>", " ")))));
         }
         m
     });
@@ -80,91 +1328,248 @@ fn name(key: &str) -> Option<String> {
 }
 
 pub fn monster_name(id: i32) -> Option<String> {
-    name(&format!("MST_MONSTER_NAME_{id}"))
+    cached_name(&format!("MST_MONSTER_NAME_{id}"))
 }
 
 /// Name of a unit id as used in portrait file names.
 pub fn unit_name(id: &str) -> Option<String> {
-    name(&format!("MST_UNIT_NAME_{id}"))
-}
-
-/// `u <name substring | unit id>`: the best match's stats, LB and learned abilities, plus
-/// the other matches' ids.
-pub fn unit(q: &str) -> String {
-    let r = root();
-    let names = lines(&format!("{r}/text_decoded/F_TEXT_UNITS_NAME.ndjson"));
-    if names.is_empty() {
-        return format!("!no unit data under {r}\n");
-    }
-    let ql = q.to_lowercase();
-    let mut ids: Vec<(String, String)> = Vec::new();
-    for l in names.lines() {
-        let (Some(k), Some(n)) = (field(l, "key"), field(l, "v")) else { continue };
-        let id = k.trim_start_matches("MST_UNIT_NAME_").to_string();
-        if id == q || n.to_lowercase().contains(&ql) {
-            ids.push((id, n));
-        }
-    }
-    // Prefer exact names, then the highest rarity form (largest id within a series).
-    ids.sort_by_key(|(id, n)| (n.to_lowercase() != ql, std::cmp::Reverse(id.clone())));
-    let mut seen = HashSet::new();
-    ids.retain(|(id, n)| seen.insert(n.clone()) || id == q);
-    let Some((id, name)) = ids.first().cloned() else { return "!no unit\n".into() };
-    let mut o = String::new();
-    if ids.len() > 1 {
-        let others: Vec<String> = ids[1..].iter().take(8).map(|(id, n)| format!("{id} {n}")).collect();
-        let _ = writeln!(o, "also: {}", others.join(", "));
-    }
-    let mst = lines(&format!("{r}/mst_decoded/F_UNIT_MST.ndjson"));
-    let u = mst.lines().find(|l| field(l, "3HriTp6B").as_deref() == Some(id.as_str())).unwrap_or("");
-    let series = field(u, "woghJa61").unwrap_or_default();
-    let mut learn: Vec<(u32, bool, String)> = Vec::new();
-    for l in lines(&format!("{r}/mst_decoded/F_UNIT_SERIES_LV_ACQUIRE_MST.ndjson")).lines() {
-        if series.is_empty() || field(l, "woghJa61").as_deref() != Some(series.as_str()) {
-            continue;
-        }
-        let lv = field(l, "7wV3QZ80").and_then(|v| v.parse().ok()).unwrap_or(0);
-        for (k, magic) in [("1Zsh27mS", false), ("i6kc1jN0", true)] {
-            for a in field(l, k).unwrap_or_default().split(',').filter(|x| !x.is_empty()) {
-                learn.push((lv, magic, a.to_string()));
-            }
-        }
-    }
-    learn.sort();
-    learn.dedup();
-    let set = |magic: bool| learn.iter().filter(|x| x.1 == magic).map(|x| x.2.clone()).collect::<HashSet<_>>();
-    let (abil, mag, me) = (set(false), set(true), HashSet::from([id.clone()]));
-    let (an, ad) = (texts(&r, "F_TEXT_ABILITY_NAME", "ABILITY_NAME", &abil), texts(&r, "F_TEXT_ABILITY_EXPLAIN_SHORT", "ABILITY_SHORTDESCRIPTION", &abil));
-    let (mn, md) = (texts(&r, "F_TEXT_MAGIC_NAME", "MAGIC_NAME", &mag), texts(&r, "F_TEXT_MAGIC_EXPLAIN_SHORT", "MAGIC_SHORTDESCRIPTION", &mag));
-    let (ln, ld) = (texts(&r, "F_TEXT_LIMIT_BURST_NAME", "LIMITBURST_NAME", &me), texts(&r, "F_TEXT_LIMIT_BURST_DES", "LIMITBURST_DESCRIPTION", &me));
-    let max = |k: &str| field(u, k).and_then(|v| v.split(',').nth(1).map(str::to_string)).unwrap_or_default();
-    let _ = writeln!(
-        o,
-        "{id} {name} {}* hp{} mp{} atk{} def{} mag{} spr{}",
-        field(u, "9fW0TePj").unwrap_or_default(),
-        max("em5hx4FX"), max("L0MX7edB"), max("o7Ynu1XP"), max("6tyb58Kc"), max("Y9H6TWnv"), max("sa8Ewx3H")
-    );
-    if let Some(n) = ln.get(&id) {
-        let _ = writeln!(o, "LB {n}: {}", ld.get(&id).map_or("", String::as_str));
-    }
-    for (lv, magic, a) in learn {
-        let (n, d) = if magic { (mn.get(&a), md.get(&a)) } else { (an.get(&a), ad.get(&a)) };
-        if let Some(n) = n {
-            let _ = writeln!(o, "L{lv} {n}: {}", d.map_or("", String::as_str));
-        }
-    }
-    o
+    cached_name(&format!("MST_UNIT_NAME_{id}"))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::field;
+pub mod tests {
+    use super::*;
 
     #[test]
     fn reads_string_fields_and_first_array_item() {
         assert_eq!(field(r#"{"key": "MST_UNIT_NAME_1", "v": ["Rain ★", "x"]}"#, "v").as_deref(), Some("Rain ★"));
         assert_eq!(field(r#"{"3HriTp6B":"401013307","G4L0YIB2":"Paladin \"S\""}"#, "G4L0YIB2").as_deref(), Some("Paladin \"S\""));
         assert_eq!(field(r#"{"a":"1"}"#, "b"), None);
-        assert_eq!(field(r#"{"v":["\uD83D\uDE00 x"]}"#, "v").as_deref(), Some("😀 x"));
+        assert_eq!(field(r#"{"v":["😀 x"]}"#, "v").as_deref(), Some("😀 x"));
+        assert_eq!(field(r#"{"a":"n","n": 12}"#, "n").as_deref(), Some("12"));
+    }
+
+    #[test]
+    fn splits_json_elements() {
+        let s = r#"{"x":{"items": [{"a":[1,2]}, {"b":"],"}], "empty":[]}, "eq":{"1":"30","2":"0"}}"#;
+        assert_eq!(elements(s, "items"), [r#"{"a":[1,2]}"#, r#"{"b":"],"}"#]);
+        assert_eq!(elements(s, "eq"), [r#""1":"30""#, r#""2":"0""#]);
+        assert!(elements(s, "empty").is_empty() && elements(s, "none").is_empty());
+    }
+
+    #[test]
+    fn members_leave_nested_objects_out() {
+        let s = r#"{"a": {"id": 1}, "id" : "x \"y\"", "n": -5, "zero": "0", "l": ["b"]}"#;
+        assert_eq!((part(s, "a"), part(s, "id"), part(s, "no")), (r#"{"id": 1}"#, r#""x \"y\"""#, ""));
+        assert_eq!(["id", "n", "l", "zero", "no"].map(|k| top(s, k)), [Some("x \"y\"".into()), Some("-5".into()), Some("b".into()), None, None]);
+    }
+
+    /// A small game's directory, removed at the end of the test.
+    pub struct Game(String);
+    impl Game {
+        pub fn write(&self, file: &str, s: &str) {
+            let p = std::path::Path::new(&self.0).join(file);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, s).unwrap();
+        }
+    }
+    impl std::ops::Deref for Game {
+        type Target = str;
+        fn deref(&self) -> &str {
+            &self.0
+        }
+    }
+    impl Drop for Game {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Tables and save of a small game under a temporary directory.
+    pub fn game(test: &str) -> Game {
+        let root = std::env::temp_dir().join(format!("ffbe-{test}-{}", std::process::id()));
+        for d in ["data/static/mst_decoded", "data/static/text_decoded", "state"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let write = |f: &str, s: &str| std::fs::write(root.join(f), s).unwrap();
+        let text = |f: &str, rows: &[(&str, &str)]| {
+            let s: Vec<String> = rows.iter().map(|(k, v)| format!("{{\"key\":\"MST_{k}\",\"v\":[\"{v}\",\"{v}\"]}}\n")).collect();
+            write(&format!("data/static/text_decoded/F_TEXT_{f}.ndjson"), &s.concat());
+        };
+        let mst = |f: &str, rows: &str| write(&format!("data/static/mst_decoded/F_{f}_MST.ndjson"), rows);
+        text("UNITS_NAME", &[("UNIT_NAME_100000207", "Lasswell"), ("UNIT_NAME_100000202", "Lasswell")]);
+        text("ITEM_EQUIP_NAME", &[("EQUIP_ITEM_NAME_302000100", "Broadsword"), ("EQUIP_ITEM_NAME_302000200", "Broadsword+")]);
+        text("ITEM_NAME", &[("ITEM_NAME_202000100", "Life Orb"), ("ITEM_NAME_20200010", "Decoy")]);
+        text("ABILITY_NAME", &[("ABILITY_NAME_10", "Twin Edge"), ("ABILITY_NAME_11", "Edge Mastery"), ("ABILITY_NAME_12", "Secret Edge")]);
+        text("CHAIN_FAMILY_NAME", &[("CHAIN_FAMILY_NAME_4", "Quick Hit")]);
+        mst("UNIT", "{\"3HriTp6B\":\"100000207\",\"woghJa61\":\"100000202\",\"9fW0TePj\":\"7\",\"em5hx4FX\":\"1,5163\",\"yY7U9TsP\":\"2,60\",\"hn42BL3Q\":\"0,30,0,0,0,0,0,0\"}\n{\"3HriTp6B\":\"100000202\",\"9fW0TePj\":\"2\"}\n");
+        mst("UNIT_SERIES_LV_ACQUIRE", "{\"woghJa61\":\"100000202\",\"7wV3QZ80\":\"80\",\"1Zsh27mS\":\"11\"}\n{\"woghJa61\":\"100000202\",\"7wV3QZ80\":\"5\",\"1Zsh27mS\":\"10\"}\n");
+        mst("ABILITY", concat!(
+            "{\"Ga5V42LZ\":\"10\",\"8cY9hejo\":\"30\",\"KosY4a18\":\"2\",\"a4hXTIm0\":\"1@3\",\"oPD4yL58\":\"1@0\",\"Jn6BbR2P\":\"0,1,0,0,0,0,0,0\",\"Isb1GDe2\":\"1\",",
+            "\"2kq0BpnD\":\"1@100\",\"Ha9G5sCS\":\"0,0,0,0,0,0,250,0@2,12,99999,3,1\",\"a9DvZ70c\":\"4:50:2:2-8:50:2:2\"}\n",
+            "{\"KosY4a18\":\"1\",\"2kq0BpnD\":\"68\",\"Ha9G5sCS\":\"50\",\"Ga5V42LZ\": \"11\"}\n",
+            "{\"Ga5V42LZ\":\"12\",\"KosY4a18\":\"2\",\"a4hXTIm0\":\"2\",\"oPD4yL58\":\"2\",\"2kq0BpnD\":\"16\",\"Ha9G5sCS\":\"900\"}"));
+        mst("CHAIN_FAMILY_DETAIL", "{\"wNqUFdyn\":\"4\",\"ULAYukCb\":\"10\"}\n{\"wNqUFdyn\":\"4\",\"ULAYukCb\":\"110\"}\n");
+        mst("EQUIP_ITEM", "{\"J1YX9kmM\":\"302000100\",\"8DZGF4Nn\":\"2\",\"9NBV1XCS\":\"12\",\"t42Xb3jV\":\"11\"}\n");
+        mst("RECIPE", "{\"MpNE6gB5\":\"9\",\"gak9Gb3N\":\"21\",\"6uIYE15X\":\"302000100\",\"Qy5EvcK1\":\"1\",\"HS7V6Ww1\":\"20:202000100:3\",\"7UR4J2SE\":\"50\"}\n");
+        write("state/campaign.json", r#"{"roster":[{"master_id":"100000202","level":6,"lb_level":1,"equipment":{"1":"302000100","2":"0"},"materia":["0"]}],
+            "vision_cards":[],"inventory":{"items":[{"item_type":20,"item_id":202000100,"count":7},{"item_type":20,"item_id":20200010,"count":0}],"equipment":[]}}"#);
+        Game(root.to_str().unwrap().into())
+    }
+
+    #[test]
+    fn unit_kit_with_unlocked_skills() {
+        let g = game("unit");
+        assert_eq!(info_in(&g, "100000207"), "100000207 unit Lasswell 7* hp5163 res ice+30% equip sword,accessory\n\
+            L5 Twin Edge: 30MP; 1 enemy: phys x2.5 ice 2hit; self: unlock 3t: Secret Edge; chain Quick Hit\n\
+            L80 Edge Mastery: LB dmg+50%\n\
+            + Secret Edge: allies: HP+900\n");
+        // `/TEXT` keeps matching lines; an owned form wins by name.
+        assert_eq!(info_in(&g, "100000207 unit /chain").lines().count(), 2);
+        assert!(info_in(&g, "lasswell").starts_with("100000202 unit Lasswell 2*\nalso:\n100000207 unit Lasswell\n"));
+    }
+
+    #[test]
+    fn best_match_kinds_and_crafting() {
+        let g = game("gear");
+        assert_eq!(info_in(&g, "BROAD"), "302000100 gear Broadsword sword atk12\nEdge Mastery: LB dmg+50%\n\
+            recipe 9: Life Orb x3 50 gil makes 1\nalso:\n302000200 gear Broadsword+\n");
+        assert_eq!(info_in(&g, "item life"), "202000100 item Life Orb\nused for Broadsword\n");
+        assert!(info_in(&g, "edge").starts_with("11 abi Edge Mastery"));
+        assert!(info_in(&g, "sword broad").starts_with("302000100 gear Broadsword "));
+        g.write("rules/event_encounters.json", r#"{"m":[{"xqartN26":"77","G4L0YIB2":"Voa Wohlstok","fh31sk7B":"5","7wV3QZ80":"9"}]}"#);
+        assert!(info_in(&g, "monster voa").starts_with("77 monster Voa Wohlstok\nL9 hp5 "), "named only in its battle");
+        assert!(info_in(&g, "77 monster").starts_with("77 monster Voa Wohlstok"));
+        assert!(info_in(&g, "bruadsword").starts_with("302000100 gear Broadsword "));
+        assert_eq!(info_in(&g, "nope"), "!no match\n");
+    }
+
+    #[test]
+    fn units_lead_to_their_banner_exchange_and_quest() {
+        let g = game("from");
+        let write = |f: &str, s: &str| g.write(f, s);
+        let banner = r#"{"id": "77", "name": "Lasswell Featured Summon", "preview_units": ["100000202"], "schedule": {"window": {"from": "2020-01-01 00:00:00", "to": "2099-12-31 23:59:59"}},
+            "cost": {"kind": "lapis", "amount": 500}, "draws": 1"#;
+        write("rules/summon/index.json", &format!("{{\"banners\": [{banner}}}]}}"));
+        write("rules/summon/full/77.json", &format!("{banner}, \"bonus_rewards\": [{{\"kind\": 20, \"id\": 20200010, \"count\": 2}}], \"pool\": [
+            {{\"unit_id\": \"100000202\", \"rarity\": 5, \"rate\": 0.01}}, {{\"unit_id\": \"100000207\", \"rarity\": 5, \"rate\": 0.04}}]}}"));
+        write("data/static/mst_decoded/F_MEDAL_EXCHANGE_MST.ndjson", "{\"S21FT3L8\":\"5\",\"ak2dhKm3\":\"20200010\",\"Qy5EvcK1\":\"10\",\"7iJpH5zZ\":\"10:100000202:1:100:1\",\"kR4n5DxP\":\"1\",\"x0NDnEC9\":\"1\"}\n");
+        write("data/static/mst_decoded/F_STORE_ITEM_MST.ndjson", "{\"Z20mNDvL\":\"70\",\"YWF08vZS\":\"50\",\"6uIYE15X\":\"5\"}\n");
+        write("data/static/mst_decoded/F_GACHA_STORE_MST.ndjson", "{\"X1IuZnj2\":\"1\",\"Z20mNDvL\":\"70\"}\n");
+        assert_eq!(info_in(&g, "100000202 /from"), "100000202 unit Lasswell 2*\nfrom banner 77 Lasswell Featured Summon (500 lapis)\nfrom exchange for 10 Decoy (max 1) at shop 70\n");
+        assert_eq!(info_in(&g, "item decoy"), "20200010 item Decoy\nbuys Lasswell 10 (max 1)\nfrom banner 77 Lasswell Featured Summon (500 lapis)\n");
+        assert_eq!(info_in(&g, "banner lasswell"), "77 banner Lasswell Featured Summon\n1 for 500 lapis + Decoy x2; rates A: 5* 5% (Lasswell 1%, Lasswell 4%)\nopen\n");
+    }
+
+    #[test]
+    fn pictures_are_named_after_what_they_show() {
+        let g = game("icons");
+        let write = |f: &str, s: &str| g.write(&format!("data/static/{f}.ndjson"), s);
+        write("mst_decoded/F_CHAIN_FAMILY_MST", "{\"wNqUFdyn\":\"4\",\"qtkvrS60\":\"chain_ability_4.png\"}\n");
+        write("mst_decoded/F_ICON_MST", "{\"0HUPxDf1\":\"5\",\"qtkvrS60\":\"item_1.png\"}\n{\"0HUPxDf1\":\"6\",\"qtkvrS60\":\"item_2.png\"}\n");
+        write("mst_decoded/F_ITEM_MST", "{\"tL6G9egd\":\"11\",\"0HUPxDf1\":\"5\"}\n{\"tL6G9egd\":\"12\",\"0HUPxDf1\":\"6\"}\n{\"tL6G9egd\":\"13\",\"0HUPxDf1\":\"6\"}\n");
+        write("text_decoded/F_TEXT_ITEM_NAME", "{\"key\":\"MST_ITEM_NAME_11\",\"v\":[\"Potion\"]}\n{\"key\":\"MST_ITEM_NAME_12\",\"v\":[\"Recipe A\"]}\n{\"key\":\"MST_ITEM_NAME_13\",\"v\":[\"Recipe B\"]}\n");
+        let names = icon_names(&Db::new(g.to_string()));
+        assert_eq!((names["item_1"].as_str(), names["item_2"].as_str()), ("Potion", ""), "a shared picture names nothing");
+        assert_eq!(names["chain_ability_4"], "chain Quick Hit");
+        assert_eq!(["ability_77", "global_ability_7", "limit_3"].map(picture_name), [None, None, None], "skills share pictures");
+    }
+
+    #[test]
+    fn long_lists_are_cut_or_filtered_by_entry() {
+        let db = Db::new(String::new());
+        let cut = |filter: &str| {
+            let show = Show { db: &db, lines: Vec::new(), seen: HashSet::new(), refs: Vec::new(), num: "", drops: false, filter: filter.into(), currency: String::new() };
+            let mut v: Vec<String> = (1..=30).map(|i| format!("Potion {i}")).collect();
+            show.cut(&mut v, false);
+            (v.len(), v.pop().unwrap())
+        };
+        assert_eq!(cut(""), (21, "+10 more".into()));
+        assert_eq!(cut("potion 3"), (2, "Potion 30".into()));
+        assert_eq!(cut("used for"), (30, "Potion 30".into()), "the filter wants the whole line");
+    }
+
+    #[test]
+    fn owned_things_with_counts() {
+        let g = game("own");
+        assert_eq!(own_in(&g, ""), "100000202 unit Lasswell 2* L6 LB1; gear: Broadsword\ngear: 302000100 Broadsword (1 worn)\nitem: 202000100 Life Orb x7\n");
+        assert_eq!(own_in(&g, "items orb"), "item: 202000100 Life Orb x7\n");
+        assert_eq!(own_in(&g, "gear broad"), "gear: 302000100 Broadsword (1 worn)\n");
+        g.write("data/static/text_decoded/F_TEXT_ITEM_NAME.ndjson", "{\"key\":\"MST_ITEM_NAME_202000100\",\"v\":[\"Magic Orb\"]}\n");
+        assert_eq!(own_in(&g, "magic orb"), "item: 202000100 Magic Orb x7\n", "a name that starts with a kind");
+        assert_eq!(own_in(&g, "elixir"), "!nothing owned matches\n");
+    }
+
+    #[test]
+    fn worn_things_are_owned_also_without_a_row() {
+        let g = game("worn");
+        let text = |f: &str, key: &str, name: &str| g.write(&format!("data/static/text_decoded/F_TEXT_{f}.ndjson"), &format!("{{\"key\":\"MST_{key}\",\"v\":[\"{name}\"]}}\n"));
+        text("MATERIA_NAME", "MATERIA_NAME_500", "HP+10%");
+        text("VISION_CARD_NAME", "VISION_CARD_NAME_600", "Ramuh Card");
+        text("BEAST_NAME", "BEAST_NAME_1", "Siren");
+        text("RECIPE_BOOK_NAME", "RECIPE_9", "Broadsword Recipe");
+        // A worn card is "master-user"; the second one has no row of its own.
+        g.write("state/campaign.json", r#"{"roster":[
+            {"master_id":"100000202","level":6,"lb_level":1,"materia":["500","500"],"shift_materia":["500"],"vision_card":"600-71","shift_vision_card":"0-0"},
+            {"master_id":"100000207","level":9,"lb_level":2,"equipment":{"1": "302000100"},"shift_equipment":{"1": "302000100"},"vision_card":"600-99"}],
+            "vision_cards":[{"user_vc_id":71,"vc_id":600,"level":5},{"user_vc_id":72,"vc_id":600,"level":5},{"user_vc_id":73,"vc_id":600,"level":1}],
+            "party":{"active_deck":0,"decks":[]},"beasts":[{"esper_id":1,"rarity":2,"level":30,"cp":15}],"beast_decks":{"0":[1,0]},
+            "exvius_craft":{"books":{"9": true, "10": false}},"inventory":{"items":[],"equipment":[]}}"#);
+        assert_eq!(own_in(&g, ""), "100000202 unit Lasswell 2* L6 LB1; materia: HP+10%, HP+10%; shift materia: HP+10%; card: Ramuh Card L5\n\
+            100000207 unit Lasswell 7* L9 LB2; gear: Broadsword; shift gear: Broadsword; card: Ramuh Card\n\
+            gear: 302000100 Broadsword (1 worn)\n\
+            materia: 500 HP+10% x2 (2 worn)\n\
+            card: 600 Ramuh Card (1 worn), 600 Ramuh Card L1, 600 Ramuh Card L5 x2 (1 worn)\n\
+            esper: 1 Siren 2* L30 15CP (1 worn)\n\
+            recipe: 9 Broadsword Recipe\n");
+    }
+
+    #[test]
+    fn a_whole_name_wins_over_a_kind_word() {
+        let g = game("kind");
+        g.write("data/static/text_decoded/F_TEXT_ABILITY_NAME.ndjson", "{\"key\":\"MST_ABILITY_NAME_13\",\"v\":[\"Magic Break\"]}\n");
+        g.write("data/static/text_decoded/F_TEXT_MAGIC_NAME.ndjson", "{\"key\":\"MST_MAGIC_NAME_14\",\"v\":[\"Break\"]}\n{\"key\":\"MST_MAGIC_NAME_15\",\"v\":[\"Fire\"]}\n");
+        assert_eq!(info_in(&g, "magic break").lines().next(), Some("13 abi Magic Break"));
+        assert_eq!(info_in(&g, "magic bre").lines().next(), Some("13 abi Magic Break"));
+        assert_eq!(info_in(&g, "magic fire").lines().next(), Some("15 magic Fire"));
+    }
+
+    #[test]
+    fn attacks_of_a_unit_are_those_of_its_owned_form() {
+        let g = game("attack");
+        assert_eq!(attack_in(&g, "lasswell", |row| field(row, "9fW0TePj")), Some(("100000202 unit Lasswell".into(), "2".into())));
+    }
+
+    #[test]
+    fn equal_missions_share_a_line_and_long_lists_are_cut() {
+        let g = game("quest");
+        let rows = |n: std::ops::Range<u32>, row: &dyn Fn(u32) -> String| n.map(row).collect::<String>();
+        g.write("data/static/text_decoded/F_TEXT_DUNGEON_NAME.ndjson", "{\"key\":\"MST_DUNGEONS_NAME_1\",\"v\":[\"Chamber\"]}\n");
+        g.write("data/static/text_decoded/F_TEXT_CHALLENGE_NAME.ndjson", "{\"key\":\"MST_CHALLENGE_NAME_7\",\"v\":[\"No items\"]}\n");
+        // Missions 10 to 12 are the same; 13 to 33 differ.
+        g.write("data/static/mst_decoded/F_MISSION_MST.ndjson", &rows(10..34, &|i| format!("{{\"qo3PECw6\":\"{i}\",\"U9iHsau3\":\"1\",\"B6kyCQ9M\":\"5\"}}\n")));
+        g.write("data/static/text_decoded/F_TEXT_MISSION.ndjson", &rows(10..34, &|i| format!("{{\"key\":\"MST_MISSION_NAME_{i}\",\"v\":[\"Room {}\"]}}\n", i.max(12))));
+        g.write("data/static/mst_decoded/F_CHALLENGE_MST.ndjson", &rows(10..13, &|i| format!("{{\"qo3PECw6\":\"{i}\",\"V36ygRYs\":\"7\",\"dX6cor8j\":\"50:1:20\"}}\n")));
+        let o = info_in(&g, "quest chamber");
+        assert!(o.starts_with("1 quest Chamber\nx3 Room 12: 5NRG\nobjectives: No items = lapis x20\nRoom 13: 5NRG\n"), "{o}");
+        assert!(o.ends_with("Room 31: 5NRG\n+2 more\n"), "{o}");
+        assert!(info_in(&g, "quest chamber /room").ends_with("Room 33: 5NRG\n"), "a filter leaves nothing out");
+    }
+
+    /// Manual run on real tables: `ROOT=<exvius dir> Q="i rain" cargo test real -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real() {
+        let (root, q) = (std::env::var("ROOT").unwrap(), std::env::var("Q").unwrap());
+        for q in q.split(';') {
+            let t = std::time::Instant::now();
+            let (cmd, rest) = q.trim().split_once(' ').unwrap_or((q.trim(), ""));
+            let o = match cmd {
+                "own" => own_in(&root, rest),
+                "st" => crate::stats::stats_in(&root, rest),
+                _ => info_in(&root, rest),
+            };
+            println!("$ {q}   [{:?}, {} bytes]\n{o}", t.elapsed(), o.len());
+        }
     }
 }

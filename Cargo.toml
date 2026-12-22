@@ -2,8 +2,14 @@
 members = ["agent", "cli"]
 resolver = "2"
 
+# Rebuilds in seconds. Higher levels and LTO made no command faster: they wait for the game's
+# memory and files, not for this code.
 [profile.release]
-opt-level = 3
-lto = true
-codegen-units = 1
+opt-level = 1
+lto = "off"
+codegen-units = 16
+incremental = true
 strip = true
+
+[profile.dev]
+debug = "line-tables-only"

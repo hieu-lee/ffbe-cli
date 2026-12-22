@@ -9,18 +9,32 @@ use std::time::Duration;
 const AGENT: &[u8] = include_bytes!(env!("FFBE_AGENT_SO"));
 const AGENT_VER: &str = env!("FFBE_AGENT_VER");
 const PORT: u16 = 47123;
-/// After actions: wait up to 3s for the screen to react, then until it is unchanged for
-/// 600ms (6s at most).
-const SETTLE: &str = "d 600 6000 3000";
+/// After actions: wait up to 1.5s for the screen to react, then until the game takes input and
+/// the screen is unchanged for 250ms (6s at most, longer while the game is busy).
+const SETTLE: &str = "d 250 6000 1500";
 const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  s            screen (default)        t T          tap
  h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms; D = u|d|l|r[px] (400) or T
  x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22
  k KEY        key (back|home|menu|enter|N)       w ms         wait
  n            skip cutscenes / tap through dialog ('»' items) until none is left
- u NAME|ID    unit info (ID = unit master id, as `u` prints it): best match's stats,
-              LB, abilities, plus other matches ('also:'); takes the rest of the line
  start        launch the game, or unstick a hung one (screen off/on; relaunch if windowed)
+ to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
+              world, or vortex event by name or id; stops where its quests are listed (a quest:
+              at its start page). KIND = dungeon town quest area land world;
+              other commands may follow; quote a name that holds a command word (map)
+ i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
+              as 'id kind name'; /TEXT = only lines with that text (/from, /chain, /drop)
+              KIND = unit gear materia card esper item key magic abi lb recipe quest shop
+              banner event monster; takes the rest of the line, like own
+ own [KIND] [NAME]   what the save owns, with counts
+ st           effective stats and gear of the active party
+ st UNIT      all totals of an owned unit (party slot 1-6, name part, or NAME#2 for the
+              second match; 'NAME shift' = Brave Shift form)
+ st UNIT +STAT   owned gear, materia, cards, espers that raise STAT (atk, evade, provoke,
+              dragon, fire ..; a wrong STAT lists all), best first
+ chain A / B x2 ..   best tap frames for `x` to chain 2-6 attacks (ability, LB, magic, or a
+              unit's normal attack; x2 = cast twice), with hits and damage multipliers
  map [R]      exploration map around you, radius R tiles (default 10; no screen, last)
  mv u3 r5 .. walk tiles on a map: up/down/left/right N (stops early at walls)
  go X,Y       walk to map tile X,Y by the shortest path; a blocked target (NPC, object):
@@ -95,7 +109,7 @@ impl Dev {
             match (v[0], v.len()) {
                 ("t", 4) | ("s", 6) => v.last()?.parse::<f32>().ok(),
                 ("x", _) => Some(v.iter().skip(3).step_by(3).filter_map(|f| f.parse().ok()).fold(0.0, f32::max) * 50.0 + 20000.0), // may stand still for a cut-in
-                ("g", 3) => Some(120000.0), // a long walk
+                ("g", 3) | ("to", _) => Some(120000.0), // a long walk, many screens
                 ("mv", n) => Some(30000.0 * (n - 1) as f32),
                 _ => None,
             }
@@ -120,6 +134,10 @@ impl Dev {
     fn running(&self) -> bool {
         !self.sh(&format!("pidof {}", self.pkg)).trim().is_empty()
     }
+    /// Whether Android shows its "not responding" dialog for an app.
+    fn hung(&self) -> bool {
+        self.sh("dumpsys window | grep mCurrentFocus").contains("Not Responding")
+    }
     fn wait_ms(ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
     }
@@ -140,6 +158,9 @@ impl Dev {
 
     /// Push the embedded agent and attach it, replacing an older one.
     fn attach(&self) {
+        if AGENT.is_empty() {
+            die("a debug build has no agent: use cargo build --release");
+        }
         let old = self.agent("v");
         if !old.trim().is_empty() {
             self.agent("q");
@@ -151,11 +172,13 @@ impl Dev {
         let remote = format!("/data/local/tmp/ffbe-{AGENT_VER}.so");
         self.adb(&["push", &src, &remote]);
         self.sh(&format!(
-            "for f in /data/local/tmp/ffbe-*.so; do [ $f = {remote} ] || rm -f $f; done; chmod 755 {remote}; cmd activity attach-agent {} {remote}",
+            "chmod 755 {remote}; cmd activity attach-agent {} {remote}",
             self.pkg
         ));
         for _ in 0..30 {
             if self.agent("v").trim() == AGENT_VER {
+                // Only now: the new agent needs the old file to unload it.
+                self.sh(&format!("for f in /data/local/tmp/ffbe-*.so; do [ $f = {remote} ] || rm -f $f; done"));
                 return;
             }
             Dev::wait_ms(200);
@@ -166,13 +189,14 @@ impl Dev {
     /// Launch the game, or cycle the screen off/on when it already runs so that it gets a
     /// fresh pause/resume (a cold start often misses its resume signal and hangs on a black
     /// screen). A freeform desktop window (BlueStacks Desktop) is switched to fullscreen; the
-    /// game sizes its GL surface only once, so one that started freeform is relaunched.
+    /// game sizes its GL surface only once, so one that started freeform is relaunched, like
+    /// one that Android reports as not responding.
     fn start(&self) {
-        const CYCLE: &str = "input keyevent 26; sleep 1.5; input keyevent 26; sleep 1; input keyevent 82";
+        const CYCLE: &str = "input keyevent 26; sleep 1.5; input keyevent 26; sleep 1; wm dismiss-keyguard"; // a key for the game itself would hang it here
         let p = &self.pkg;
         let mode = format!("dumpsys activity activities 2>/dev/null | grep -m1 '{p}.*mode=' | grep -o 'mode=[a-z]*'");
         let freeform = || self.sh(&mode).trim() == "mode=freeform";
-        if self.running() && !freeform() {
+        if self.running() && !freeform() && !self.hung() {
             self.sh(CYCLE);
             // BlueStacks may still have been opening its window for the game.
             if !freeform() {
@@ -231,6 +255,16 @@ fn is_move(m: &str) -> bool {
     m.len() > 1 && m.starts_with(['u', 'd', 'l', 'r']) && m[1..].chars().all(|c| c.is_ascii_digit())
 }
 
+/// The words of a place, up to the next command; a quoted name may hold any word.
+fn place<'a>(a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
+    const COMMANDS: [&str; 17] = ["s", "t", "h", "sw", "x", "k", "w", "n", "start", "i", "own", "st", "chain", "map", "mv", "go", "raw"];
+    let mut words = vec![need("to", a.next())];
+    while let Some(w) = a.next_if(|w| !COMMANDS.contains(w)) {
+        words.push(w);
+    }
+    words.join(" ").replace(';', " ") // ';' separates agent commands
+}
+
 /// Timed tap "T@F" -> target and game frame.
 fn timed(s: &str) -> Option<(&str, u32)> {
     let (t, f) = s.rsplit_once('@')?;
@@ -280,7 +314,9 @@ enum Step { Agent(String), Shell(String) }
 /// commands share one connection), then wait for the screen to react and settle. An agent
 /// error ("!...") from an earlier batch stops the script and becomes the reply.
 fn script(queue: Vec<Step>) -> String {
-    let mut steps = vec![Step::Agent("m".into())];
+    // `to` waits by itself, and first: with a mark it would wait for a change nobody caused.
+    let travel = matches!(queue.first(), Some(Step::Agent(c)) if c.starts_with("to "));
+    let mut steps: Vec<Step> = if travel { Vec::new() } else { vec![Step::Agent("m".into())] };
     steps.extend(queue);
     steps.push(Step::Agent(SETTLE.into()));
     let (mut out, mut batch) = (String::new(), Vec::new());
@@ -367,7 +403,7 @@ impl Session {
         let mut tries = 0;
         for _ in 0..20 {
             let items = parse_screen(&self.screen);
-            if let Some(p) = find_label(&items, t) {
+            if let Some(p) = find_label(&items, t).or_else(|| self.scroll_to(t)) {
                 return p;
             }
             tries += i32::from(items.iter().any(|i| !i.3.starts_with('[')));
@@ -377,13 +413,58 @@ impl Session {
             let out = self.dev.agent("d 500 3000");
             self.accept(out);
         }
-        find_label(&parse_screen(&self.screen), t).unwrap_or_else(|| die(&format!("no item matching '{t}'")))
+        self.page_to(t).unwrap_or_else(|| die(&format!("no item matching '{t}'")))
+    }
+    /// Scroll to an item that the game has drawn outside the screen (a stage on a map, a list
+    /// row) and return its point once it is on screen.
+    fn scroll_to(&mut self, t: &str) -> Option<(f32, f32)> {
+        let mut last = None;
+        loop {
+            let at = find_label(&parse_screen(&self.dev.agent("a").replace(" @", " ")), t)?;
+            if last == Some(at) {
+                return None; // the end of the map or list, or not scrollable
+            }
+            last = Some(at);
+            self.pan(at);
+            if let Some(p) = find_label(&parse_screen(&self.screen), t) {
+                return Some(p);
+            }
+        }
+    }
+    /// Page through a list that draws only the rows near the screen, down and then up.
+    fn page_to(&mut self, t: &str) -> Option<(f32, f32)> {
+        if !self.dev.agent("a").lines().next().unwrap_or("").ends_with(" list") {
+            return None;
+        }
+        let (w, h) = frame(&self.screen)?;
+        for y in [1.5 * h, -0.5 * h] {
+            for _ in 0..30 {
+                // Timers tick, so only the words count.
+                let words = |s: &str| s.replace(|c: char| c.is_ascii_digit(), "");
+                let before = words(&self.screen);
+                self.pan((w / 2.0, y));
+                if let Some(p) = find_label(&parse_screen(&self.screen), t) {
+                    return Some(p);
+                }
+                if words(&self.screen) == before {
+                    break;
+                }
+            }
+        }
+        None
+    }
+    fn pan(&mut self, (x, y): (f32, f32)) {
+        let out = self.dev.agent(&format!("m;pan {x} {y};d 200 3000 400"));
+        self.accept(out);
     }
     fn push(&mut self, st: Step) {
         self.queue.push(st);
         self.live = false;
     }
     fn print(&self, coords: bool) {
+        if parse_screen(&self.screen).is_empty() && self.dev.hung() {
+            die("the game is not responding (ffbe start relaunches it)");
+        }
         print!("{}", render(&self.screen, coords));
         let _ = std::fs::write(self.dev.file("screen"), &self.screen);
     }
@@ -461,19 +542,26 @@ fn main() {
                 let (x, y) = tile.unwrap_or_else(|| die("go: tile X,Y expected"));
                 s.push(Step::Agent(format!("g {x} {y}")));
             }
+            "to" => {
+                let place = place(&mut a);
+                s.push(Step::Agent(format!("to {place}")));
+            }
             "raw" => {
                 s.settle_pending();
                 print!("{}", s.dev.agent("r"));
                 return;
             }
-            "u" => {
-                let q = a.by_ref().collect::<Vec<_>>().join(" ");
-                let q = q.as_str();
-                if q.is_empty() {
-                    die("u: missing unit name or id");
+            "i" | "own" | "st" | "chain" => {
+                // ';' separates agent commands.
+                let q = a.by_ref().collect::<Vec<_>>().join(" ").replace(';', " ");
+                if q.trim().is_empty() && matches!(cmd, "i" | "chain") {
+                    die(&format!("{cmd}: missing name"));
                 }
                 s.settle_pending();
-                let r = s.dev.agent(&format!("u {q}"));
+                let r = s.dev.agent(&format!("{cmd} {q}"));
+                if r.is_empty() {
+                    die("no reply from agent");
+                }
                 print!("{r}");
                 exit(i32::from(r.starts_with('!')));
             }
@@ -567,6 +655,17 @@ mod tests {
     }
 
     #[test]
+    fn a_place_takes_words_up_to_the_next_command() {
+        let words = |s: &str| {
+            let mut a = s.split('|').peekable();
+            (place(&mut a), a.count())
+        };
+        assert_eq!(words("earth|shrine|t|Next"), ("earth shrine".into(), 2));
+        assert_eq!(words("the|road|to|terra"), ("the road to terra".into(), 0));
+        assert_eq!(words("quest Route S;x|s"), ("quest Route S x".into(), 1));
+    }
+
+    #[test]
     fn labels_match_exact_then_prefix_then_substring() {
         let items = parse_screen("S 1 1\n0 1 1 [big Lasswell]\n1 2 2 Lasswell LB13% 365/400 cmd=attack\n2 3 3 rain\n3 4 4 Rain LB25%\n");
         assert_eq!(find_label(&items, "Rain"), Some((3.0, 3.0)));
@@ -602,10 +701,11 @@ mod tests {
 
     #[test]
     fn queued_steps_batch_agent_commands_around_shell_steps() {
-        assert_eq!(script(vec![]), Dev::nc("m;d 600 6000 3000"));
+        assert_eq!(script(vec![]), Dev::nc("m;d 250 6000 1500"));
+        assert_eq!(script(vec![Step::Agent("to earth shrine".into())]), Dev::nc("to earth shrine;d 250 6000 1500"));
         let s = script(vec![Step::Agent("t 1 2".into()), Step::Shell("input keyevent 4;".into()), Step::Agent("t 3 4".into())]);
         let first = format!("r=$({}); case \"$r\" in '!'*) echo \"$r\"; exit;; esac;", Dev::nc("m;t 1 2"));
-        assert_eq!(s, format!("{first}input keyevent 4;{}", Dev::nc("t 3 4;d 600 6000 3000")));
+        assert_eq!(s, format!("{first}input keyevent 4;{}", Dev::nc("t 3 4;d 250 6000 1500")));
     }
 
     #[test]

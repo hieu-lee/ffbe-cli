@@ -1,0 +1,454 @@
+//! Where a place is (world > land > area > dungeon or town > quest; events lie in folders of the
+//! vortex) and the way there: `to NAME` taps, scrolls and goes back until it is reached.
+
+use crate::data::{cached_name, elements, field, fit, members, package_dir, part, top, Db};
+use crate::summon::rule_text;
+use crate::{class, game_base, p, rd, scan, scene, touch, El, Kind, View};
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+/// (kind, master table and its key, name table and its key prefix), equal matches in the order
+/// in which they are preferred.
+const PLACES: [(&str, &str, &str, &str, &str); 6] = [
+    ("world", "WORLD", "9Pb24aSy", "WORLD_NAME", "MST_DUNGEONS_NAME_"),
+    ("dungeon", "DUNGEON", "U9iHsau3", "DUNGEON_NAME", "MST_DUNGEONS_NAME_"),
+    ("town", "TOWN", "Gh92V3Tx", "TOWN_NAME", "MST_TOWN_NAME_"),
+    ("area", "AREA", "uv60hgDW", "AREA_NAME", "MST_AREA_NAME_"),
+    ("land", "LAND", "Esxe71j3", "LAND_NAME", "MST_LAND_NAME_"),
+    ("quest", "MISSION", "qo3PECw6", "MISSION", "MST_MISSION_NAME_"),
+];
+/// The world whose areas are the vortex's event tiles: many copies of story places.
+const VORTEX: &str = "2";
+
+
+/// The vortex's tabs.
+const TABS: [&str; 5] = ["event", "training", "special", "enemy", "trial"];
+/// The scenes that list the quests of a dungeon.
+const QUESTS: [&str; 2] = ["DungeonScene", "GateMissionScene"];
+/// SpDungeonCondMstList::shared(): type and dates of each event.
+const EVENT_CONDITIONS: u64 = 0x3a111e0;
+/// AreaMapManager::shared(): the stages of the area map.
+const AREA_MAP: u64 = 0x3a99310;
+/// cocos2d::Node tag.
+const N_TAG: u64 = 0x1a0;
+
+/// A place on the way to another.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Step {
+    pub kind: &'static str,
+    pub id: String,
+    pub name: String,
+    /// A folder of the vortex: its tile has the number of a dungeon or area in it.
+    folder: bool,
+}
+
+/// A tile in a folder of the vortex: a dungeon, or a further folder.
+struct Tile {
+    area: String,
+    dungeon: String,
+    label: Option<String>,
+    opens: Option<String>,
+}
+
+/// The vortex's folders: event tiles that open a list of further tiles.
+#[derive(Default)]
+struct Folders {
+    /// The area of each tile on the vortex's own tabs that opens a folder: folder, number of
+    /// the tab.
+    roots: HashMap<String, (String, usize)>,
+    folders: HashMap<String, (String, Vec<Tile>)>,
+}
+
+impl Folders {
+    fn new(db: &Db) -> Folders {
+        let text = rule_text(db, "event_banner_tree.json");
+        let tile = |c: &&str| Some(Tile { area: top(c, "area_id")?, dungeon: top(c, "dungeon_id")?, label: top(c, "label"), opens: top(c, "parent_id") });
+        Folders {
+            roots: elements(&text, "roots").into_iter().filter_map(|r| Some((top(r, "area_id")?, (top(r, "parent_id")?, part(r, "tab").parse().ok()?)))).collect(),
+            folders: members(part(&text, "parents"))
+                .into_iter()
+                .filter_map(|p| {
+                    let (id, p) = p.trim_start().strip_prefix('"')?.split_once('"')?;
+                    let p = p.trim_start().strip_prefix(':')?;
+                    Some((id.to_string(), (top(p, "label")?, elements(p, "children").iter().filter_map(tile).collect())))
+                })
+                .collect(),
+        }
+    }
+
+    /// The tiles to tap one after the other to open a folder.
+    fn way(&self, folder: &str, depth: u8) -> Option<Vec<Step>> {
+        let name = &self.folders.get(folder)?.0;
+        if let Some((area, _)) = self.roots.iter().find(|r| r.1 .0 == folder) {
+            return Some(vec![Step { kind: "area", id: area.clone(), name: name.clone(), folder: true }]);
+        }
+        self.tiles(|t| t.opens.as_deref() == Some(folder)).filter(|_| depth < 8).find_map(|(holder, t)| {
+            let mut way = self.way(holder, depth + 1)?;
+            way.push(Step { kind: "dungeon", id: t.dungeon.clone(), name: name.clone(), folder: true });
+            Some(way)
+        })
+    }
+
+    fn tiles<'a>(&'a self, want: impl Fn(&Tile) -> bool + 'a) -> impl Iterator<Item = (&'a String, &'a Tile)> + 'a {
+        self.folders.iter().flat_map(|(id, f)| f.1.iter().map(move |t| (id, t))).filter(move |(_, t)| want(t))
+    }
+
+    /// The shortest way to see the tile of a dungeon, or of the first folder about an area.
+    fn holding(&self, want: impl Fn(&Tile) -> bool) -> Option<Vec<Step>> {
+        self.tiles(want).filter_map(|(folder, _)| self.way(folder, 0)).min_by_key(|w| (w.len(), w[0].id.clone()))
+    }
+
+    /// The folder whose tiles are listed on the screen.
+    fn open(&self, dungeons: &[i32]) -> Option<&String> {
+        let has = |f: &[Tile]| dungeons.iter().all(|d| f.iter().any(|t| t.dungeon.parse() == Ok(*d)));
+        self.folders.iter().filter(|f| !dungeons.is_empty() && has(&f.1 .1)).min_by_key(|f| (f.1 .1.len(), f.0)).map(|f| f.0)
+    }
+
+    /// What the pictures of the listed tiles of one kind say, where that is not their own name.
+    fn labels(&self, kind: &str, ids: &[i32]) -> Vec<Option<String>> {
+        let tiles = self.open(ids).filter(|_| kind == "dungeon").map(|id| &self.folders[id].1);
+        let label = |id: String| match kind {
+            "area" => Some(self.folders.get(&self.roots.get(&id)?.0)?.0.clone()),
+            _ => tiles?.iter().find(|t| t.dungeon == id)?.label.clone(),
+        };
+        ids.iter().map(|id| label(id.to_string())).collect()
+    }
+}
+
+static FOLDERS: std::sync::Mutex<Option<Folders>> = std::sync::Mutex::new(None);
+
+/// Use the folders, read once because unpacking the file takes long.
+fn folders<T>(db: &Db, f: impl FnOnce(&Folders) -> T) -> T {
+    let mut g = FOLDERS.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(|| Folders::new(db)))
+}
+
+pub fn clear() {
+    *FOLDERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn name(db: &Db, kind: &str, id: &str) -> String {
+    PLACES.iter().find(|p| p.0 == kind).map_or(String::new(), |p| db.text(p.3, p.4, id))
+}
+
+/// The way to the best match of "[KIND] NAME|ID", from the world down.
+fn route(db: &Db, q: &str) -> Vec<Step> {
+    let q = q.trim().to_lowercase().replace('\u{2019}', "'");
+    let (level, whole) = find(db, None, &q);
+    // A kind word may also start a name: "Land of Darkness".
+    match q.split_once(' ').filter(|(k, _)| level > 1 && PLACES.iter().any(|p| p.0 == *k)) {
+        Some((kind, name)) => Some(find(db, Some(kind), name).1).filter(|w| !w.is_empty()).unwrap_or(whole),
+        None => whole,
+    }
+}
+
+/// How well the best match fits (see `fit`), and the way to it.
+fn find(db: &Db, only: Option<&str>, want: &str) -> (u8, Vec<Step>) {
+    let level = |id: &str, name: &str| if id == want { Some(0) } else { fit(&name.replace('\u{2019}', "'"), want) };
+    let mut best = None;
+    for (rank, (_, table, key, names, prefix)) in PLACES.iter().enumerate().filter(|p| only.is_none_or(|k| k == p.1 .0)) {
+        db.texts(names, prefix).each(|l| {
+            let Some((id, name)) = field(l, "key").and_then(|k| Some((k.strip_prefix(prefix)?.to_string(), field(l, "v")?))) else { return };
+            let Some(level) = level(&id, &name) else { return };
+            let row = db.mst(table, key).get(&id);
+            // Story places before their copies in the vortex, unless only a copy has that very name.
+            let score = (level != 0, field(&row, "9Pb24aSy").as_deref() == Some(VORTEX), level, rank, id.parse::<u64>().unwrap_or(u64::MAX));
+            if !row.is_empty() && best.as_ref().is_none_or(|(s, _)| score < *s) {
+                best = Some((score, row));
+            }
+        });
+    }
+    // A row names the places above it by their keys.
+    let mut way: Vec<Step> = Vec::new();
+    for kind in ["world", "land", "area", "dungeon", "town", "quest"] {
+        let id = PLACES.iter().find(|p| p.0 == kind).and_then(|p| field(&best.as_ref()?.1, p.2)).filter(|id| !matches!(id.as_str(), "" | "0"));
+        way.extend(id.map(|id| Step { kind, name: name(db, kind, &id), id, folder: false }));
+    }
+    folders(db, |f| {
+        // A folder is named only there.
+        let named = f.folders.iter().filter(|_| only.is_none()).filter_map(|(id, (label, _))| Some((level("", label)?, f.way(id, 0)?)));
+        let named = named.min_by_key(|(level, way)| (*level, way.len(), way[0].id.clone()));
+        let vortex = |mut steps: Vec<Step>| {
+            steps.insert(0, Step { kind: "world", id: VORTEX.into(), name: name(db, "world", VORTEX), folder: false });
+            steps
+        };
+        if let Some((level, folder)) = named {
+            if best.as_ref().is_none_or(|(s, _)| (level != 0, true, level) < (s.0, s.1, s.2)) {
+                return (level, vortex(folder));
+            }
+        }
+        let level = best.as_ref().map_or(u8::MAX, |b| b.0 .2);
+        if way.first().is_none_or(|w| w.id != VORTEX) {
+            return (level, way);
+        }
+        let of = |kind: &str| way.iter().find(|s| s.kind == kind).map_or("", |s| s.id.as_str());
+        let (area, dungeon) = (of("area"), of("dungeon"));
+        let into = match dungeon {
+            "" if f.roots.contains_key(area) => None,
+            "" => f.tiles(|t| t.area == area && t.opens.is_some()).find_map(|t| f.way(t.1.opens.as_ref()?, 0)).or_else(|| f.holding(|t| t.area == area)),
+            _ => f.holding(|t| t.dungeon == dungeon && t.opens.is_none()),
+        };
+        way.retain(|s| s.kind != "world" && s.kind != "land" && (into.is_none() || s.kind != "area"));
+        (level, vortex(into.unwrap_or_default().into_iter().chain(way).collect()))
+    })
+}
+
+/// The tiles of the running map or list as the game tells them apart: the node tag of the first
+/// one, the distance to the next, what they are, and their numbers.
+fn tiles() -> Vec<(i32, i32, &'static str, Vec<i32>)> {
+    let s = scene();
+    let Some(base) = game_base() else { return Vec::new() };
+    match &*class(s) {
+        "10WorldScene" => vec![(10000, 100, "land", column(p(s + 0x5d8), 0x40))],
+        "9LandScene" => vec![(10000, 100, "area", column(p(s + 0x5e0), 0x88))],
+        "9AreaScene" => vec![(10000, 1, "dungeon", column(p(base + AREA_MAP + 0x30), 0x24)), (20000, 1, "town", column(p(base + AREA_MAP + 0x38), 0x24))],
+        "12DungeonScene" => vec![(rd::<i32>(s + 0x470).unwrap_or(0) + 10, 1, "quest", column(p(s + 0x5e8), 0x24))],
+        "9GateScene" => vec![(0x6f, 1, "area", column(p(s + 0x658), 0x88))],
+        "16GateDungeonScene" => vec![(0x6c, 1, "dungeon", column(p(s + 0x5e8), 0x24))],
+        "16GateMissionScene" => vec![(0x7b, 1, "quest", column(p(s + 0x610), 0x24))],
+        _ => Vec::new(),
+    }
+}
+
+/// One number field of each object in a cocos2d::__Array.
+fn column(array: u64, field: u64) -> Vec<i32> {
+    let a = p(array + 0x30); // ccArray {count, capacity, items}
+    let (n, items) = (rd::<i64>(a).unwrap_or(0).clamp(0, 5000) as u64, p(a + 0x10));
+    (0..n).map(|i| rd(p(items + 8 * i) + field).unwrap_or(0)).collect()
+}
+
+/// The vortex's tab that shows an area, by the event's type or the folder's tab; not known for
+/// every event.
+fn tab(area: i32) -> Option<&'static str> {
+    let conditions = game_base()? + EVENT_CONDITIONS;
+    let event = column(conditions, 0x28).iter().position(|a| *a == area);
+    let kind = event.and_then(|i| [0, 0, 1, 3, 2, 4].get(usize::try_from(*column(conditions, 0x24).get(i)?).ok()?).copied());
+    let tab = kind.or_else(|| folders(&Db::new(package_dir()), |f| Some(f.roots.get(&area.to_string())?.1)))?;
+    TABS.get(tab).copied()
+}
+
+/// The place that a drawn element stands for.
+fn place(tiles: &[(i32, i32, &'static str, Vec<i32>)], e: &El) -> Option<(&'static str, i32)> {
+    let node = if &*class(e.node) == "12SpriteButton" { p(e.node + crate::BTN_TOUCH) } else { e.node };
+    let tag = rd::<i32>(node + N_TAG).filter(|_| matches!(e.k, Kind::Touch | Kind::Stage))?;
+    tiles.iter().find_map(|(first, step, kind, ids)| Some((*kind, *ids.get(usize::try_from(tag.checked_sub(*first)?).ok()? / *step as usize)?)))
+}
+
+/// Give the vortex's tiles, which are only pictures, their names as captions.
+pub fn caption(els: &mut Vec<El>) {
+    let tiles = tiles();
+    let Some((.., kind, ids)) = tiles.first().filter(|t| t.2 != "quest" && class(scene()).contains("Gate")) else { return };
+    let labels = folders(&Db::new(package_dir()), |f| f.labels(kind, ids));
+    let prefix = PLACES.iter().find(|p| p.0 == *kind).map_or("", |p| p.4);
+    let name = |e: &El| {
+        let (_, id) = place(&tiles, e)?;
+        labels[ids.iter().position(|i| *i == id)?].clone().or_else(|| cached_name(&format!("{prefix}{id}")))
+    };
+    // Right after its tile, so that a window over the tile hides both.
+    for i in (0..els.len()).rev() {
+        if let Some(s) = name(&els[i]) {
+            els.insert(i + 1, El { k: Kind::Text, r: els[i].r, s, node: els[i].node });
+        }
+    }
+}
+
+/// `to [KIND] NAME|ID`: go there from any menu or map.
+pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
+    let way = route(&Db::new(package_dir()), q);
+    let Some(goal) = way.last() else { return format!("!no place '{}'\n", q.trim()) };
+    let locked = || format!("!{} is not open (way: {})\n", goal.name, way.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(" > "));
+    let vortex = way[0].id == VORTEX;
+    // The places from which the way did not go on; the tile tapped last and where it was.
+    let (mut left, mut tapped, mut waits) = (HashSet::new(), None, 0);
+    // The last dialog tapped: one that stays is no story ("Welcome!" of a shop).
+    let mut told = String::new();
+    let mut screen = crate::stable(250, 6000, 1500);
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(110) {
+        let (tiles, scene) = (tiles(), class(scene()).trim_start_matches(|c: char| c.is_ascii_digit()).to_string());
+        let at: [i32; 4] = crate::location();
+        let here = (scene.clone(), at, tiles.iter().flat_map(|t| t.3.clone()).collect::<Vec<_>>());
+        let opened = tapped.as_ref().is_some_and(|(step, from)| {
+            here != *from
+                && match goal.kind {
+                    // The only dungeon of an event opens without a list of its own.
+                    "dungeon" if !goal.folder => step + 2 >= way.len() && QUESTS.contains(&&*scene),
+                    _ => step + 1 == way.len() && scene != "TownConfirmScene",
+                }
+        });
+        if opened || arrived(goal, &scene, at) {
+            return String::new();
+        }
+        let item = |want: &[&str]| want.iter().find_map(|w| screen.lines().skip(1).filter_map(|l| {
+            let v: Vec<&str> = l.splitn(4, ' ').collect();
+            (v.get(3) == Some(w) || (w.ends_with('*') && v.get(3)?.contains(w.trim_end_matches('*')))).then(|| Some((v[1].parse().ok()?, v[2].parse().ok()?)))?
+        }).next());
+        let next = way.iter().enumerate().rev().find(|(_, s)| s.id.parse().is_ok_and(|id| tiles.iter().any(|t| t.2 == s.kind && t.3.contains(&id))));
+        let tap = if scene.contains("Battle") || (scene == "MapScene" && item(&["townmenu"]).is_none()) {
+            return "!finish or leave this quest first\n".into();
+        } else if let Some(p) = item(&["skip", "»*", "tuto_close*"]).filter(|_| told != screen) {
+            told = screen.clone();
+            p
+        } else if let Some(p) = item(&["yes"]).filter(|_| match &*scene {
+            "TownConfirmScene" => goal.kind == "town" && tapped.is_some(),
+            _ => screen.contains("Return to the Home screen?"), // out of a town
+        }) {
+            p
+        } else if scene == "ConfirmScene" && tapped.is_some() {
+            return String::new(); // a question for the player
+        } else if waits < 8 && !tiles.is_empty() && !scan(View::All).is_ok_and(|(_, cx)| cx.out.iter().any(|e| place(&tiles, e).is_some())) {
+            // The list or map is still being drawn.
+            waits += 1;
+            screen = crate::stable(500, 3000, 0);
+            continue;
+        } else if let Some((i, step)) = next {
+            match reach(jni, step.kind, step.id.parse().unwrap_or(0)) {
+                Some(p) => {
+                    tapped = Some((i, here));
+                    p
+                }
+                None => {
+                    // Its own tab of the vortex first.
+                    let own = tab(step.id.parse().unwrap_or(0)).filter(|t| scene == "GateScene" && !left.contains(*t));
+                    if own.is_none() && waits < 3 {
+                        // The tiles of the last tab may still be sliding out.
+                        waits += 1;
+                        screen = crate::stable(400, 3000, 0);
+                        continue;
+                    }
+                    let tab = own.or_else(|| TABS.into_iter().find(|t| !left.contains(*t))).filter(|_| scene == "GateScene");
+                    let Some((tab, p)) = tab.and_then(|t| Some((t, item(&[t])?))) else { return locked() };
+                    left.insert(tab.to_string());
+                    p
+                }
+            }
+        } else if let Some(p) = item(&["sp_dungeon"]).filter(|_| vortex) {
+            p
+        } else if let Some(p) = item(&["world*"]).filter(|_| scene == "HomeScene") {
+            if !left.insert(scene.clone()) {
+                return locked();
+            }
+            p
+        } else if scene == "HomeScene" && waits < 12 {
+            // Its tiles appear seconds after the rest.
+            waits += 1;
+            screen = crate::stable(500, 6000, 0);
+            continue;
+        } else {
+            // Up; a second time from the same map means that the way does not exist, from
+            // another screen that it leads in a circle.
+            let ways: &[&str] = match left.insert(format!("{here:?}")) {
+                true => &["return", "close", "back", "cancel", "no", "home", "menu", "ok"],
+                false if tiles.is_empty() => &["home", "menu"],
+                false => return locked(),
+            };
+            let Some(p) = item(ways) else { return format!("!no way out of {scene}\n") };
+            p
+        };
+        waits = 0;
+        crate::mark();
+        let r = crate::gesture(jni, tap, tap, 60);
+        if r.starts_with('!') {
+            return r;
+        }
+        screen = crate::stable(250, 6000, 1500);
+    }
+    "!the way took too long\n".into()
+}
+
+/// Whether the game is at the end of the way already.
+fn arrived(goal: &Step, scene: &str, at: [i32; 4]) -> bool {
+    let id = goal.id.parse().unwrap_or(-1);
+    match goal.kind {
+        "world" if goal.id == VORTEX => scene == "GateScene",
+        "world" => scene == "WorldScene" && at[3] == id,
+        "land" => scene == "LandScene" && at[2] == id,
+        "area" => scene == "AreaScene" && at[1] == id,
+        "dungeon" => QUESTS.contains(&scene) && at[0] == id,
+        _ => false,
+    }
+}
+
+/// The point to tap for a place, scrolled into view; None when it is not on this screen.
+fn reach(jni: &mut Option<touch::Jni>, kind: &str, id: i32) -> Option<(f32, f32)> {
+    let mut last = None;
+    for _ in 0..40 {
+        let tiles = tiles();
+        let find = |view| {
+            let (_, cx) = scan(view).ok()?;
+            let i = cx.out.iter().position(|e| place(&tiles, e) == Some((kind, id)))?;
+            let at = crate::tap_point(&cx.out[i]);
+            // A smaller button drawn over it would take the tap.
+            let covered = cx.out[i + 1..].iter().any(|b| matches!(b.k, Kind::Touch | Kind::Off) && place(&tiles, b).is_none() && crate::contains(&b.r, at) && crate::area(&b.r) < 0.25 * cx.fw * cx.fh);
+            Some((at, !covered && crate::contains(&[0.0, 0.0, cx.fw, cx.fh], at)))
+        };
+        let (at, _) = find(View::All)?;
+        let moved = last != Some(at);
+        last = Some(at);
+        if moved && crate::pan(jni, at) {
+            crate::stable(200, 3000, 0);
+            continue;
+        }
+        return find(View::Screen).filter(|f| f.1).map(|f| f.0);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_way_to_a_place_names_every_step() {
+        let g = crate::data::tests::game("route");
+        let text = |f: &str, rows: &[(&str, &str)]| {
+            let s: String = rows.iter().map(|(k, v)| format!("{{\"key\":\"MST_{k}\",\"v\":[\"{v}\"]}}\n")).collect();
+            g.write(&format!("data/static/text_decoded/F_TEXT_{f}.ndjson"), &s);
+        };
+        let mst = |f: &str, s: &str| g.write(&format!("data/static/mst_decoded/F_{f}_MST.ndjson"), s);
+        text("WORLD_NAME", &[("DUNGEONS_NAME_1", "Lapis"), ("DUNGEONS_NAME_2", "Dimensional Vortex")]);
+        text("LAND_NAME", &[("LAND_NAME_11", "Grandshelt")]);
+        text("AREA_NAME", &[("AREA_NAME_111", "Grandshelt Isles"), ("AREA_NAME_725", "The Gathering"), ("AREA_NAME_729", "A Promise Beyond Time"), ("AREA_NAME_218", "Cactuar Dunes")]);
+        text("DUNGEON_NAME", &[("DUNGEONS_NAME_72902", "Earth Shrine"), ("DUNGEONS_NAME_11101", "Earth Shrine"), ("DUNGEONS_NAME_21801", "Desert"), ("DUNGEONS_NAME_21802", "Quest of Doom")]);
+        text("TOWN_NAME", &[("TOWN_NAME_1101", "Town of Mitra")]);
+        text("MISSION", &[("MISSION_NAME_1110102", "Earth Shrine - Exit"), ("MISSION_NAME_7290201", "Mitra Under Siege")]);
+        mst("WORLD", "{\"9Pb24aSy\":\"1\"}\n{\"9Pb24aSy\":\"2\"}\n");
+        mst("LAND", "{\"Esxe71j3\":\"11\",\"9Pb24aSy\":\"1\"}\n");
+        mst("AREA", "{\"uv60hgDW\":\"111\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\"}\n{\"uv60hgDW\":\"729\",\"9Pb24aSy\":\"2\",\"Esxe71j3\":\"21\"}\n{\"uv60hgDW\":\"218\",\"9Pb24aSy\":\"2\",\"Esxe71j3\":\"21\"}\n");
+        mst(
+            "DUNGEON",
+            "{\"U9iHsau3\":\"72902\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"729\"}\n{\"U9iHsau3\":\"11101\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\"}\n{\"U9iHsau3\":\"21801\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n{\"U9iHsau3\":\"21802\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n",
+        );
+        mst("TOWN", "{\"Gh92V3Tx\":\"1101\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\"}\n");
+        mst(
+            "MISSION",
+            "{\"qo3PECw6\":\"1110102\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\",\"U9iHsau3\":\"11101\"}\n{\"qo3PECw6\":\"7290201\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"729\",\"U9iHsau3\":\"72902\"}\n",
+        );
+        g.write(
+            "rules/event_banner_tree.json",
+            r#"{"roots": [{"area_id": "725", "parent_id": "story", "tab": 0}], "parents": {
+                "story": {"area_id": "725", "label": "Story Events", "children": [{"area_id": "729", "dungeon_id": "72901", "parent_id": "campaign_729", "label": "A Promise Beyond Time"}]},
+                "campaign_729": {"area_id": "729", "label": "A Promise Beyond Time", "children": [{"area_id": "729", "dungeon_id": "72901"}, {"area_id": "729", "dungeon_id": "72902"}]}}}"#,
+        );
+        let db = Db::new(g.to_string());
+        let way = |q: &str| route(&db, q).iter().map(|s| format!("{} {} {}", s.kind, s.id, s.name)).collect::<Vec<_>>().join(" > ");
+        let up = "world 1 Lapis > land 11 Grandshelt > area 111 Grandshelt Isles";
+        assert_eq!(way("earth shrine"), format!("{up} > dungeon 11101 Earth Shrine"), "the story place before its vortex copy");
+        assert_eq!(way("mitra"), format!("{up} > town 1101 Town of Mitra"), "a story place that fits less well before a vortex one");
+        assert_eq!(way("Earth Shrine - Exit"), format!("{up} > dungeon 11101 Earth Shrine > quest 1110102 Earth Shrine - Exit"));
+        assert_eq!(way("land grandshelt"), "world 1 Lapis > land 11 Grandshelt");
+        assert_eq!(way("town of mitra"), way("town mitra"), "a name that starts with a kind");
+        assert_eq!(way("quest of doom"), "world 2 Dimensional Vortex > area 218 Cactuar Dunes > dungeon 21802 Quest of Doom");
+        assert_eq!(way("nowhere"), "");
+        let vortex = "world 2 Dimensional Vortex";
+        assert_eq!(way("cactuar dunes"), format!("{vortex} > area 218 Cactuar Dunes"), "a tile of the vortex itself");
+        assert_eq!(way("story events"), format!("{vortex} > area 725 Story Events"));
+        assert_eq!(way("promise beyond"), format!("{vortex} > area 725 Story Events > dungeon 72901 A Promise Beyond Time"));
+        folders(&db, |f| {
+            assert_eq!(f.labels("area", &[725, 218]), [Some("Story Events".into()), None]);
+            assert_eq!(f.labels("dungeon", &[72901]), [Some("A Promise Beyond Time".into())], "the folder's tile");
+            assert_eq!(f.labels("dungeon", &[72901, 72902]), [None, None], "the dungeons in it");
+        });
+        assert_eq!(way("mitra under siege"), format!("{vortex} > area 725 Story Events > dungeon 72901 A Promise Beyond Time > dungeon 72902 Earth Shrine > quest 7290201 Mitra Under Siege"));
+    }
+}

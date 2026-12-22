@@ -1,0 +1,279 @@
+//! Attack chain timing: hit frames of an ability/magic/limit burst/unit row, and the tap
+//! offsets that make the hits of 2-6 attackers chain best. Rules read from libgame.so.
+//!
+//! The game runs one tick per rendered frame (60/s at best) and `speed` ticks per frame at
+//! battle speed 1-3. A hit chains when it comes from another unit than the last hit on the same foe, at most
+//! 20 ticks after it. It then adds 10% (+20% per shared element, +30% on the same tick).
+
+use crate::data::{self, field};
+
+/// Highest chain bonus in percent. Passives can raise it to 700, but no table row tells who has them.
+const CAP: i32 = 300;
+/// Largest distance in ticks between two hits of a chain.
+const WINDOW: i32 = 20;
+/// Ticks from the start of a chain family skill until its unit can start the next cast.
+const RECOVERY: i32 = 40;
+/// Effect types that deal damage (F_TEXT_PROCESS_TYPE_EXPLAIN_LONG). Others never chain.
+const DAMAGE: [&str; 22] = [
+    "1", "10", "15", "21", "22", "23", "25", "40", "41", "42", "43", "70", "72", "81", "102", "103", "105", "112", "113",
+    "124", "126", "1016",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Hit {
+    /// Ticks after the first action start.
+    tick: i32,
+    /// Action start of its cast: decides the order of hits on one tick.
+    cast: i32,
+    /// Percent of the damage of its effect.
+    share: i32,
+    /// Bit n = element n (fire, ice, ...).
+    elems: u8,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attack {
+    hits: Vec<Hit>,
+    /// Ticks from the tap to the first action start.
+    lead: i32,
+    /// Start of the last cast.
+    last: i32,
+    /// `lead` is constant. False for limit bursts (cut-in) and jump/warp/dash moves.
+    pub sure: bool,
+    /// Tag-team attack (effect 165): the unit chains with itself, and a hit counts as this many.
+    tag: i32,
+}
+
+/// Decode a row of F_ABILITY_MST, F_MAGIC_MST, F_LIMITBURST_MST or F_UNIT_MST (normal attack).
+/// Weapon elements are not in it. None if the row deals no damage.
+pub fn attack(row: &str) -> Option<Attack> {
+    let list = |k: &str| field(row, k).unwrap_or_default();
+    let (starts, types) = (list("PI18xnkD"), list("2kq0BpnD"));
+    let (starts, types): (Vec<_>, Vec<_>) = (starts.split('@').collect(), types.split('@').collect());
+    let elems = list("Jn6BbR2P").split(',').take(8).enumerate().fold(0, |m, (i, e)| m | u8::from(e != "0" && !e.is_empty()) << i);
+    let tag = types.iter().position(|t| *t == "165").map_or(0, |i| {
+        list("Ha9G5sCS").split('@').nth(i).and_then(|p| p.split(',').nth(1)?.parse().ok()).unwrap_or(1)
+    });
+    let mut hits = Vec::new();
+    for (i, effect) in list("a9DvZ70c").split('@').enumerate() {
+        if types.get(i).is_some_and(|t| !t.is_empty() && !DAMAGE.contains(t)) {
+            continue;
+        }
+        let start: i32 = starts.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+        for h in effect.split('-') {
+            let mut n = h.split(':').map(|v| v.parse::<i32>().unwrap_or(0));
+            let (frame, share) = (n.next().unwrap_or(0), n.next().unwrap_or(0));
+            if share > 0 {
+                hits.push(Hit { tick: (start - 1).max(0) + frame.max(1), cast: 0, share, elems });
+            }
+        }
+    }
+    hits.sort_by_key(|h| h.tick);
+    // Move type of the skill, else of the unit. 12 ticks of walking, none when it stays.
+    let mv = field(row, "Af2Pc0Jz").or_else(|| field(row, "rtw4F6hn")).unwrap_or_default();
+    let (lead, sure) = match mv.as_str() {
+        "1" | "6" => (24, true),
+        "2" | "3" => (25, false),
+        "5" => (16, false),
+        _ => (13, true),
+    };
+    // A unit row names its limit burst too.
+    let burst = field(row, "PR2HIc71").is_some() && field(row, "3HriTp6B").is_none();
+    (!hits.is_empty()).then_some(Attack { hits, lead, last: 0, sure: sure && !burst, tag })
+}
+
+impl Attack {
+    /// Add the next cast of the same unit (dual cast, or the second round of dual wield).
+    pub fn then(mut self, next: &Attack) -> Attack {
+        let d = self.last + RECOVERY + next.lead;
+        self.hits.extend(next.hits.iter().map(|h| Hit { tick: h.tick + d, cast: h.cast + d, ..*h }));
+        Attack { last: d + next.last, sure: self.sure && next.sure, ..self }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plan {
+    /// Tap tick of each attacker, first tap = 0.
+    pub taps: Vec<u32>,
+    pub hits: usize,
+    /// Longest chain (as the game counts it: the first hit is 0), hits on the tick of the last.
+    pub chain: i32,
+    pub sparks: usize,
+    /// Average damage multiplier of each attacker, weighted by hit share, and the highest one.
+    pub mults: Vec<f32>,
+    pub peak: f32,
+}
+
+/// Play the hits with the given tap ticks. `taps` in the result stays empty.
+fn play(attacks: &[Attack], taps: &[i32]) -> Plan {
+    let mut all: Vec<(i32, i32, usize, &Hit)> = Vec::new();
+    for (u, (a, t)) in attacks.iter().zip(taps).enumerate() {
+        all.extend(a.hits.iter().map(|h| (t + a.lead + h.tick, t + a.lead + h.cast, u, h)));
+    }
+    all.sort_by_key(|h| (h.0, h.1, h.2));
+    let (mut chain, mut per, mut last): (i32, i32, Option<(i32, usize, u8)>) = (0, 0, None);
+    let mut p = Plan { taps: vec![], hits: all.len(), chain: 0, sparks: 0, mults: vec![], peak: 1.0 };
+    let mut sums = vec![(0.0, 0.0); attacks.len()];
+    for (tick, _, u, h) in all {
+        match last {
+            Some((t, by, elems)) if (by != u || attacks[u].tag > 0) && tick - t <= WINDOW => {
+                let n = attacks[u].tag.max(1);
+                chain += n;
+                per += 10 * n + 20 * (elems & h.elems).count_ones() as i32 + 30 * i32::from(tick == t);
+                p.sparks += usize::from(tick == t);
+            }
+            _ => (chain, per) = (0, 0),
+        }
+        last = Some((tick, u, h.elems));
+        let mult = 1.0 + per.min(CAP) as f32 / 100.0;
+        p.chain = p.chain.max(chain);
+        p.peak = p.peak.max(mult);
+        sums[u].0 += mult * h.share as f32;
+        sums[u].1 += h.share as f32;
+    }
+    p.mults = sums.iter().map(|(m, s)| m / s.max(1.0)).collect();
+    p
+}
+
+/// Best tap times for the attackers at battle speed 1-3. A tap can arrive one frame early or
+/// late, so a time counts with its neighbours.
+pub fn plan(attacks: &[Attack], speed: u32) -> Plan {
+    let speed = speed.clamp(1, 3) as i32;
+    let mut taps: Vec<i32> = Vec::new();
+    let gain = |taps: &[i32]| play(&attacks[..taps.len()], taps).mults.iter().sum::<f32>();
+    for round in 0..3 {
+        for u in 0..attacks.len() {
+            if round == 0 {
+                taps.push(0);
+            }
+            if u == 0 {
+                continue;
+            }
+            let end = |a: &Attack| a.lead + a.hits.iter().map(|h| h.tick).max().unwrap_or(0);
+            let reach = attacks.iter().map(end).max().unwrap_or(0) / speed;
+            let at = |t: i32| {
+                let mut v = taps.clone();
+                v[u] = t * speed;
+                gain(&v)
+            };
+            let g: Vec<f32> = (-reach - 1..=reach + 1).map(at).collect();
+            let score = |i: usize| g[i - 1] + 2.0 * g[i] + g[i + 1];
+            // On a tie the earlier tap wins, so that the turn stays short.
+            let best = (1..g.len() - 1).min_by(|&a, &b| score(b).total_cmp(&score(a)).then((a as i32 - reach - 1).abs().cmp(&(b as i32 - reach - 1).abs())));
+            taps[u] = (best.unwrap_or(1) as i32 - reach - 1) * speed;
+        }
+    }
+    let first = taps.iter().copied().min().unwrap_or(0);
+    let mut p = play(attacks, &taps);
+    p.taps = taps.iter().map(|t| (t - first) as u32).collect();
+    p
+}
+
+impl std::fmt::Display for Plan {
+    /// `x @0 @0: 18 hits chain 17 spark 9 x3.27 x3.43 peak x4.00`
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "x")?;
+        self.taps.iter().try_for_each(|t| write!(f, " @{t}"))?;
+        write!(f, ": {} hits chain {} spark {}", self.hits, self.chain, self.sparks)?;
+        self.mults.iter().try_for_each(|m| write!(f, " x{m:.2}"))?;
+        write!(f, " peak x{:.2}", self.peak)
+    }
+}
+
+/// `chain A / B xN / ...`: the best tap frames for `x`, for abilities, magic, limit bursts, or
+/// units (their normal attack) by name or id; "xN" = cast N times in a row.
+pub fn command(q: &str, speed: u32) -> String {
+    let (mut attacks, mut names) = (Vec::new(), Vec::new());
+    for part in q.split('/').map(str::trim) {
+        let (name, n) = part.rsplit_once(" x").and_then(|(a, n)| Some((a, n.parse::<usize>().ok()?))).unwrap_or((part, 1));
+        let Some((label, one)) = data::attack(name, attack) else { return format!("!no attack named '{name}'\n") };
+        names.push(if one.sure { label } else { format!("~{label}") });
+        attacks.push((1..n.clamp(1, 6)).fold(one.clone(), |a, _| a.then(&one)));
+    }
+    if !(2..=6).contains(&attacks.len()) {
+        return "!chain: 2 to 6 attacks expected, for example chain bolting strike / 100000202\n".into();
+    }
+    format!("{}\n{}\n", names.join(" / "), plan(&attacks, speed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOLTING: &str = r#"{"Ga5V42LZ":"1","Af2Pc0Jz":"4","PI18xnkD":"0@0","2kq0BpnD":"21@24","Jn6BbR2P":"0,0,0,0,0,0,0,0","a9DvZ70c":"42:7:2:2-48:7:2:2-54:7:2:2-60:7:2:2-66:7:2:2-72:7:2:2-78:7:2:2-84:7:2:2-90:44:2:2@42:100:2:2"}"#;
+    const EQUITY: &str = r#"{"Ga5V42LZ":"2","Af2Pc0Jz":"4","PI18xnkD":"0","2kq0BpnD":"21","Jn6BbR2P":"0,0,0,0,0,0,0,0","a9DvZ70c":"70:10:2:2-76:10:2:2-82:10:2:2-88:10:2:2-94:10:2:2-100:10:2:2-106:10:2:2-112:30:2:2"}"#;
+
+    /// Row with one damage effect.
+    fn row(mv: &str, start: &str, elems: &str, frames: &str) -> String {
+        format!(r#"{{"Af2Pc0Jz":"{mv}","PI18xnkD":"{start}","2kq0BpnD":"1","Jn6BbR2P":"{elems}","a9DvZ70c":"{frames}"}}"#)
+    }
+
+    fn get(row: &str) -> Attack {
+        attack(row).unwrap()
+    }
+
+    #[test]
+    fn decodes_damage_frames_only() {
+        let a = get(BOLTING);
+        assert_eq!(a.hits.iter().map(|h| h.tick).collect::<Vec<_>>(), [42, 48, 54, 60, 66, 72, 78, 84, 90]);
+        assert_eq!(a.hits[8].share, 44);
+        assert!(a.sure);
+        // Frame 0 lands on tick 1; an effect with start frame 40 runs on tick 39.
+        assert_eq!(get(&row("4", "40", "0,1,0,0,0,0,0,0", "0:50:2:2-5:50:2:2")).hits.iter().map(|h| (h.tick, h.elems)).collect::<Vec<_>>(), [(40, 2), (44, 2)]);
+        assert_eq!(attack(r#"{"2kq0BpnD":"24","a9DvZ70c":"42:100:2:2"}"#), None);
+        assert!(!attack(r#"{"PR2HIc71":"100000102","Af2Pc0Jz":"1","2kq0BpnD":"1","a9DvZ70c":"3:20:3:2-59:80:3:2"}"#).unwrap().sure);
+        // Normal attack of a unit: its row also names the limit burst.
+        assert!(attack(r#"{"3HriTp6B":"100000102","PR2HIc71":"100000102","rtw4F6hn":"1","a9DvZ70c":"15:60:3:2-36:40:3:2"}"#).unwrap().sure);
+    }
+
+    #[test]
+    fn chain_rules() {
+        let hit = |f: &str| get(&row("4", "0", "1,0,0,0,0,0,0,0", f));
+        // Hits at 10, 30 (20 later: chains, fire on fire), 51 (21 later: broken).
+        let p = play(&[hit("10:50:2:2-51:50:2:2"), hit("30:100:2:2")], &[0, 0]);
+        assert_eq!((p.chain, p.mults, p.sparks), (1, vec![1.0, 1.3], 0));
+        // Same tick: 10 + 20 element + 30 spark.
+        assert_eq!(play(&[hit("10:100:2:2"), hit("10:100:2:2")], &[0, 0]).mults, [1.0, 1.6]);
+        // Two hits of one unit in a row restart the chain.
+        let p = play(&[hit("10:100:2:2"), hit("12:50:2:2-14:50:2:2")], &[0, 0]);
+        assert_eq!(p.mults, [1.0, 1.15]);
+        // Cap 300%: hit 11 on, 30% each.
+        let many = (0..20).map(|i| format!("{}:5:2:2", 10 + 4 * i)).collect::<Vec<_>>().join("-");
+        assert_eq!(play(&[hit(&many), hit(&many)], &[0, 2]).peak, 4.0);
+    }
+
+    #[test]
+    fn tag_team_chains_alone() {
+        let a = get(r#"{"Af2Pc0Jz":"4","PI18xnkD":"0@0","2kq0BpnD":"165@15","Ha9G5sCS":"238676,1,1,1,1,1@0,0,0,0,0,5800,0","a9DvZ70c":"82:100:2:2@12:50:2:2-21:50:2:2"}"#);
+        assert_eq!(play(&[a], &[0]).mults, [1.05]);
+    }
+
+    #[test]
+    fn same_family_taps_together_and_sparks() {
+        let p = plan(&[get(BOLTING), get(BOLTING)], 1);
+        assert_eq!((p.taps, p.hits, p.chain, p.sparks), (vec![0, 0], 18, 17, 9));
+    }
+
+    #[test]
+    fn walking_unit_is_tapped_11_ticks_earlier() {
+        let walk = BOLTING.replace(r#""Af2Pc0Jz":"4""#, r#""Af2Pc0Jz":"1""#);
+        assert_eq!(plan(&[get(BOLTING), get(&walk)], 1).taps, [11, 0]);
+    }
+
+    #[test]
+    fn unequal_families_line_up() {
+        // The first hits are 28 ticks apart and both have a 6 tick rhythm.
+        let p = plan(&[get(BOLTING), get(EQUITY)], 1);
+        assert_eq!((p.taps, p.hits), (vec![22, 0], 17));
+        assert_eq!((p.chain, p.sparks), (16, 8));
+    }
+
+    #[test]
+    fn second_cast_starts_53_ticks_later() {
+        let a = get(BOLTING);
+        let two = a.clone().then(&a);
+        assert_eq!((two.hits[9].tick, two.hits[17].tick), (95, 143));
+        let p = plan(&[two.clone(), two], 1);
+        assert_eq!((p.taps, p.chain), (vec![0, 0], 35));
+    }
+}
