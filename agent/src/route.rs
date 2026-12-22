@@ -2,7 +2,7 @@
 //! vortex) and the way there: `to NAME` taps, scrolls and goes back until it is reached.
 
 use crate::data::{cached_name, elements, field, fit, members, package_dir, part, top, Db};
-use crate::summon::rule_text;
+use crate::summon::{self, rule_text};
 use crate::{class, game_base, p, rd, scan, scene, touch, El, Kind, View};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -241,8 +241,13 @@ fn place(tiles: &[(i32, i32, &'static str, Vec<i32>)], e: &El) -> Option<(&'stat
     tiles.iter().find_map(|(first, step, kind, ids)| Some((*kind, *ids.get(usize::try_from(tag.checked_sub(*first)?).ok()? / *step as usize)?)))
 }
 
-/// Give the vortex's tiles, which are only pictures, their names as captions.
+/// Give the tiles that are only pictures their names as captions: the vortex's events and the
+/// summon banners.
 pub fn caption(els: &mut Vec<El>) {
+    if &*class(scene()) == "13GachaTopScene" {
+        let banners = banners();
+        return write_captions(els, |e| Some(banners.iter().find(|b| b.0 == e.node)?.1.clone()));
+    }
     let tiles = tiles();
     let Some((.., kind, ids)) = tiles.first().filter(|t| t.2 != "quest" && class(scene()).contains("Gate")) else { return };
     let labels = folders(&Db::new(package_dir()), |f| f.labels(kind, ids));
@@ -251,10 +256,31 @@ pub fn caption(els: &mut Vec<El>) {
         let (_, id) = place(&tiles, e)?;
         labels[ids.iter().position(|i| *i == id)?].clone().or_else(|| cached_name(&format!("{prefix}{id}")))
     };
-    // Right after its tile, so that a window over the tile hides both.
+    write_captions(els, name);
+}
+
+/// "ID name" of each summon banner on the open tab, by its button.
+fn banners() -> Vec<(u64, String)> {
+    let list = p(p(scene() + 0x5e0) + 0x30); // ActiveGachaData[]: +0x28 GachaMst (id +0x30), +0x40 its button
+    let db = Db::new(package_dir());
+    let one = |i: u64| {
+        let data = p(p(list + 0x10) + 8 * i);
+        let button = Some(p(data + 0x40)).filter(|b| *b != 0)?;
+        let id: i32 = rd(p(data + 0x28) + 0x30)?;
+        Some((button, format!("{id} {}", summon::name(&db, &id.to_string())?)))
+    };
+    (0..p(list).min(2000)).filter_map(one).collect()
+}
+
+fn write_captions(els: &mut Vec<El>, name: impl Fn(&El) -> Option<String>) {
+    // In place of its picture (which may come later than its button), so that a window over the
+    // tile hides both.
     for i in (0..els.len()).rev() {
         if let Some(s) = name(&els[i]) {
-            els.insert(i + 1, El { k: Kind::Text, r: els[i].r, s, node: els[i].node });
+            let r = els[i].r;
+            let picture = els.iter().rposition(|e| e.r.iter().zip(&r).all(|(a, b)| (a - b).abs() < 8.0)).unwrap_or(i);
+            let caption = El { k: Kind::Text, r, s, node: els[i].node };
+            if els[picture].s.starts_with('[') { els[picture] = caption } else { els.insert(picture + 1, caption) }
         }
     }
 }
@@ -416,6 +442,14 @@ fn reach(jni: &mut Option<touch::Jni>, kind: &str, id: i32) -> Option<(f32, f32)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_caption_takes_the_place_of_the_picture() {
+        let el = |k, s: &str| El { k, r: [0.0, 400.0, 900.0, 700.0], s: s.into(), node: 5 };
+        let mut els = vec![el(Kind::Touch, ""), el(Kind::Cover, ""), el(Kind::Img, "[event_1]")];
+        write_captions(&mut els, |e| (e.k == Kind::Touch).then(|| "1 Raid Summon".into()));
+        assert_eq!(els.iter().map(|e| e.s.as_str()).collect::<Vec<_>>(), ["", "", "1 Raid Summon"]);
+    }
 
     #[test]
     fn pictures_of_home_name_their_tile_in_every_season() {

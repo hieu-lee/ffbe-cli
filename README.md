@@ -103,6 +103,10 @@ Gear: `ffbe t unit t Rain t equip t "lhand Empty" t "Leather Shield"` puts on on
 tells which. The esper slot is under the unit on the `UnitTop` screen (`no esper`). `ffbe to craft t
 createequip` lists what can be forged, one recipe per line.
 
+Summons: `i UNIT /banner` lists the banners that feature a unit, and `i banner ID` its prices,
+rates and season. The summon screen lists banners as `ID name`; choose the season in the `▼` menu
+first: `ffbe t gacha t ▼ t "Season 4" t "Blood Dancer Ellesperis Featured"`.
+
 Travel: `ffbe to earth shrine`, `ffbe to "Dalnakya Cavern - Exit"` or `ffbe to raids` (a folder
 of vortex events) finds the place on the maps, goes back or Home when it is elsewhere, scrolls,
 and changes vortex tabs. Story places win over their copies in the vortex. `!X is not open (way:

@@ -78,9 +78,13 @@ fn closed(b: &str) -> String {
 }
 
 fn index(db: &Db) -> Vec<Banner> {
+    with_index(db, |v| v.to_vec())
+}
+
+fn with_index<T>(db: &Db, f: impl FnOnce(&[Banner]) -> T) -> T {
     let mut guard = INDEX.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, v)) = guard.as_ref().filter(|x| x.0 == db.root) {
-        return v.clone();
+        return f(v);
     }
     let text = rule_text(db, "summon/index.json");
     let v: Vec<Banner> = elements(&text, "banners").into_iter().filter_map(|b| {
@@ -93,8 +97,14 @@ fn index(db: &Db) -> Vec<Banner> {
             price, closed: closed(b),
         })
     }).collect();
-    *guard = Some((db.root.clone(), v.clone()));
-    v
+    let t = f(&v);
+    *guard = Some((db.root.clone(), v));
+    t
+}
+
+/// Name of a banner.
+pub fn name(db: &Db, id: &str) -> Option<String> {
+    with_index(db, |v| Some(v.iter().find(|b| b.id == id)?.name.clone()))
 }
 
 /// (id, name) of every banner.

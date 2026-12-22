@@ -149,9 +149,9 @@ fn class(o: u64) -> std::sync::Arc<str> {
 /// empty party slots. (Large mission stars repeat the plate's "+clear".)
 fn decor(n: &str) -> bool {
     const STARTS: [&str; 3] = ["battle_unit_", "battle_bg_", "common_tabNavi"];
-    const ENDS: [&str; 20] = [
+    const ENDS: [&str; 21] = [
         "gradation", "DecoFrame", "frame_bottom", "_separate", "exp_gauge", "status_up_mini", "_bg_black", "tab_bg", "effect_tab_on", "spotLight", "unit_icon_on", "statusbg", "missionstar", "missionstar_frame",
-        "missionstar_silver", "backing_text", "unit_exp", "unit_limit_exp", "unit_magic_lv", "num_slider_bg",
+        "missionstar_silver", "backing_text", "unit_exp", "unit_limit_exp", "unit_magic_lv", "num_slider_bg", "drop_bonus",
     ];
     STARTS.iter().any(|d| n.starts_with(d)) || ENDS.iter().any(|d| n.ends_with(d))
 }
@@ -194,7 +194,7 @@ fn classify(n: &str) -> (Kind, String) {
     if n.contains("missionstar") && n.contains("mini") {
         return (Kind::Cap, if n.contains("frame") { "☆" } else { "★" }.into());
     }
-    const WORDS: [(&str, &str); 18] = [("moogleking_icon1", "exchange"), ("summon_nothing", "no esper"), ("quest_new", "NEW"), ("middlebutton_label_on", "ON"), ("middlebutton_label_off", "OFF"), ("minibutton_label_on", "ON"), ("minibutton_label_off", "OFF"), ("home_VC_default", "vision card"), ("mypage_icon_pq1", "panel quests"), ("mypage_icon_emblempass1", "adventurer rewards"), ("rule_icon1", "how to play"), ("unit_magic_-", "-"), ("quest_rankbonus", "till rank"), ("quest_stamina", "energy"), ("quest_wave", "battles"), ("quest_level", "difficulty"), ("text_mp", "mp"), ("unit_lvup_info", "next")];
+    const WORDS: [(&str, &str); 19] = [("moogleking_icon1", "exchange"), ("unit_charastand_common_small", "empty slot"), ("summon_nothing", "no esper"), ("quest_new", "NEW"), ("middlebutton_label_on", "ON"), ("middlebutton_label_off", "OFF"), ("minibutton_label_on", "ON"), ("minibutton_label_off", "OFF"), ("home_VC_default", "vision card"), ("mypage_icon_pq1", "panel quests"), ("mypage_icon_emblempass1", "adventurer rewards"), ("rule_icon1", "how to play"), ("unit_magic_-", "-"), ("quest_rankbonus", "till rank"), ("quest_stamina", "energy"), ("quest_wave", "battles"), ("quest_level", "difficulty"), ("text_mp", "mp"), ("unit_lvup_info", "next")];
     // The equipment types a unit can use read as one row of words.
     if let Some(t) = n.strip_prefix("equip_category_") {
         return (Kind::Text, t.into());
@@ -1101,6 +1101,14 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>, all: bool) -> String {
             buttons[i].labels.clear();
         }
     }
+    // Another frame is tapped on what it says, which may be far from its middle.
+    for b in &mut buttons[panels..] {
+        if let (None, [first, rest @ ..]) = (b.tap, &b.labels[..]) {
+            let mut r = first.r;
+            rest.iter().for_each(|l| union(&mut r, &l.r));
+            b.tap = Some(center(&r));
+        }
+    }
     // Unlabeled buttons: keep enabled ones not overlapping a labeled button, shown as "?".
     // Empty panels are just decoration.
     // A button named only by an image yields to a texted panel over it (skill cells).
@@ -1151,12 +1159,13 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>, all: bool) -> String {
         }
     }
     let plain = |row: &Item| row.labels.iter().all(|e| e.k == Kind::Img && !e.s.starts_with('['));
-    // Wrapped text: lines starting at the same x, one under the other, form one paragraph.
+    // Wrapped text: lines starting at the same x, one under the other, form one paragraph; after
+    // a short line comes no other (a menu's choices).
     let mut para: Vec<Item> = Vec::new();
     for (row, _) in rows.into_iter().filter(|r| r.1 || !plain(&r.0)) {
         let text = row.labels.iter().all(|e| e.k == Kind::Text);
         let follows = |p: &&mut Item| {
-            text && p.labels.iter().all(|e| e.k == Kind::Text) && (row.r[0] - p.r[0]).abs() < 8.0 && row.r[1] - p.r[3] < 0.6 * (row.r[3] - row.r[1]) && row.r[1] >= p.r[1]
+            text && p.labels.last().is_some_and(|l| l.r[2] - p.r[0] > 0.3 * w) && p.labels.iter().all(|e| e.k == Kind::Text) && (row.r[0] - p.r[0]).abs() < 8.0 && row.r[1] - p.r[3] < 0.6 * (row.r[3] - row.r[1]) && row.r[1] >= p.r[1]
         };
         match para.iter_mut().rev().take(4).find(follows) {
             Some(p) => {
@@ -1649,6 +1658,20 @@ mod tests {
         assert_eq!(state("button_middle_long_on"), " +selected");
         assert_eq!(state("button_middle_long"), "");
         assert_eq!(classify("middlebutton_label_off").1, "OFF");
+    }
+
+    #[test]
+    fn a_text_in_a_wide_frame_is_tapped_on_itself() {
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let els = vec![el(Kind::Img, [2.0, 250.0, 900.0, 340.0], "title"), el(Kind::Text, [632.0, 289.0, 757.0, 324.0], "Season 4")];
+        assert_eq!(format("13GachaTopScene", 900.0, 1600.0, els, false), "GachaTopScene 900 1600\n0 694 306 Season 4\n");
+    }
+
+    #[test]
+    fn choices_stay_apart_and_wrapped_lines_join() {
+        let el = |y: f32, right: f32, s: &str| El { k: Kind::Text, r: [100.0, y, right, y + 30.0], s: s.into(), node: 0 };
+        let els = vec![el(500.0, 260.0, "Season 1"), el(535.0, 260.0, "Season 2"), el(900.0, 700.0, "A peaceful town"), el(935.0, 200.0, "by the sea.")];
+        assert_eq!(format("9TestScene", 900.0, 1600.0, els, false), "TestScene 900 1600\n0 180 515 Season 1\n1 180 550 Season 2\n2 400 932 A peaceful town by the sea.\n");
     }
 
     #[test]
