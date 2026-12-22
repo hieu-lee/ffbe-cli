@@ -40,9 +40,9 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               unit's normal attack; x2 = cast twice), with hits and damage multipliers
  map [R]      exploration map around you, radius R tiles (default 10; no screen, last)
  mv u3 r5 .. walk tiles on a map: up/down/left/right N (stops early at walls)
- go X,Y|NAME  walk to a map tile, or to the nearest thing named so (item shop, chest, npc); a blocked target (NPC, object):
+ go X,Y|NAME  walk to a map tile, or to the nearest thing named so (item shop, chest, harvest, goal, npc); a blocked target (NPC, object):
               stop next to it (else within 2 tiles) and tap it to talk/open; avoids
-              exits/spots that are not the target (use mv to cross one)
+              exits/goals/spots that are not the target (use mv to cross one)
  raw          debug node dump         pull DEV LOCAL  copy a game data file out
 T = id from the last printed screen | x,y | label text (case-insensitive; exact, then
     prefix, then substring), looked up on the live screen after earlier steps settle

@@ -523,10 +523,12 @@ impl Ctx {
             }
             if let Some((k, s, mut r)) = self.element(n, &info, r) {
                 // A list row partly scrolled out of view is tapped on its visible part, if
-                // that is big enough to show what the row is.
+                // that is big enough to show what the row is; the cell of a skill has its name
+                // at the top.
                 if matches!(k, Kind::Touch | Kind::Off) || s.starts_with("button_") {
                     let v = overlap(&r, &clip);
-                    if v[2] - v[0] > 0.4 * (r[2] - r[0]) && v[3] - v[1] > 0.4 * (r[3] - r[1]) {
+                    let part = if s.starts_with("button_") { 0.2 } else { 0.4 };
+                    if v[2] - v[0] > 0.4 * (r[2] - r[0]) && v[3] - v[1] > part * (r[3] - r[1]) {
                         r = v;
                     }
                 }
@@ -858,6 +860,16 @@ fn battle(els: &mut Vec<El>, foes: Vec<Foe>, field: bool, mid: f32) {
         })
         .collect();
     els.retain(|e| !drop.contains(&e.node) || e.k != Kind::Text);
+    // The value of a buff belongs to the sentence on its row: "Boosts ATK. 250%".
+    for i in (0..els.len()).filter(|&i| !field && pct(&els[i])).collect::<Vec<_>>() {
+        let (x, y) = (els[i].r[0], center(&els[i].r).1);
+        let says = |e: &El| e.k == Kind::Text && e.s.ends_with('.') && e.r[2] < x && (e.r[1]..e.r[3]).contains(&y);
+        if let Some(j) = els.iter().position(says) {
+            let value = std::mem::take(&mut els[i].s);
+            els[j].s = format!("{} {value}", els[j].s);
+        }
+    }
+    els.retain(|e| !(e.s.is_empty() && e.k == Kind::Text));
     // Not "Fire Resistance", which would come before the skill "Fire" as a name to tap; only with
     // a value in its row, as a skill may have such a name too.
     let values: Vec<[f32; 4]> = els.iter().filter(|e| pct(e)).map(|e| e.r).collect();
@@ -1466,6 +1478,10 @@ fn tile_points(m: &map::Map, tiles: &[(i32, i32)]) -> Vec<Option<(f32, f32)>> {
 /// covers the map) and a line with the player's tile and nearby events.
 fn with_info(mut s: String) -> String {
     if !s.starts_with("MapScene") {
+        // What comes before or after the visit of a map, not its menus and fights.
+        if ["Result", "Dungeon", "Area", "Gate", "Home", "SupportSelect", "ReadyForMission"].iter().any(|b| s.starts_with(b)) {
+            map::leave();
+        }
         return s;
     }
     let Some(mut m) = map::read(false) else { return s };
@@ -1753,6 +1769,7 @@ mod tests {
             el(Kind::Text, [290.0, 200.0, 320.0, 228.0], "0%", 4),
             el(Kind::Text, [68.0, 250.0, 182.0, 278.0], "Ice Resistance", 5),
             el(Kind::Text, [290.0, 250.0, 320.0, 278.0], "-50%", 6),
+            el(Kind::Text, [437.0, 402.0, 524.0, 426.0], "Boosts ATK.", 25),
             el(Kind::Text, [600.0, 400.0, 640.0, 428.0], "250%", 9),
             el(Kind::Off, [0.0, 900.0, 165.0, 1000.0], "", 14),
             el(Kind::Touch, [2.0, 900.0, 452.0, 1063.0], "", 24), // a unit's panel behind the list
@@ -1769,7 +1786,7 @@ mod tests {
             el(Kind::Touch, [663.0, 1316.0, 900.0, 1526.0], "", 19),
         ];
         battle(&mut menu, foes(), false, 450.0);
-        assert_eq!(format("1BattleAbilityMenuScene", 900.0, 1600.0, menu, false), "BattleAbilityMenuScene 900 1600\n0 198 72 Ochu 340/850 sleep 2t\n1 553 73 Ochu\n2 194 264 res Ice -50%\n3 620 414 250%\n4 788 738 mp 240\n5 206 953 Crush Resistance LB, abilities, and magic for ... mp 40\n6 781 1421 list_return\n");
+        assert_eq!(format("1BattleAbilityMenuScene", 900.0, 1600.0, menu, false), "BattleAbilityMenuScene 900 1600\n0 198 72 Ochu 340/850 sleep 2t\n1 553 73 Ochu\n2 194 264 res Ice -50%\n3 480 414 Boosts ATK. 250%\n4 788 738 mp 240\n5 206 953 Crush Resistance LB, abilities, and magic for ... mp 40\n6 781 1421 list_return\n");
     }
 
     #[test]
@@ -1789,6 +1806,18 @@ mod tests {
         };
         assert_eq!(format("1DungeonScene", 900.0, 1600.0, els(), false), "DungeonScene 900 1600\n0 450 520 Latius ★1/2 level 2\n");
         assert!(format("1HomeScene", 900.0, 1600.0, els(), false).contains("RANK 5"));
+    }
+
+    #[test]
+    fn a_visit_of_a_map_goes_on_in_its_menus_and_fights() {
+        let used = || map::USED.lock().unwrap().len();
+        map::USED.lock().unwrap().push((7, (1, 0)));
+        for s in ["MapMenuScene 9 9\n", "UnitDetailScene 9 9\n", "EncountBattleScene 9 9\n"] {
+            with_info(s.into());
+        }
+        assert_eq!(used(), 1);
+        with_info("DungeonScene 9 9\n".into());
+        assert_eq!(used(), 0);
     }
 
     #[test]

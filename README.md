@@ -54,9 +54,9 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               provoke, dragon, fire ..; a wrong STAT lists all names); takes the rest of the line
  map [R]      exploration map around you, radius R tiles (default 10; no screen, last)
  mv u3 r5 ..  walk tiles on a map: up/down/left/right N (stops early at walls)
- go X,Y|NAME  walk to a map tile, or to the nearest thing named so (item shop, chest, npc); a blocked target (NPC, object):
+ go X,Y|NAME  walk to a map tile, or to the nearest thing named so (item shop, chest, harvest, goal, npc); a blocked target (NPC, object):
               stop next to it (else within 2 tiles) and tap it to talk/open; avoids
-              exits/spots that are not the target (use mv to cross one)
+              exits/goals/spots that are not the target (use mv to cross one)
  start        launch the game, or unstick a hung one (screen off/on; relaunch if windowed)
  raw          debug node dump
  pull DEV LOCAL  copy a file from the game's /data/data/ directory out (to refresh tables)
@@ -175,8 +175,10 @@ ellesperis`, `ffbe i life orb /drop`.
 Exploration (towns, dungeons): on a map screen the last line reads like
 `map 83x87 at 10,45: npc 14,41; item shop 33,7; obj 7,47`, which gives your tile, everything that
 the minimap names (shops, inn, chests, stairs, quests), and the nearest other events, unless they
-are already items (see below). A `locked chest` needs a key. `ffbe map` draws the area as ASCII,
-with `@` for you, `#` blocked, `.` walkable, `n` NPC, `x` exit, `o` object, `c` chest, `t` stairs, and `s` spot.
+are already items (see below). A `locked chest` needs a key, a `harvest` point gives materials, and
+the `goal` ends the exploration. `ffbe map` draws the area as ASCII,
+with `@` for you, `#` blocked, `.` walkable (also hidden paths), and a letter for each event (its first line explains
+them).
 Plan a route, then send it in one call: `ffbe mv u3 r5 d2`, or `ffbe go 5,22` or
 `ffbe go item shop` for the shortest path. Walking into an exit
 changes the map. Events on screen are also items (`7 npc 4,23`): when standing next to

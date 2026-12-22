@@ -25,7 +25,7 @@ pub struct Map {
 
 /// Something on the map: a person, a door, a shop ..
 pub struct Event {
-    /// "npc", "obj", "exit", "spot", "chest" or "stairs".
+    /// "npc", "chest", "goal" .. (see `kind`).
     kind: &'static str,
     /// A name that tells more: what the minimap's sign beside it says ("item shop", "side quest"),
     /// or "locked chest".
@@ -61,14 +61,17 @@ pub fn runs(from: (i32, i32), path: &[(i32, i32)]) -> Vec<String> {
     runs.into_iter().map(|(d, n)| format!("{d}{n}")).collect()
 }
 
-/// Event type -> what the player sees; story triggers and hidden scripts are skipped.
+/// Event type (F_MAP_OBJECT_MST) -> what it is to the player; story triggers and hidden scripts
+/// are skipped, and so are hidden paths (16): the collision grid shows them.
 fn kind(t: i32) -> Option<&'static str> {
     match t {
         0 => Some("obj"),
         1 => Some("npc"),
         2 => Some("chest"),
         3 => Some("stairs"),
+        14 => Some("harvest"),
         15 => Some("exit"),
+        19 => Some("goal"),
         30 => Some("spot"),
         _ => None,
     }
@@ -119,7 +122,26 @@ pub fn read(grid: bool) -> Option<Map> {
         signs.extend(sign(t).map(|what| (what, at)));
     }
     name(&mut events, &signs);
-    Some(Map { id: data, w, h, blocked, player: (pos[0] as i32, pos[1] as i32), moving: rd::<u8>(pl + 0x3c).is_some_and(|b| b & 2 != 0), events, emptied })
+    let player = (pos[0] as i32, pos[1] as i32);
+    harvest(&mut USED.lock().unwrap_or_else(|e| e.into_inner()), data, player, &mut events);
+    Some(Map { id: data, w, h, blocked, player, moving: rd::<u8>(pl + 0x3c).is_some_and(|b| b & 2 != 0), events, emptied })
+}
+
+/// Harvested points stay in the map's data. The player harvests by stepping on one, so those
+/// where the player was seen on this visit are left out: (map, tile).
+pub static USED: std::sync::Mutex<Used> = std::sync::Mutex::new(Vec::new());
+type Used = Vec<(u64, (i32, i32))>;
+
+/// The visit is over: the next one may get its data at the same address.
+pub fn leave() {
+    USED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+fn harvest(used: &mut Used, map: u64, player: (i32, i32), events: &mut Vec<Event>) {
+    if events.iter().any(|e| e.kind == "harvest" && e.at == player) && !used.contains(&(map, player)) {
+        used.push((map, player));
+    }
+    events.retain(|e| e.kind != "harvest" || !used.contains(&(map, e.at)));
 }
 
 /// A sign names the door or person next to it.
@@ -162,10 +184,10 @@ impl Map {
     fn wall(&self, x: i32, y: i32) -> bool {
         x < 0 || y < 0 || x >= self.w || y >= self.h || self.emptied.contains(&(x, y)) || self.blocked.get((y * self.w + x) as usize).copied().unwrap_or(true)
     }
-    /// Walkable on the way: not a wall, not a blocking event, and not an exit or spot
+    /// Walkable on the way: not a wall, not a blocking event, and not an exit, goal or spot
     /// (stepping on those starts something).
     fn free(&self, x: i32, y: i32) -> bool {
-        !self.wall(x, y) && !self.events.iter().any(|e| e.at == (x, y) && (e.solid || matches!(e.kind, "exit" | "spot")))
+        !self.wall(x, y) && !self.events.iter().any(|e| e.at == (x, y) && (e.solid || matches!(e.kind, "exit" | "goal" | "spot")))
     }
 
     pub fn chest(&self, at: (i32, i32)) -> bool {
@@ -179,7 +201,7 @@ impl Map {
         ev.sort_by_key(|e| (e.at.0 - px).abs() + (e.at.1 - py).abs());
         let mut plain = 0;
         ev.retain(|e| {
-            let named = e.what.is_some() || matches!(e.kind, "chest" | "stairs");
+            let named = e.what.is_some() || matches!(e.kind, "chest" | "stairs" | "harvest" | "goal");
             plain += i32::from(!named);
             named || plain <= 8
         });
@@ -190,28 +212,36 @@ impl Map {
         format!("map {}x{} at {px},{py}: {}", self.w, self.h, near.join("; "))
     }
 
-    /// ASCII window around the player: '@' you, '#' blocked, '.' walkable, letters events.
+    /// ASCII window around the player: '@' you, '#' blocked, '.' walkable, letters events (the
+    /// first line explains those that show).
     pub fn ascii(&self, r: i32) -> String {
         let (px, py) = self.player;
         let (x0, x1, y0, y1) = ((px - r).max(0), (px + r).min(self.w - 1), (py - r).max(0), (py + r).min(self.h - 1));
-        let mut o = format!("map {}x{} rows {y0}..{y1} cols {x0}..{x1} (@ you, n npc, x exit, o obj, s spot, c chest, t stairs)\n", self.w, self.h);
+        let (mut tiles, mut legend) = (String::new(), vec!["@ you".to_string()]);
         for y in y0..=y1 {
             for x in x0..=x1 {
-                let ev = self.events.iter().find(|e| e.at == (x, y)).map(|e| if e.kind == "stairs" { 't' } else { e.kind.chars().next().unwrap_or('?') });
-                let c = if (x, y) == (px, py) {
+                tiles.push(if (x, y) == (px, py) {
                     '@'
-                } else if let Some(c) = ev {
-                    if c == 'e' { 'x' } else { c }
+                } else if let Some(e) = self.events.iter().find(|e| e.at == (x, y)) {
+                    let c = match e.kind {
+                        "exit" => 'x',
+                        "stairs" => 't',
+                        kind => kind.chars().next().unwrap_or('?'),
+                    };
+                    let what = format!("{c} {}", e.kind);
+                    if !legend.contains(&what) {
+                        legend.push(what);
+                    }
+                    c
                 } else if self.wall(x, y) {
                     '#'
                 } else {
                     '.'
-                };
-                o.push(c);
+                });
             }
-            o.push('\n');
+            tiles.push('\n');
         }
-        o
+        format!("map {}x{} rows {y0}..{y1} cols {x0}..{x1} ({})\n{tiles}", self.w, self.h, legend.join(", "))
     }
 
     /// The event with a name like this that is the shortest walk away; the exact name wins, and
@@ -292,12 +322,26 @@ mod tests {
     }
 
     #[test]
+    fn a_harvested_point_is_gone_on_its_map() {
+        let mut used = Vec::new();
+        let mut left = |id: u64, player| {
+            let mut m = map(&["....."], player, vec![("harvest", 1, 0, false), ("harvest", 4, 0, false)]);
+            harvest(&mut used, id, player, &mut m.events);
+            m.events.iter().map(|e| e.at.0).collect::<Vec<_>>()
+        };
+        assert_eq!([left(7, (0, 0)), left(7, (1, 0)), left(7, (2, 0)), left(7, (4, 0))], [vec![1, 4], vec![4], vec![4], vec![]]);
+        assert_eq!([left(8, (2, 0)), left(7, (2, 0))], [vec![1, 4], vec![]], "another area, and back");
+    }
+
+    #[test]
     fn routes_avoid_exits_that_are_not_the_target() {
-        let m = map(&["...", "...", "..."], (0, 1), vec![("exit", 1, 1, false)]);
-        let p = m.path((2, 1)).unwrap();
-        assert_eq!(p.len(), 4);
-        assert!(!p.contains(&(1, 1)));
-        assert_eq!(m.path((1, 1)), Some(vec![(1, 1)]), "an exit can be the target");
+        for kind in ["exit", "goal", "spot"] {
+            let m = map(&["...", "...", "..."], (0, 1), vec![(kind, 1, 1, false)]);
+            let p = m.path((2, 1)).unwrap();
+            assert_eq!(p.len(), 4);
+            assert!(!p.contains(&(1, 1)));
+            assert_eq!(m.path((1, 1)), Some(vec![(1, 1)]), "it can be the target");
+        }
     }
 
     #[test]
@@ -337,9 +381,18 @@ mod tests {
     }
 
     #[test]
+    fn far_harvest_points_and_the_goal_are_listed_like_chests() {
+        let mut events = vec![("obj", 0, 0, false); 9];
+        events.extend([("harvest", 3, 0, false), ("goal", 4, 0, false)]);
+        let line = map(&["....."], (0, 0), events).summary();
+        assert_eq!((line.matches("obj").count(), line.ends_with("; harvest 3,0; goal 4,0")), (8, true));
+    }
+
+    #[test]
     fn ascii_marks_player_events_and_edges() {
         let m = map(&["...", ".#.", "..."], (0, 0), vec![("exit", 2, 2, false), ("npc", 2, 0, true)]);
-        assert_eq!(m.ascii(1), "map 3x3 rows 0..1 cols 0..1 (@ you, n npc, x exit, o obj, s spot, c chest, t stairs)\n@.\n.#\n");
+        assert_eq!(m.ascii(1), "map 3x3 rows 0..1 cols 0..1 (@ you)\n@.\n.#\n");
+        assert_eq!(m.ascii(2), "map 3x3 rows 0..2 cols 0..2 (@ you, n npc, x exit)\n@.n\n.#.\n..x\n");
         assert_eq!(m.summary(), "map 3x3 at 0,0: npc 2,0; exit 2,2");
     }
 }
