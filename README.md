@@ -127,8 +127,11 @@ panel afterwards. The turn ends once every unit has acted. One call can do a who
 example an LB, a defend, and an attack: `ffbe sw Rain r250 t +LB t Rain sw Lasswell d150 t
 Lasswell t Grim`. `auto` toggles auto battle, `speed` (`speed x1` to `speed x3`) cycles the
 battle speed, and `memory` repeats the last turn's commands. The skill menu also lists the
-target's non-zero resistances (`res Fire -50%`). Use `i <unit name>` to plan: for example, a companion whose abilities "fill LB
-gauge for all allies" makes LB missions easy.
+target's non-zero resistances (`res Fire -50%`). A skill that casts several times (`Triple
+Helt`) takes its picks next, the number of picks shows after each: `t "Triple Helt" t Firaga t
+Firaga t Enlightga`. Espers can be evoked at `evoke gauge 10/10` (no line while it is empty).
+Use `i <unit name>` to plan: for example, a companion whose abilities "fill LB gauge for all
+allies" makes LB missions easy.
 
 Chaining: hits of different units on the same foe, at most 20 frames apart, chain for more
 damage (+10% each, +20% per shared element, +30% when they land on the same frame). Queue the
@@ -159,6 +162,9 @@ ellesperis`, `ffbe i life orb /drop`.
   `price/summons` for each step), exchange, quest objective, or drop. Follow the ids: to get
   "Blood Dancer Ellesperis", look up the unit, then `i banner 9500129` for the rates and
   `i item B.D.Ellesperis` for the ticket that its exchange takes.
+- `fought in` names the quests with a monster, the story first. For an esper it names only the
+  story quests, where it is won, and its trials (`ffbe i esper golem /fought`), or others if the
+  story has none. `ffbe to QUEST` goes there.
 - Drops need slow tables: they show with `/drop`, or when nothing else gives the item. A
   banner that has a unit in its pool but does not feature it is not listed.
 - `x9` before a mission line counts equal missions. Long lists end with `+N more`; with a

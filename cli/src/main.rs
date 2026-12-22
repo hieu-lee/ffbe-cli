@@ -447,7 +447,9 @@ impl Session {
             return None;
         }
         let (w, h) = frame(&self.screen)?;
-        for y in [1.5 * h, -0.5 * h] {
+        // The middle of the list and what it shows at once.
+        let (mid, page) = if self.screen.starts_with("Battle") { (0.7, 0.3) } else { (0.55, 0.95) };
+        for y in [(mid + page) * h, (mid - page) * h] {
             for _ in 0..30 {
                 // Timers tick, so only the words count.
                 let words = |s: &str| s.replace(|c: char| c.is_ascii_digit(), "");

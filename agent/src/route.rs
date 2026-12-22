@@ -333,6 +333,8 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
     let vortex = way[0].id == VORTEX;
     // The places from which the way did not go on; the tile tapped last and where it was.
     let (mut left, mut tapped, mut waits) = (HashSet::new(), None, 0);
+    // The place of the last tap, and how many before it left that place as it was.
+    let mut before: Option<(_, u32)> = None;
     // The last dialog tapped: one that stays is no story ("Welcome!" of a shop).
     let mut told = String::new();
     let mut screen = crate::stable(250, 6000, 1500);
@@ -344,7 +346,7 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
         let opened = tapped.as_ref().is_some_and(|(step, from)| {
             here != *from
                 && match goal.kind {
-                    "menu" if goal.id == "home" => false,
+                    "menu" if footer => false, // `arrived` knows its page
                     // The only dungeon of an event opens without a list of its own.
                     "dungeon" if !goal.folder => step + 2 >= way.len() && QUESTS.contains(&&*scene),
                     _ => step + 1 == way.len() && scene != "TownConfirmScene",
@@ -353,6 +355,12 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
         if opened || arrived(goal, &scene, at) {
             return String::new();
         }
+        // The last tap changed nothing: it got lost, unless this goes on.
+        let taps = before.as_ref().filter(|b| b.0 == here).map_or(0, |b| b.1 + 1);
+        let lost = (1..=3).contains(&taps);
+        let spot = here.clone();
+        // What lies behind Home's tiles; the bar below them leads to the other pages.
+        let carousel = scene == "HomeScene" && !footer;
         let item = |want: &[&str]| item(&screen, want);
         let next = way.iter().enumerate().rev().find(|(_, s)| s.id.parse().is_ok_and(|id| tiles.iter().any(|t| t.2 == s.kind && t.3.contains(&id))));
         let tap = if scene.contains("Battle") || (scene == "MapScene" && item(&["townmenu"]).is_none()) {
@@ -381,7 +389,7 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
                 }
                 None => {
                     // Its own tab of the vortex first.
-                    let own = tab(step.id.parse().unwrap_or(0)).filter(|t| scene == "GateScene" && !left.contains(*t));
+                    let own = tab(step.id.parse().unwrap_or(0)).filter(|t| scene == "GateScene" && (lost || !left.contains(*t)));
                     if own.is_none() && waits < 3 {
                         // The tiles of the last tab may still be sliding out.
                         waits += 1;
@@ -396,21 +404,19 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
             }
         } else if let Some(p) = item(&["sp_dungeon"]).filter(|_| vortex) {
             p
-        } else if let Some(p) = item(&[&goal.id]).filter(|p| footer && (goal.id == "home" || crate::frame_size().is_some_and(|[_, h]| p.1 > 0.9 * h))) {
-            if goal.id != "home" && tapped.is_some() {
-                return String::new(); // it was open already
-            }
+        } else if let Some(p) = item(&[&goal.id]).filter(|p| footer && taps % 5 < 4 && (goal.id == "home" || crate::frame_size().is_some_and(|[_, h]| p.1 > 0.9 * h))) {
+            // After four taps, whatever lies over the bar is closed first.
             tapped = Some((0, here));
             p
-        } else if let Some(p) = item(&[if menu { &goal.id } else { "world" }]).filter(|p| scene == "HomeScene" && crate::frame_size().is_some_and(|[w, h]| p.1 < 0.5 * h || (p.0 - 0.5 * w).abs() < 0.2 * w)) {
-            if !left.insert(scene.clone()) {
+        } else if let Some(p) = item(&[if menu { &goal.id } else { "world" }]).filter(|p| carousel && crate::frame_size().is_some_and(|[w, h]| p.1 < 0.5 * h || (p.0 - 0.5 * w).abs() < 0.2 * w)) {
+            if !left.insert(scene.clone()) && !lost {
                 return locked();
             }
             tapped = menu.then_some((0, here));
             p
-        } else if scene == "HomeScene" && waits >= 12 && TILES.iter().any(|t| item(&[t]).is_some()) {
-            return locked(); // all around the carousel: a locked tile has no name
-        } else if scene == "HomeScene" && waits < 12 {
+        } else if carousel && (item(&[&format!("{} (locked)", goal.id)]).is_some() || waits >= 12 && TILES.iter().any(|t| item(&[t]).is_some())) {
+            return locked(); // or all around the carousel: other locked tiles have no name
+        } else if carousel && waits < 12 {
             // The carousel appears seconds after the rest; only its middle tile opens.
             waits += 1;
             if let Some([w, h]) = crate::frame_size().filter(|_| TILES.iter().any(|t| item(&[t]).is_some())) {
@@ -432,7 +438,7 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
         } else {
             // Up; a second time from the same map means that the way does not exist, from
             // another screen that it leads in a circle.
-            let ways: &[&str] = match left.insert(format!("{here:?}")) {
+            let ways: &[&str] = match left.insert(format!("{here:?}")) || lost {
                 true => &UP,
                 false if tiles.is_empty() => &["home", "menu"],
                 false => return locked(),
@@ -441,6 +447,7 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
             p
         };
         waits = 0;
+        before = Some((spot, taps));
         crate::mark();
         let r = crate::gesture(jni, tap, tap, 60);
         if r.starts_with('!') {
@@ -452,9 +459,10 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
 }
 
 /// Where to tap for the first of the wanted items on a screen; "text*" is any item with that text.
+/// An open tab counts by its name.
 fn item(screen: &str, want: &[&str]) -> Option<(f32, f32)> {
     want.iter().find_map(|w| screen.lines().skip(1).filter_map(|l| {
-        let v: Vec<&str> = l.splitn(4, ' ').collect();
+        let v: Vec<&str> = l.trim_end_matches(" +selected").splitn(4, ' ').collect();
         (v.get(3) == Some(w) || (w.ends_with('*') && v.get(3)?.contains(w.trim_end_matches('*')))).then(|| Some((v[1].parse().ok()?, v[2].parse().ok()?)))?
     }).next())
 }
@@ -515,7 +523,7 @@ fn arrived(goal: &Step, scene: &str, at: [i32; 4]) -> bool {
         "land" => scene == "LandScene" && at[2] == id,
         "area" => scene == "AreaScene" && at[1] == id,
         "dungeon" => QUESTS.contains(&scene) && at[0] == id,
-        "menu" => goal.id == "home" && scene == "HomeScene",
+        "menu" => scene.eq_ignore_ascii_case(&format!("{}{}", goal.id, if goal.id == "home" { "Scene" } else { "TopScene" })),
         _ => false,
     }
 }
@@ -564,6 +572,13 @@ mod tests {
         let mut els = vec![el(Kind::Touch, ""), el(Kind::Cover, ""), el(Kind::Img, "[event_1]")];
         write_captions(&mut els, |e| (e.k == Kind::Touch).then(|| "1 Raid Summon".into()));
         assert_eq!(els.iter().map(|e| e.s.as_str()).collect::<Vec<_>>(), ["", "", "1 Raid Summon"]);
+    }
+
+    #[test]
+    fn a_page_of_the_bar_is_known_by_its_scene() {
+        let at = |id: &str, scene: &str| arrived(&Step { kind: "menu", id: id.into(), name: String::new(), folder: false }, scene, [0; 4]);
+        assert!(at("home", "HomeScene") && at("unit", "UnitTopScene") && at("gacha", "GachaTopScene"));
+        assert!(!at("unit", "HomeScene") && !at("gacha", "GachaDetailScene"));
     }
 
     #[test]

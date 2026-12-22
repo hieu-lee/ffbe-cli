@@ -403,7 +403,7 @@ impl Table {
     }
 
     /// Row id: the number at the end of the key field, when the field starts with the prefix.
-    fn id(&self, line: &[u8]) -> Option<u64> {
+    pub fn id(&self, line: &[u8]) -> Option<u64> {
         let mut v = &line[find(line, self.key.as_bytes())? + self.key.len()..];
         v = &v[v.iter().position(|&c| c == b'"')?..];
         let v = v.strip_prefix(self.prefix.as_bytes())?;
@@ -1085,6 +1085,9 @@ fn info_in(root: &str, q: &str) -> String {
     }
     if k.tag == "event" {
         show.lines = summon::event(&db, &best.id);
+    }
+    if k.tag == "esper" {
+        show.lines.extend(monster::esper(&db, &best.name));
     }
     if k.tag == "monster" {
         let ids: Vec<String> = found.iter().filter(|m| m.kind.tag == k.tag && m.name == best.name).map(|m| m.id.clone()).collect();
