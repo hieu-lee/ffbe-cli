@@ -17,12 +17,14 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms; D = u|d|l|r[px] (400) or T
  x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22
  k KEY        key (back|home|menu|enter|N)       w ms         wait
- n            skip cutscenes / tap through dialog ('»' items) until none is left
+ n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
+              summon up to the list of its results; from that list, closes it
  start        launch the game, or unstick a hung one (screen off/on; relaunch if windowed)
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
               world, or vortex event by name or id; stops where its quests are listed (a quest: at
-              its start page). KIND = dungeon town quest area land world. Also the pages behind
-              Home's tiles: craft, espers, equipment, expedition, arena;
+              its start page). KIND = dungeon town quest area land world. Also the game's pages:
+              home, unit, item, shop, gacha, friend, craft, espers, equipment, expedition, arena;
+              banner NAME|ID = the page of a summon banner;
               other commands may follow; quote a name that holds a command word (map)
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
               as 'id kind name'; /TEXT = only lines with that text (/from, /chain, /drop)
@@ -581,10 +583,27 @@ fn main() {
             "n" => {
                 s.refresh();
                 // Skip a cutscene when offered, else tap the dialog; a short gap between lines
-                // gets one more settle before giving up.
+                // gets one more settle before giving up. A summon plays on at each tap, up to the
+                // whole list of its results.
                 let mut waited = false;
-                for _ in 0..60 {
+                for step in 0..90 {
                     let items = parse_screen(&s.screen);
+                    let at = |what: &str| items.iter().find(|i| i.3 == what).map(|i| (i.1, i.2));
+                    let shows = |scene: &str| s.screen.starts_with(scene);
+                    let aside = frame(&s.screen).map(|(w, h)| (0.5 * w, 0.9 * h)); // a tap on a unit shows its details
+                    let play = match at("Next") {
+                        _ if ["GachaEffect", "GachaVisionCardEffect", "UnitGet"].into_iter().any(shows) => aside,
+                        None if shows("GachaResult") => aside,
+                        next if shows("GachaResult") && step == 0 => next,
+                        _ if shows("VisionCardDetail") && step > 0 => at("[tuto_close_btn]"),
+                        _ => None,
+                    };
+                    if let Some((x, y)) = play {
+                        waited = false;
+                        let out = s.dev.agent(&format!("t {x} {y};d 300 700")); // it never settles
+                        s.accept(out);
+                        continue;
+                    }
                     let next = items.iter().find(|i| i.3 == "skip").or_else(|| items.iter().find(|i| i.3.starts_with('»')));
                     let Some(i) = next.cloned() else {
                         if waited {

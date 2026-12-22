@@ -194,10 +194,17 @@ fn classify(n: &str) -> (Kind, String) {
     if n.contains("missionstar") && n.contains("mini") {
         return (Kind::Cap, if n.contains("frame") { "☆" } else { "★" }.into());
     }
-    const WORDS: [(&str, &str); 19] = [("moogleking_icon1", "exchange"), ("unit_charastand_common_small", "empty slot"), ("summon_nothing", "no esper"), ("quest_new", "NEW"), ("middlebutton_label_on", "ON"), ("middlebutton_label_off", "OFF"), ("minibutton_label_on", "ON"), ("minibutton_label_off", "OFF"), ("home_VC_default", "vision card"), ("mypage_icon_pq1", "panel quests"), ("mypage_icon_emblempass1", "adventurer rewards"), ("rule_icon1", "how to play"), ("unit_magic_-", "-"), ("quest_rankbonus", "till rank"), ("quest_stamina", "energy"), ("quest_wave", "battles"), ("quest_level", "difficulty"), ("text_mp", "mp"), ("unit_lvup_info", "next")];
+    const WORDS: [(&str, &str); 21] = [("moogleking_icon1", "exchange"), ("lack_limit", "(LB gauge low)"), ("lack_mp", "(MP low)"), ("lack_summon", "(can't evoke)"), ("unit_charastand_common_small", "empty slot"), ("summon_nothing", "no esper"), ("quest_new", "NEW"), ("middlebutton_label_on", "ON"), ("middlebutton_label_off", "OFF"), ("minibutton_label_on", "ON"), ("minibutton_label_off", "OFF"), ("home_VC_default", "vision card"), ("mypage_icon_pq1", "panel quests"), ("mypage_icon_emblempass1", "adventurer rewards"), ("rule_icon1", "how to play"), ("unit_magic_-", "-"), ("quest_stamina", "energy"), ("quest_wave", "battles"), ("quest_level", "difficulty"), ("text_mp", "mp"), ("unit_lvup_info", "next")];
     // The equipment types a unit can use read as one row of words.
     if let Some(t) = n.strip_prefix("equip_category_") {
         return (Kind::Text, t.into());
+    }
+    // Written over a skill that cannot be used now, for whatever kind of skill.
+    if n.starts_with("unavailable_") || n == "mb_unavailable" {
+        return (Kind::Cap, "(unavailable)".into());
+    }
+    if n == "quest_rankbonus" {
+        return (Kind::Thing, "till rank".into());
     }
     if n == "unit_icon_off" {
         return (Kind::Img, n.into());
@@ -417,6 +424,11 @@ impl Ctx {
                     if let Some(name) = data::picture_name(stem) {
                         return Some((Kind::Thing, name, r));
                     }
+                    // "gacha_btns_gold_free_1_1": what a summon takes, next to its price and count.
+                    if stem.starts_with("gacha_btn") {
+                        let kind = ["free", "ticket"].into_iter().find(|k| stem.contains(k)).unwrap_or("summon");
+                        return Some((Kind::Cap, kind.into(), r));
+                    }
                     if stem == "bundle_animation" && rc[0] == 67.0 {
                         return Some((Kind::Cap, "bundles".into(), r));
                     }
@@ -431,7 +443,9 @@ impl Ctx {
         }
         if info.1 {
             let t = sstr(n + LABEL_TXT).split_whitespace().collect::<Vec<_>>().join(" ");
-            return (!t.is_empty()).then_some((Kind::Text, t, r));
+            // The header makes its numbers anew all the time, and places them a frame later.
+            let unplaced = r[0].abs() < 0.5 && t.bytes().all(|b| b.is_ascii_digit() || b == b',');
+            return (!t.is_empty() && !unplaced).then_some((Kind::Text, t, r));
         }
         None
     }
@@ -899,7 +913,7 @@ fn count_things(els: &mut Vec<El>) {
     let parts: Vec<([f32; 4], String)> = els.iter().filter(|e| e.k == Kind::Cap).map(|e| (e.r, e.s.clone())).collect();
     els.retain(|e| match e.k {
         Kind::Text => !e.s.is_empty(),
-        Kind::Cap => !parts.iter().any(|(r, s)| *s == e.s && area(r) < area(&e.r) && contains(&e.r, center(r))),
+        Kind::Cap => !parts.iter().any(|(r, s)| *s == e.s && area(r) < 0.9 * area(&e.r) && contains(&e.r, center(r))),
         _ => true,
     });
 }
@@ -935,9 +949,9 @@ fn union(a: &mut [f32; 4], b: &[f32; 4]) {
     *a = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
 }
 
-/// The frame of a row in a list of goods or recipes.
+/// The frame of a row in a list of goods, recipes, or quests.
 fn list_row(e: &El) -> bool {
-    e.s.starts_with("list_frame") || e.s == "cre_recipe_bg"
+    e.s.starts_with("list_frame") || matches!(e.s.as_str(), "cre_recipe_bg" | "mission_plate_list")
 }
 
 /// Frames that only decorate (plates, frames, portraits' stands) never label anything.
@@ -1043,6 +1057,17 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>, all: bool) -> String {
         .filter(|e| matches!(e.k, Kind::Touch | Kind::Off | Kind::Talk | Kind::Stage) && area(&e.r) < if e.k == Kind::Talk { 0.5 } else { 0.25 } * w * h)
         .map(|e| Item { r: e.r, tap: Some(tap_point(e)), off: e.k == Kind::Off, talk: matches!(e.k, Kind::Talk | Kind::Stage), dialog: e.k == Kind::Talk, map: (e.k == Kind::Stage).then(|| parent(e)), ..Default::default() })
         .collect();
+    // A smaller button over the middle of another takes the tap: tap beside it.
+    let small: Vec<[f32; 4]> = buttons.iter().filter(|b| !b.talk).map(|b| b.r).collect();
+    for b in buttons.iter_mut().filter(|b| !b.talk) {
+        let tap = center(&b.r);
+        if let Some(o) = small.iter().find(|o| contains(o, tap) && area(o) < 0.5 * area(&b.r)) {
+            let (left, right) = (o[0] - b.r[0], b.r[2] - o[2]);
+            if left.max(right) > 40.0 {
+                b.tap = Some((if left > right { b.r[0] + left / 2.0 } else { b.r[2] - right / 2.0 }, tap.1));
+            }
+        }
+    }
     // The face of a button may tell its state.
     for b in &mut buttons {
         let face = vis.iter().find(|e| e.k == Kind::Img && e.s.starts_with("button_") && e.r.iter().zip(&b.r).all(|(a, b)| (a - b).abs() < 2.0));
@@ -1064,7 +1089,13 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>, all: bool) -> String {
         // Images never name panels; texts go to an enclosing dialog window or map stage
         // icon, else to the smallest enclosing button or panel.
         let n = if matches!(e.k, Kind::Img | Kind::Pic | Kind::Anon) { panels } else { buttons.len() };
-        let rank = |i: usize| (!buttons[i].talk, area(&buttons[i].r));
+        // A text that sticks out on one side belongs to what lies under both ("Ability", a tab
+        // below the arrow to the next unit).
+        let aside = |b: &[f32; 4]| {
+            let (left, right) = ((b[0] - e.r[0]).max(0.0), (e.r[2] - b[2]).max(0.0));
+            left.min(right) == 0.0 && left.max(right) > 0.3 * (e.r[2] - e.r[0])
+        };
+        let rank = |i: usize| (!buttons[i].talk, aside(&buttons[i].r), area(&buttons[i].r));
         let best = (0..n).filter(|&i| contains(&buttons[i].r, c) && buttons[i].map.is_none_or(|map| e.s == "NEW" || parent(e) == map)).min_by(|&a, &b| rank(a).partial_cmp(&rank(b)).unwrap_or(std::cmp::Ordering::Equal));
         match best {
             Some(i) => {
@@ -1083,8 +1114,8 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>, all: bool) -> String {
             None => {}
         }
     }
-    // The row of a list also says what the frames in it say, and is tapped on its "Details"
-    // button if it has one.
+    // The row of a list also says what the frames in it say, and is tapped on its "Details" or
+    // "Claim" button if it has one.
     for p in (panels..buttons.len()).filter(|p| buttons[*p].row).collect::<Vec<_>>() {
         let row = buttons[p].r;
         for j in (panels..buttons.len()).filter(|j| *j != p && contains(&row, center(&buttons[*j].r))).collect::<Vec<_>>() {
@@ -1095,10 +1126,13 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>, all: bool) -> String {
                 }
             }
         }
-        let detail = |b: &Item| contains(&row, center(&b.r)) && b.labels.len() == 1 && b.labels[0].s.starts_with("detail");
+        let detail = |b: &Item| contains(&row, center(&b.r)) && b.labels.len() == 1 && (b.labels[0].s.starts_with("detail") || b.labels[0].s == "Claim");
         if let Some(i) = buttons[..panels].iter().position(detail) {
-            buttons[p].tap = buttons[i].tap;
-            buttons[i].labels.clear();
+            let label = std::mem::take(&mut buttons[i].labels);
+            if !buttons[i].off {
+                buttons[p].tap = buttons[i].tap;
+                buttons[p].labels.extend(label.into_iter().filter(|l| l.s == "Claim"));
+            }
         }
     }
     // Another frame is tapped on what it says, which may be far from its middle.
@@ -1117,8 +1151,9 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>, all: bool) -> String {
     let mut i = 0;
     buttons.retain(|b| {
         let over = |rs: &[(usize, [f32; 4])], size: f32| rs.iter().any(|(j, r)| *j != i && contains(r, center(&b.r)) && area(r) < size * area(&b.r));
-        // A disabled button that only a picture names says nothing an agent can act on.
-        let dead = b.off && b.labels.iter().all(|l| matches!(l.k, Kind::Img | Kind::Pic | Kind::Anon));
+        // A disabled button that only a picture names says nothing an agent can act on, nor does
+        // an empty slot that shows its background.
+        let dead = b.labels.iter().all(|l| matches!(l.k, Kind::Img | Kind::Pic | Kind::Anon) && (b.off || l.s.ends_with("_bg"))) && (b.off || !b.labels.is_empty());
         let keep = !dead && if b.labels.is_empty() { i < panels && !hush && area(&b.r) < 0.1 * w * h && !over(&named, f32::MAX) } else { !b.pics || !over(&texted, 4.0) };
         i += 1;
         keep
@@ -1265,6 +1300,25 @@ fn loading(s: &str, waiting: usize) -> bool {
     s.matches(" cmd=").count() < waiting || (s.starts_with("SupportSelect") && !s.contains(" friend ")) || s.lines().skip(1).all(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with('[')))
 }
 
+/// Whether two screens list the same items at the same places, but for the few pixels that a
+/// button floats up and down.
+fn still(a: &str, b: &str) -> bool {
+    let at = |v: &str| v.parse::<i32>().ok();
+    let near = |(a, b): (&str, &str)| a == b || at(a).zip(at(b)).is_some_and(|(a, b)| (a - b).abs() < 12);
+    let same = |(a, b): (&str, &str)| {
+        let (mut a, mut b) = (a.splitn(4, ' '), b.splitn(4, ' '));
+        let head = a.next() == b.next() && near((a.next().unwrap_or(""), b.next().unwrap_or(""))) && near((a.next().unwrap_or(""), b.next().unwrap_or("")));
+        head && a.next() == b.next()
+    };
+    a == b || a.lines().count() == b.lines().count() && a.lines().zip(b.lines()).all(same)
+}
+
+/// Whether a summon plays, which goes on only when it is tapped.
+fn plays() -> bool {
+    let scene = class(scene());
+    ["GachaEffectScene", "GachaVisionCardEffectScene", "UnitGetScene"].contains(&scene.trim_start_matches(|c: char| c.is_ascii_digit()))
+}
+
 /// Wait up to `react` ms for the marked screen to react (it changes, or the game stops taking
 /// input), then until the game takes input and the screen is unchanged for `settle` ms; at
 /// most `max` ms, or 15 s more while the game is busy after an input. Returns the screen.
@@ -1275,15 +1329,16 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
     let mut opened = false;
     loop {
         let t = Instant::now();
-        let mut idle = accepts_input();
+        let plays = plays();
+        let mut idle = plays || accepts_input();
         if idle {
             let s = snapshot(View::Screen);
-            reacted |= s != mark;
+            reacted |= !still(&s, &mark);
             // A new scene that still shows the old one's items has not drawn its own yet.
             let (old, new) = (mark.split_once('\n').unwrap_or_default(), s.split_once('\n').unwrap_or_default());
             opened = !mark.is_empty() && old.0 != new.0;
-            idle = !(opened && old.1 == new.1) && my_move(&s);
-            if s != last {
+            idle = plays || !(opened && old.1 == new.1) && my_move(&s);
+            if !still(&s, &last) {
                 (last, since) = (s, Instant::now());
             }
         } else {
@@ -1292,8 +1347,10 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
         if !idle {
             since = Instant::now();
         }
-        // A window that just opened may still be filling.
-        let settling = if reacted { since.elapsed() < ms(if opened { settle * 2 } else { settle }) } else { t0.elapsed() < ms(react) };
+        // A window that just opened may still be filling; a tab of the summon screen lists its
+        // banners a while after it opens.
+        let empty = last.starts_with("GachaTopScene") && !last.lines().any(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit()) && t.contains(' ')));
+        let settling = if reacted { since.elapsed() < ms(if empty { settle * 6 } else if opened { settle * 2 } else { settle }) } else { t0.elapsed() < ms(react) };
         if !settling || t0.elapsed() >= ms(if idle || react == 0 { max } else { max + 15_000 }) {
             // `last` may be older than the busy phase.
             return if idle && !last.is_empty() { last } else { snapshot(View::Screen) };
@@ -1626,6 +1683,15 @@ mod tests {
     }
 
     #[test]
+    fn a_floating_button_does_not_change_the_screen() {
+        let s = |y: i32, t: &str| format!("GachaConfirmScene 900 1552\n0 89 240 return\n1 379 {y} {t}\n");
+        assert!(still(&s(884, "free 1"), &s(892, "free 1")));
+        assert!(!still(&s(884, "free 1"), &s(920, "free 1")));
+        assert!(!still(&s(884, "3 left"), &s(884, "2 left")));
+        assert!(!still(&s(884, "free 1"), ""));
+    }
+
+    #[test]
     fn a_screen_of_pictures_is_loading() {
         assert!(loading("LoginScene 900 1600\n", 0) && loading("LoginScene 900 1600\n0 450 775 [common_animation]\n", 0));
         assert!(!loading("PictureTutoScene 900 1600\n0 855 261 [tuto_close_btn]\n1 32 775 arrow_large_l\n", 0));
@@ -1658,6 +1724,8 @@ mod tests {
         assert_eq!(state("button_middle_long_on"), " +selected");
         assert_eq!(state("button_middle_long"), "");
         assert_eq!(classify("middlebutton_label_off").1, "OFF");
+        assert_eq!(classify("unavailable_ability").1, "(unavailable)");
+        assert_eq!(classify("mb_unavailable").1, "(unavailable)");
     }
 
     #[test]
@@ -1665,6 +1733,21 @@ mod tests {
         let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
         let els = vec![el(Kind::Img, [2.0, 250.0, 900.0, 340.0], "title"), el(Kind::Text, [632.0, 289.0, 757.0, 324.0], "Season 4")];
         assert_eq!(format("13GachaTopScene", 900.0, 1600.0, els, false), "GachaTopScene 900 1600\n0 694 306 Season 4\n");
+    }
+
+    #[test]
+    fn a_tab_under_an_arrow_keeps_its_name() {
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let s = format("Unit", 900.0, 1600.0, vec![el(Kind::Touch, [599.0, 738.0, 876.0, 794.0], ""), el(Kind::Text, [707.0, 751.0, 766.0, 780.0], "Ability"), el(Kind::Pic, [676.0, 674.0, 741.0, 784.0], "arrow_r"), el(Kind::Touch, [676.0, 674.0, 741.0, 784.0], "")], false);
+        assert_eq!(s, "Unit 900 1600\n0 708 729 arrow_r\n1 808 766 Ability\n");
+    }
+
+    #[test]
+    fn a_slot_that_shows_only_its_background_is_left_out() {
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let slot = |s: &str| format("Card", 900.0, 1600.0, vec![el(Kind::Touch, [450.0, 400.0, 890.0, 470.0], ""), el(Kind::Img, [450.0, 400.0, 890.0, 470.0], s)], false);
+        assert_eq!(slot("visioncard_ability_list_half_bg"), "Card 900 1600\n");
+        assert_eq!(slot("lock"), "Card 900 1600\n0 670 435 lock\n");
     }
 
     #[test]
@@ -1703,6 +1786,23 @@ mod tests {
             el(Kind::Text, [400.0, 620.0, 440.0, 650.0], "100"),
         ];
         assert_eq!(format("18StoreItemListScene", 900.0, 1600.0, els, false), "StoreItemListScene 900 1600\n0 785 619 Antidote 100 Held 100\n");
+    }
+
+    #[test]
+    fn a_quest_row_is_tapped_on_claim_only_when_it_is_done() {
+        let row = |k| {
+            let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+            let els = vec![
+                el(Kind::Img, [0.0, 300.0, 877.0, 536.0], "mission_plate_list"),
+                el(k, [680.0, 382.0, 838.0, 493.0], ""),
+                el(Kind::Text, [715.0, 420.0, 800.0, 450.0], "Claim"),
+                el(Kind::Text, [49.0, 326.0, 306.0, 356.0], "Use a limit burst!"),
+                el(Kind::Text, [618.0, 385.0, 660.0, 410.0], "1 / 1"),
+            ];
+            format("SpChallengeListScene", 900.0, 1600.0, els, false)
+        };
+        assert_eq!(row(Kind::Touch), "SpChallengeListScene 900 1600\n0 759 437 Use a limit burst! 1 / 1 Claim\n");
+        assert_eq!(row(Kind::Off), "SpChallengeListScene 900 1600\n0 354 368 Use a limit burst! 1 / 1\n");
     }
 
     #[test]

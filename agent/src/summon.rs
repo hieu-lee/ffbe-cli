@@ -1,6 +1,7 @@
 //! Summon banners and events: the offline server's own JSON files ("rules"), not master tables.
 
-use crate::data::{elements, members, part, top, Db};
+use crate::data::{elements, fit, members, part, top, Db};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -45,6 +46,9 @@ struct Banner {
     price: String,
     /// Closing date, when the banner is closed.
     closed: String,
+    /// Its entry in the summon screen's season menu, and its tab.
+    season: String,
+    tab: String,
 }
 
 /// The banner index of a game directory; read once, because unpacking it takes long.
@@ -87,12 +91,19 @@ fn with_index<T>(db: &Db, f: impl FnOnce(&[Banner]) -> T) -> T {
         return f(v);
     }
     let text = rule_text(db, "summon/index.json");
+    let seasons: HashMap<String, String> = elements(&text, "groups").into_iter().flat_map(|g| {
+        let label = top(g, "label").unwrap_or_default();
+        ids(part(g, "ids")).into_iter().map(move |id| (id, label.clone()))
+    }).collect();
     let v: Vec<Banner> = elements(&text, "banners").into_iter().filter_map(|b| {
         let steps = members(part(b, "steps"));
         let price = |o: &str| format!("{}{}", cost(db, part(o, "cost")), top(o, "draws").filter(|d| d != "1").map_or(String::new(), |d| format!("/{d}")));
         let price = if steps.is_empty() { price(b) } else { format!("{} steps {}", steps.len(), steps.iter().map(|s| price(s)).collect::<Vec<_>>().join(", ")) };
+        let id = top(b, "id")?;
         Some(Banner {
-            id: top(b, "id")?, name: top(b, "name")?, under: top(b, "unified_under"),
+            tab: top(b, "tab").unwrap_or_default(),
+            season: seasons.get(&id).cloned().unwrap_or_default(),
+            id, name: top(b, "name")?, under: top(b, "unified_under"),
             featured: ids(part(b, "preview_units")),
             price, closed: closed(b),
         })
@@ -105,6 +116,17 @@ fn with_index<T>(db: &Db, f: impl FnOnce(&[Banner]) -> T) -> T {
 /// Name of a banner.
 pub fn name(db: &Db, id: &str) -> Option<String> {
     with_index(db, |v| Some(v.iter().find(|b| b.id == id)?.name.clone()))
+}
+
+/// (id, name, entry of the season menu, tab) of the listed banner that a name or id fits best,
+/// open ones first. A banner without an entry is on the page of another one.
+pub fn listed(db: &Db, want: &str) -> Option<[String; 4]> {
+    let want = want.trim().to_lowercase();
+    with_index(db, |v| {
+        let b = v.iter().filter_map(|b| Some((if b.id == want { 0 } else { fit(&b.name, &want)? }, b))).min_by_key(|(level, b)| (*level, !b.closed.is_empty()))?.1;
+        let b = v.iter().find(|o| Some(&o.id) == b.under.as_ref()).unwrap_or(b);
+        Some([&b.id, &b.name, &b.season, &b.tab].map(String::clone))
+    })
 }
 
 /// (id, name) of every banner.
@@ -433,6 +455,18 @@ mod tests {
         assert_eq!(state("2020-01-01", "2999-02-01"), "");
         assert_eq!(closed(r#"{"schedule": {"window": {"from": "2020-01-01 08:00:00", "to": null}}}"#), "", "no end");
         assert_eq!(closed(r#"{"schedule": null}"#), "", "always open");
+    }
+
+    #[test]
+    fn a_banner_is_listed_in_its_season_or_on_the_page_of_another() {
+        let g = crate::data::tests::game("listed");
+        g.write("rules/summon/index.json", r#"{"banners": [{"id": "7", "name": "Fei Featured Summon", "tab": "limited"}, {"id": "8", "name": "Fei Step-Up", "unified_under": "7"}, {"id": "5", "name": "Lulu Summon", "schedule": {"window": {"from": "2020-01-01", "to": "2020-02-01"}}}, {"id": "6", "name": "Lulu Summon"}], "groups": [{"label": "Season 4", "ids": ["7"]}]}"#);
+        let db = Db::new(g.to_string());
+        let fei = Some(["7", "Fei Featured Summon", "Season 4", "limited"].map(String::from));
+        assert_eq!(listed(&db, " 7"), fei);
+        assert_eq!(listed(&db, "Fei Step"), fei);
+        assert_eq!(listed(&db, "lulu").map(|b| b[0].clone()), Some("6".into()), "an open one before a closed one");
+        assert_eq!(listed(&db, "Rain"), None);
     }
 
     #[test]

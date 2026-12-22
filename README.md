@@ -32,11 +32,13 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms; D = u|d|l|r[px] (400) or T
  x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22
  k KEY        key (back|home|menu|enter|N)       w ms         wait (up to 600000)
- n            skip cutscenes / tap through dialog ('»' items) until none is left
+ n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
+              summon up to the list of its results; from that list, closes it
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
               world, or vortex event by name or id; stops where its quests are listed (a quest: at
-              its start page). KIND = dungeon town quest area land world. Also the pages behind
-              Home's tiles: craft, espers, equipment, expedition, arena;
+              its start page). KIND = dungeon town quest area land world. Also the game's pages:
+              home, unit, item, shop, gacha, friend, craft, espers, equipment, expedition, arena;
+              banner NAME|ID = the page of a summon banner;
               other commands may follow; quote a name that holds a command word (map)
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
               as 'id kind name'; /TEXT = only lines with that text (/from, /chain, /drop)
@@ -104,8 +106,10 @@ tells which. The esper slot is under the unit on the `UnitTop` screen (`no esper
 createequip` lists what can be forged, one recipe per line.
 
 Summons: `i UNIT /banner` lists the banners that feature a unit, and `i banner ID` its prices,
-rates and season. The summon screen lists banners as `ID name`; choose the season in the `▼` menu
-first: `ffbe t gacha t ▼ t "Season 4" t "Blood Dancer Ellesperis Featured"`.
+rates and season. `to banner ID` opens its page from anywhere; there and on the next page the
+button says what it takes (`free 1`, `ticket 1`, `summon 500`). For example, `ffbe to banner 9200009
+t free t free n` takes a free summon and prints the units, and another `n` goes on to the bonus
+items and back. `!.. is used up` means that the limit of the day or week is reached.
 
 Travel: `ffbe to earth shrine`, `ffbe to "Dalnakya Cavern - Exit"` or `ffbe to raids` (a folder
 of vortex events) finds the place on the maps, goes back or Home when it is elsewhere, scrolls,
@@ -116,7 +120,9 @@ Battle: foes are items with their HP; tap one to make it the `+target`. A unit p
 `name LB-gauge hp/max mp cmd=`. Tap the panel to act with its queued command (`cmd=attack` by
 default); no `cmd=` means the unit has acted or cannot act. Ailments follow the HP of units and
 foes: `353/581 sleep 2t`. Swiping only changes the command: down for
-defend, or right for abilities, magic, and LB (marked `+LB`), then pick an entry. Tap the
+defend, left for the items packed before the quest (`itemedit` on the departure page), or right
+for abilities, magic, and LB (marked `+LB`), then pick an entry; `(unavailable)` and the like
+say why one cannot be used. What needs a target waits for a tap on a unit or foe. Tap the
 panel afterwards. The turn ends once every unit has acted. One call can do a whole turn, for
 example an LB, a defend, and an attack: `ffbe sw Rain r250 t +LB t Rain sw Lasswell d150 t
 Lasswell t Grim`. `auto` toggles auto battle, `speed` cycles the battle speed, and `memory`
