@@ -44,7 +44,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               as 'id kind name'; /TEXT = only lines with that text (/from, /chain, /drop)
               KIND = unit gear materia card esper item key magic abi lb recipe quest shop
               banner event monster; takes the rest of the line, like own
- own [KIND] [NAME]   what the save owns, with counts
+ own [KIND] [NAME]   what the save owns, with counts (worn = in the active party; each party
+              has its own gear)
  chain A / B x2 ..   best tap frames for `x` to chain 2-6 attacks (ability, LB, magic, or a
               unit's normal attack; x2 = cast twice), with hits and damage multipliers
  st           effective stats and gear of the active party, one line per unit
@@ -174,7 +175,8 @@ ellesperis`, `ffbe i life orb /drop`.
 - `x9` before a mission line counts equal missions. Long lists end with `+N more`; with a
   `/TEXT` they are complete.
 - `own gear sword` lists what the save has. `(2 worn)` counts equipped copies, also of materia,
-  vision cards, and the espers of the active party.
+  vision cards, and the espers of the active party. Each party keeps its own gear, so `own`
+  and `st` tell what the units wear in the active one; the rest is free there.
 
 Exploration (towns, dungeons): on a map screen the last line reads like
 `map 83x87 at 10,45: npc 14,41; item shop 33,7; obj 7,47`, which gives your tile, everything that

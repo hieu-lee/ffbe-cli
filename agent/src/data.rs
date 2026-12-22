@@ -301,6 +301,21 @@ pub fn part<'a>(json: &'a str, key: &str) -> &'a str {
     found
 }
 
+/// The active party of the save.
+pub fn deck(save: &str) -> &str {
+    let party = part(save, "party");
+    let active = part(party, "active_deck").trim_matches('"');
+    members(part(party, "decks")).into_iter().find(|d| part(d, "id").trim_matches('"') == active).unwrap_or(party)
+}
+
+/// What a unit (row `u` of the roster) wears in a party. A party that was changed once has a
+/// set of its own for each unit that was in it, and none for the others; before that, the
+/// units wear what their rows say.
+pub fn wear<'a>(deck: &'a str, u: &'a str) -> &'a str {
+    let sets = part(deck, "loadouts");
+    if sets.starts_with('{') { part(sets, part(u, "instance_id").trim_matches('"')) } else { u }
+}
+
 /// `part` as an unescaped string; None when it is empty or zero.
 pub fn top(json: &str, key: &str) -> Option<String> {
     text(part(json, key)).filter(|v| !v.is_empty() && v != "0")
@@ -1185,14 +1200,15 @@ fn owned(db: &Db, save: &str, only: Option<&str>, want: &str) -> String {
     let mut worn: HashMap<(&str, (String, String)), i64> = HashMap::new();
     // Equal units share a line.
     let mut units: Vec<(String, u32)> = Vec::new();
+    let deck = deck(save);
     for u in members(part(save, "roster")) {
-        let id = get(u, "master_id");
+        let (id, outfit) = (get(u, "master_id"), wear(deck, u));
         let mut parts: Vec<String> = Vec::new();
         // A shifted form can wear its own set; the same piece in both sets counts once.
         let mut wears: HashMap<(&str, (String, String)), i64> = HashMap::new();
         for (tag, key) in [("gear", "equipment"), ("materia", "materia"), ("card", "vision_card")] {
             for shift in ["", "shift_"] {
-                let set = part(u, &format!("{shift}{key}"));
+                let set = part(outfit, &format!("{shift}{key}"));
                 let list: Vec<_> = match (tag, card_ids(set)) {
                     ("card", (_, "" | "0")) => Vec::new(),
                     ("card", (id, own)) => vec![entry(&cards, own, id)],
@@ -1538,6 +1554,13 @@ pub mod tests {
             card: 600 Ramuh Card (1 worn), 600 Ramuh Card L1, 600 Ramuh Card L5 x2 (1 worn)\n\
             esper: 1 Siren 2* L30 15CP (1 worn)\n\
             recipe: 9 Broadsword Recipe\n");
+        // A party keeps its own sets: there only the first unit has a sword, whatever the rows say.
+        g.write("state/campaign.json", r#"{"roster":[
+            {"instance_id":"7","master_id":"100000202","level":6,"lb_level":1,"equipment":{"1":"302000100"}},
+            {"instance_id":"8","master_id":"100000202","level":9,"lb_level":1,"equipment":{"1":"302000100"}}],
+            "party":{"active_deck":9,"decks":[{"id":0},{"id":9,"loadouts":{"7":{"equipment":{"1":"302000100"},"vision_card":""}}}]},
+            "inventory":{"items":[],"equipment":[{"item_id":302000100,"count":1}]}}"#);
+        assert_eq!(own_in(&g, ""), "100000202 unit Lasswell 2* L6 LB1; gear: Broadsword\n100000202 unit Lasswell 2* L9 LB1\ngear: 302000100 Broadsword (1 worn)\n");
     }
 
     #[test]

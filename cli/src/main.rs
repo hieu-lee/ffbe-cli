@@ -30,7 +30,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               as 'id kind name'; /TEXT = only lines with that text (/from, /chain, /drop)
               KIND = unit gear materia card esper item key magic abi lb recipe quest shop
               banner event monster; takes the rest of the line, like own
- own [KIND] [NAME]   what the save owns, with counts
+ own [KIND] [NAME]   what the save owns, with counts (worn = in the active party; each party
+              has its own gear)
  st           effective stats and gear of the active party
  st UNIT      all totals of an owned unit (party slot 1-6, name part, or NAME#2 for the
               second match; 'NAME shift' = Brave Shift form)

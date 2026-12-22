@@ -187,6 +187,26 @@ fn frame(tex: &str, r: [f32; 4]) -> Option<&'static str> {
     let hit = fs.iter().filter(|(f, _)| x >= f[0] && x < f[0] + f[2] && y >= f[1] && y < f[1] + f[3]);
     hit.min_by(|a, b| (a.0[2] * a.0[3]).total_cmp(&(b.0[2] * b.0[3]))).map(|f| f.1)
 }
+/// A choice of a page that sorts, filters, or equips: "sort_label_handr_s2" -> "handr +selected",
+/// "sort_btn_att1_1" -> "fire".
+fn choice(n: &str) -> Option<String> {
+    // As the buttons show them, not in the order of the game's ids.
+    const AILMENTS: [&str; 13] = ["poison", "blind", "sleep", "silence", "paralysis", "confusion", "disease", "petrify", "green skull", "death", "charm", "stop", "berserk"];
+    let label = n.strip_prefix("sort_label_");
+    let (name, state) = label.or(n.strip_prefix("sort_btn_"))?.rsplit_once('_')?;
+    let nth = |kind: &str, of: &[&str]| Some(of.get(name.strip_prefix(kind)?.parse::<usize>().ok()?.checked_sub(1)?)?.to_string());
+    let name = match name {
+        "mini" | "and1" => return None,
+        "attack" | "attack2" => "atk".into(),
+        "defense" | "defense2" => "def".into(),
+        "magic" | "magic2" => "mag".into(),
+        "mind" | "mind2" => "spr".into(),
+        "att9" => "no element".into(),
+        "no" => "number".into(),
+        _ => nth("att", &data::ELEM).or_else(|| nth("badst", &AILMENTS)).unwrap_or(name.into()),
+    };
+    Some(name + if state.ends_with('2') { " +selected" } else { "" })
+}
 /// Frame name -> element kind and short label:
 /// "middlebutton_label_close" -> close, "footer_btn_home_off" -> home, "mypage_icon_mission1" -> mission.
 fn classify(n: &str) -> (Kind, String) {
@@ -198,7 +218,7 @@ fn classify(n: &str) -> (Kind, String) {
     if n.contains("missionstar") && n.contains("mini") {
         return (Kind::Cap, if n.contains("frame") { "☆" } else { "★" }.into());
     }
-    const WORDS: [(&str, &str); 24] = [("minimum_arrow_r", ">"), ("moogleking_icon1", "exchange"), ("mypage_expedition3", "expedition (locked)"), ("mypage_colosseum3", "arena (locked)"), ("lack_limit", "(LB gauge low)"), ("lack_mp", "(MP low)"), ("lack_summon", "(can't evoke)"), ("unit_charastand_common_small", "empty slot"), ("summon_nothing", "no esper"), ("quest_new", "NEW"), ("middlebutton_label_on", "ON"), ("middlebutton_label_off", "OFF"), ("minibutton_label_on", "ON"), ("minibutton_label_off", "OFF"), ("home_VC_default", "vision card"), ("mypage_icon_pq1", "panel quests"), ("mypage_icon_emblempass1", "adventurer rewards"), ("rule_icon1", "how to play"), ("unit_magic_-", "-"), ("quest_stamina", "energy"), ("quest_wave", "battles"), ("quest_level", "difficulty"), ("text_mp", "mp"), ("unit_lvup_info", "next")];
+    const WORDS: [(&str, &str); 27] = [("minimum_arrow_r", ">"), ("middlebutton_label_cancellation", "cancel"), ("minibutton_label_cancellation", "cancel"), ("minibutton_label_preemption", "include all"), ("moogleking_icon1", "exchange"), ("mypage_expedition3", "expedition (locked)"), ("mypage_colosseum3", "arena (locked)"), ("lack_limit", "(LB gauge low)"), ("lack_mp", "(MP low)"), ("lack_summon", "(can't evoke)"), ("unit_charastand_common_small", "empty slot"), ("summon_nothing", "no esper"), ("quest_new", "NEW"), ("middlebutton_label_on", "ON"), ("middlebutton_label_off", "OFF"), ("minibutton_label_on", "ON"), ("minibutton_label_off", "OFF"), ("home_VC_default", "vision card"), ("mypage_icon_pq1", "panel quests"), ("mypage_icon_emblempass1", "adventurer rewards"), ("rule_icon1", "how to play"), ("unit_magic_-", "-"), ("quest_stamina", "energy"), ("quest_wave", "battles"), ("quest_level", "difficulty"), ("text_mp", "mp"), ("unit_lvup_info", "next")];
     // The equipment types a unit can use read as one row of words.
     if let Some(t) = n.strip_prefix("equip_category_") {
         return (Kind::Text, t.into());
@@ -215,6 +235,9 @@ fn classify(n: &str) -> (Kind, String) {
     }
     if let Some((_, c)) = WORDS.iter().find(|a| a.0 == n) {
         return (Kind::Cap, c.to_string());
+    }
+    if let Some(c) = choice(n) {
+        return (Kind::Cap, c);
     }
     let n = &n.replace('-', "_"); // "commonR_btnDiamondL_back-off"
     // The footer shows on most screens; under a window it is disabled and then says nothing.
@@ -1919,6 +1942,7 @@ mod tests {
         assert_eq!(["spd_tab_event2", "spd_tab_enemy1", "gacha_tab_pay_1", "gacha_tab_free_2"].map(|n| classify(n).1), ["event +selected", "enemy", "pay +selected", "free"]);
         assert_eq!(classify("battle_com_auto_btn").1, "auto");
         assert_eq!(classify("event_skipbutton").1, "skip");
+        assert_eq!(["sort_label_handr_s1", "sort_label_attack2_s2", "sort_label_ability1_s1", "sort_btn_att1_1", "sort_btn_att9_2", "sort_btn_badst1_1", "sort_btn_badst12_1", "sort_btn_msword_2", "sort_label_no_l1"].map(|n| classify(n).1), ["handr", "atk +selected", "ability1", "fire", "no element +selected", "poison", "stop", "msword +selected", "number"]);
         assert_eq!((classify("unit_status_label_attack").1, classify("fellow_status_label_mind").1), ("atk".into(), "spr".into()));
         assert_eq!(classify("battle_com_mini_defense").1, "cmd=defense");
         assert!(!classify("battle_com_mini_baloon_jump").1.starts_with("cmd="));

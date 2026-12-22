@@ -1,7 +1,7 @@
 //! Effective stats of owned units: save + master tables, with the formulas and caps of the
 //! shipped libgame.so (`BattleUnitPassive`, `BattleUnit::getTotal*`, `RateUpLimitUtil`).
 
-use crate::data::{card_ids, field, members, package_dir, part, Db, BAD, ELEM, EQUIP, TRIBE};
+use crate::data::{card_ids, deck, wear, field, members, package_dir, part, Db, BAD, ELEM, EQUIP, TRIBE};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -578,7 +578,9 @@ struct World<'a> {
     db: &'a Db,
     save: &'a str,
     roster: Vec<&'a str>,
-    /// Roster rows of the active party in display order; the flag marks the leader.
+    /// The active party.
+    deck: &'a str,
+    /// Roster rows of the active party in display order; the flag marks the leader (the member of type 0).
     party: Vec<(&'a str, bool)>,
     /// Esper id by the instance id of its party member.
     espers: HashMap<&'a str, &'a str>,
@@ -591,30 +593,31 @@ type Key<'a> = (u8, &'a str);
 
 impl<'a> World<'a> {
     fn new(db: &'a Db, save: &'a str) -> Self {
-        let (roster, p) = (members(part(save, "roster")), part(save, "party"));
-        let active = raw(p, "active_deck");
-        let deck = members(part(p, "decks")).into_iter().find(|d| raw(d, "id") == active).unwrap_or(p);
-        let slots = members(part(part(save, "beast_decks"), active));
-        let mut deck = members(part(deck, "members"));
+        let (roster, p, active) = (members(part(save, "roster")), part(save, "party"), deck(save));
+        let slots = members(part(part(save, "beast_decks"), raw(p, "active_deck")));
+        let mut deck = members(part(active, "members"));
         deck.sort_by_key(|m| int(raw(m, "disp_order")));
         let (mut party, mut espers) = (Vec::new(), HashMap::new());
         for m in deck {
             let id = raw(m, "instance_id");
-            party.extend(roster.iter().find(|u| raw(u, "instance_id") == id).map(|u| (*u, raw(m, "member_type") == "1")));
+            party.extend(roster.iter().find(|u| raw(u, "instance_id") == id).map(|u| (*u, raw(m, "member_type") == "0")));
             espers.extend(slots.get(int(raw(m, "disp_order")) as usize).map(|e| (id, e.trim_matches('"'))));
         }
-        World { db, save, roster, party, espers, items: HashMap::new(), skills: HashMap::new() }
+        World { db, save, roster, deck: active, party, espers, items: HashMap::new(), skills: HashMap::new() }
     }
     fn unit_name(&self, u: &str) -> String {
         self.db.name("unit", raw(u, "master_id"))
     }
     /// Worn things of a roster row, per slot.
     fn worn(&self, u: &'a str, shift: bool) -> Vec<Option<Key<'a>>> {
-        let set = |k: &str| part(u, &if shift { format!("shift_{k}") } else { k.into() });
+        let worn = wear(self.deck, u);
+        let set = |k: &str| part(worn, &if shift { format!("shift_{k}") } else { k.into() });
         let some = |kind: u8, id: &'a str| (!["", "0"].contains(&id)).then_some((kind, id));
         let equip = set("equipment");
         let mut g: Vec<_> = (1..=6).map(|s| some(0, raw(equip, &s.to_string()))).collect();
-        g.push(some(CARD, card_ids(set("vision_card")).1));
+        // The Brave Shift form keeps the card unless it was given one of its own.
+        let card = Some(set("vision_card")).filter(|c| !c.is_empty()).unwrap_or(part(worn, "vision_card"));
+        g.push(some(CARD, card_ids(card).1));
         g.push(self.espers.get(raw(u, "instance_id")).and_then(|e| some(ESPER, e)));
         g.extend(members(set("materia")).into_iter().map(|m| some(MATERIA, m.trim_matches('"'))));
         g
@@ -1211,6 +1214,18 @@ mod tests {
     }
 
     #[test]
+    fn a_shifted_unit_keeps_the_card_unless_it_has_its_own() {
+        let db = Db::new(String::new());
+        let card = |own: &str| {
+            let save = format!(r#"{{"roster": [{{"instance_id": "1"}}], "party": {{"active_deck": 9, "decks": [{{"id": 9, "loadouts": {{"1": {{"vision_card": "0-71"{own}}}}}}}]}}}}"#);
+            let w = World::new(&db, &save);
+            [false, true].map(|shift| w.worn(w.roster[0], shift)[6].map(|k| k.1.to_string()))
+        };
+        assert_eq!(card(""), [Some("71".into()), Some("71".into())]);
+        assert_eq!(card(r#", "shift_vision_card": "0-72""#), [Some("71".into()), Some("72".into())]);
+    }
+
+    #[test]
     fn board_and_leader_conditions() {
         assert!(!board_bit("78", 0) && board_bit("78", 1) && board_bit("78", 4) && !board_bit("78", 5) && !board_bit("78", 99));
         let cats = ["10".to_string(), "20".to_string()];
@@ -1235,10 +1250,15 @@ mod tests {
         put("data/static/text_decoded/F_TEXT_UNITS_NAME.ndjson", r#"{"key": "MST_UNIT_NAME_100000102", "v": ["Rain"]}"#);
         put("data/static/text_decoded/F_TEXT_ITEM_EQUIP_NAME.ndjson", "{\"key\": \"MST_EQUIP_ITEM_NAME_302000100\", \"v\": [\"Broadsword\"]}\n{\"key\": \"MST_EQUIP_ITEM_NAME_404000200\", \"v\": [\"Bronze Helm\"]}\n{\"key\": \"MST_EQUIP_ITEM_NAME_302000300\", \"v\": [\"Long Sword\"]}\n");
         put("state/campaign.json", r#"{"roster": [{"instance_id": "1", "master_id": "100000102", "level": 6, "equipment": {"1": "302000100", "3": "0"}, "materia": ["0"], "vision_card": "", "shift_equipment": {"1": "302000100", "2": "302000300"}}],
-            "party": {"active_deck": 9, "decks": [{"id": 9, "members": [{"member_type": 1, "disp_order": 0, "instance_id": "1"}]}]},
+            "party": {"active_deck": 9, "decks": [{"id": 9, "members": [{"member_type": 0, "disp_order": 0, "instance_id": "1"}]}]},
             "inventory": {"items": [], "equipment": [{"item_id": "404000200", "count": 2}, {"item_id": "301000100", "count": 1}]}, "vision_cards": [], "beasts": [], "beast_decks": {"9": [0]}}"#);
         let ask = |q: &str| stats_in(dir.to_str().unwrap(), q);
         let (party, one, def, atk, bad) = (ask(""), ask("rai"), ask("rain +def"), ask("rain +atk"), ask("rain +nope"));
+        // The party has its own set of gear.
+        let save = dir.join("state/campaign.json");
+        let text = std::fs::read_to_string(&save).unwrap();
+        std::fs::write(&save, text.replace(r#"{"id": 9, "#, r#"{"id": 9, "loadouts": {"1": {"equipment": {"1": "0", "3": "404000200"}, "materia": ["0"]}}, "#)).unwrap();
+        let own_set = ask("");
         std::fs::remove_dir_all(&dir).unwrap();
         let gear = "R Broadsword; L -; head -; body -; acc -; acc -; card -; esper -; materia -";
         assert_eq!(party, format!("1 Rain lv6 HP558 MP20 ATK33 DEF17 MAG17 SPR16 | {gear}\n"));
@@ -1247,6 +1267,7 @@ mod tests {
         // The sword of the shift set is owned too; the ATK 5 one is worse than the worn one.
         assert_eq!(atk, format!("Rain atk 33\n{gear}\n+6 hand Long Sword [Rain]\nworn +15 hand Broadsword [Rain]\n"));
         assert!(bad.starts_with("!st UNIT +STAT; stats: atk def"));
+        assert!(own_set.starts_with("1 Rain lv6 HP558 MP20 ATK18 DEF24 MAG17 SPR16 | R -; L -; head Bronze Helm; body -;"), "{own_set}");
     }
 
     #[test]
