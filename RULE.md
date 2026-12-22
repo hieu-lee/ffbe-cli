@@ -306,8 +306,8 @@ The last line of a map screen lists the places with their tiles. `ffbe go chest`
 ## 9. Espers
 
 `ffbe i esper NAME /fought` tells the story quest where an esper is won, `ffbe own esper` what you
-have. The quest must be open: play the story up to it. Golem, Shiva, and Ramuh are in hidden dungeons
-that no story quest opens; the same line, and `ffbe to` that dungeon, tell the steps that open them.
+have. The quest must be open: play the story up to it. Ifrit, Golem, Shiva, and Ramuh are in hidden
+dungeons that no story quest opens; the same line, and `ffbe to` that dungeon, tell the steps that open them.
 
 1. Before the fight: `ffbe i esper NAME` and `ffbe i MONSTER` for its element, weakness, and
    attacks. Use the weakness, resist its element, and never attack with its own element.

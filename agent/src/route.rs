@@ -21,8 +21,9 @@ const PLACES: [(&str, &str, &str, &str, &str); 6] = [
 const VORTEX: &str = "2";
 
 /// Dungeons that no story quest opens, and what does (the game's texts do not tell).
-const HIDDEN: [(&str, &str); 3] = [
-    ("Zadehl Southersands", "in Zadehl Westersands - Exploration talk to the man who lies in the sand, fetch water from the oasis in the middle of the map, and give it to him"),
+const HIDDEN: [(&str, &str); 4] = [
+    ("Inferno Hollow", "in Port City Lodin talk to the street seller (38,57), then to the crewman at the pier (8,68) and take his free ferry; in Ordol Port talk to the boy below the item shop (31,47)"),
+    ("Zadehl Southersands", "in Zadehl Westersands - Exploration talk to the young boy who lies in the sand (67,99), scoop up water at the oasis (43,60), and give it to him"),
     ("Lanzelt Mountains", "in Wolfsfang Peak - Exploration beat the Frost Dragon in the western cave, which makes a tree fall over the gap in the east; cross it, go on through the caves behind it, and end the exploration at the goal there, not at the western one"),
     ("Thunder Summit", "in Felicitas Town talk to the woman at the ability shop, the one at the item shop, and the old man at the chocobo ranch, then give him a Turbo Ether (item shop)"),
 ];
@@ -618,7 +619,7 @@ mod tests {
         let told = hidden("fought in Lanzelt Mountains - Demon's Den, Trial of the Ice Demon");
         assert!(told.starts_with("; Lanzelt Mountains is hidden, to open it: in Wolfsfang Peak"), "{told}");
         assert!(!HIDDEN.iter().any(|h| h.1.contains('\n')), "one line, the next would count as the screen");
-        assert_eq!(hidden("fought in Inferno Hollow - Fire Beast's Lair"), "");
+        assert_eq!(hidden("fought in Carbuncle Grove - The Sparkling Ruby"), "");
     }
 
     #[test]

@@ -703,9 +703,16 @@ fn go(jni: &mut Option<touch::Jni>, to: (i32, i32)) -> String {
                 moves(jni, &[d]);
                 return String::new();
             }
-            // Next to an NPC or object: tap it to talk / open it.
-            if m.player != to {
-                let Some(p) = tile_points(&m, &[to])[0] else { return format!("!next to {},{} but it is not on screen to tap\n", to.0, to.1) };
+            // Next to an NPC or object: tap it to talk / open it, unless walking up to it did.
+            if m.player != to && !dialog(&snapshot(View::Screen)) {
+                let Some(p) = tile_points(&m, &[to])[0] else {
+                    // The window of a talk that just begins covers the tile before its text shows.
+                    let talks = (0..20).any(|_| {
+                        std::thread::sleep(Duration::from_millis(50));
+                        dialog(&snapshot(View::Screen))
+                    });
+                    return if talks { String::new() } else { format!("!next to {},{} but it is not on screen to tap\n", to.0, to.1) };
+                };
                 return gesture(jni, p, p, 60);
             }
             return String::new();
