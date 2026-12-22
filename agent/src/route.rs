@@ -23,6 +23,8 @@ const VORTEX: &str = "2";
 
 /// The vortex's tabs.
 const TABS: [&str; 5] = ["event", "training", "special", "enemy", "trial"];
+/// The tiles of Home's carousel (and the small one above it).
+pub const TILES: [&str; 7] = ["world", "craft", "espers", "vortex", "expedition", "arena", "equipment"];
 /// The scenes that list the quests of a dungeon.
 const QUESTS: [&str; 2] = ["DungeonScene", "GateMissionScene"];
 /// SpDungeonCondMstList::shared(): type and dates of each event.
@@ -31,6 +33,11 @@ const EVENT_CONDITIONS: u64 = 0x3a111e0;
 const AREA_MAP: u64 = 0x3a99310;
 /// cocos2d::Node tag.
 const N_TAG: u64 = 0x1a0;
+
+/// The tile that a picture of Home belongs to: "world-base", "december-espers-left".
+pub fn tile(stem: &str) -> Option<&'static str> {
+    stem.split('-').find_map(|part| TILES.into_iter().find(|t| *t == part))
+}
 
 /// A place on the way to another.
 #[derive(Clone, Debug, PartialEq)]
@@ -252,9 +259,12 @@ pub fn caption(els: &mut Vec<El>) {
     }
 }
 
-/// `to [KIND] NAME|ID`: go there from any menu or map.
+/// `to [KIND] NAME|ID`, or the page behind a tile of Home: go there from any menu or map.
 pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
-    let way = route(&Db::new(package_dir()), q);
+    // Pages behind Home's tiles; world and vortex are places.
+    let menu = TILES.iter().find(|t| t.eq_ignore_ascii_case(q.trim()) && !["world", "vortex"].contains(t));
+    let way = menu.map_or_else(|| route(&Db::new(package_dir()), q), |t| vec![Step { kind: "menu", id: t.to_string(), name: t.to_string(), folder: false }]);
+    let menu = menu.is_some();
     let Some(goal) = way.last() else { return format!("!no place '{}'\n", q.trim()) };
     let locked = || format!("!{} is not open (way: {})\n", goal.name, way.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(" > "));
     let vortex = way[0].id == VORTEX;
@@ -324,15 +334,24 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
             }
         } else if let Some(p) = item(&["sp_dungeon"]).filter(|_| vortex) {
             p
-        } else if let Some(p) = item(&["world*"]).filter(|_| scene == "HomeScene") {
+        } else if let Some(p) = item(&[if menu { &goal.id } else { "world" }]).filter(|p| scene == "HomeScene" && crate::frame_size().is_some_and(|[w, h]| p.1 < 0.5 * h || (p.0 - 0.5 * w).abs() < 0.2 * w)) {
             if !left.insert(scene.clone()) {
                 return locked();
             }
+            tapped = menu.then_some((0, here));
             p
+        } else if scene == "HomeScene" && waits >= 12 && TILES.iter().any(|t| item(&[t]).is_some()) {
+            return locked(); // all around the carousel: a locked tile has no name
         } else if scene == "HomeScene" && waits < 12 {
-            // Its tiles appear seconds after the rest.
+            // The carousel appears seconds after the rest; only its middle tile opens.
             waits += 1;
-            screen = crate::stable(500, 6000, 0);
+            if let Some([w, h]) = crate::frame_size().filter(|_| TILES.iter().any(|t| item(&[t]).is_some())) {
+                crate::mark();
+                crate::gesture(jni, (0.7 * w, 0.68 * h), (0.3 * w, 0.68 * h), 300);
+                screen = crate::stable(250, 6000, 1500);
+            } else {
+                screen = crate::stable(500, 6000, 0);
+            }
             continue;
         } else {
             // Up; a second time from the same map means that the way does not exist, from
@@ -397,6 +416,11 @@ fn reach(jni: &mut Option<touch::Jni>, kind: &str, id: i32) -> Option<(f32, f32)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_of_home_name_their_tile_in_every_season() {
+        assert_eq!(["december-espers-left", "world-base", "december-world", "christmas", "home-bg"].map(tile), [Some("espers"), Some("world"), Some("world"), None, None]);
+    }
 
     #[test]
     fn the_way_to_a_place_names_every_step() {

@@ -162,6 +162,10 @@ impl Map {
         !self.wall(x, y) && !self.events.iter().any(|e| e.at == (x, y) && (e.solid || matches!(e.kind, "exit" | "spot")))
     }
 
+    pub fn chest(&self, at: (i32, i32)) -> bool {
+        self.events.iter().any(|e| e.at == at && e.kind == "chest")
+    }
+
     /// One line for the screen: size, player tile, all events with a name and the nearest others.
     pub fn summary(&self) -> String {
         let (px, py) = self.player;

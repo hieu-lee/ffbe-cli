@@ -34,8 +34,9 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  k KEY        key (back|home|menu|enter|N)       w ms         wait (up to 600000)
  n            skip cutscenes / tap through dialog ('»' items) until none is left
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
-              world, or vortex event by name or id; stops where its quests are listed (a quest:
-              at its start page). KIND = dungeon town quest area land world;
+              world, or vortex event by name or id; stops where its quests are listed (a quest: at
+              its start page). KIND = dungeon town quest area land world. Also the pages behind
+              Home's tiles: craft, espers, equipment, expedition, arena;
               other commands may follow; quote a name that holds a command word (map)
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
               as 'id kind name'; /TEXT = only lines with that text (/from, /chain, /drop)
@@ -97,6 +98,10 @@ Steps run in order:
 
 Shops: each product is one line, `Potion Held 0 coin 100 ..`; tapping it opens the page to buy it:
 `ffbe t Potion t buy_town t yes t ok`.
+
+Gear: `ffbe t unit t Rain t equip t "lhand Empty" t "Leather Shield"` puts on one piece; `st rain +def`
+tells which. The esper slot is under the unit on the `UnitTop` screen (`no esper`). `ffbe to craft t
+createequip` lists what can be forged, one recipe per line.
 
 Travel: `ffbe to earth shrine`, `ffbe to "Dalnakya Cavern - Exit"` or `ffbe to raids` (a folder
 of vortex events) finds the place on the maps, goes back or Home when it is elsewhere, scrolls,

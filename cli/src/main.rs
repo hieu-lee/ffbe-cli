@@ -20,8 +20,9 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  n            skip cutscenes / tap through dialog ('»' items) until none is left
  start        launch the game, or unstick a hung one (screen off/on; relaunch if windowed)
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
-              world, or vortex event by name or id; stops where its quests are listed (a quest:
-              at its start page). KIND = dungeon town quest area land world;
+              world, or vortex event by name or id; stops where its quests are listed (a quest: at
+              its start page). KIND = dungeon town quest area land world. Also the pages behind
+              Home's tiles: craft, espers, equipment, expedition, arena;
               other commands may follow; quote a name that holds a command word (map)
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
               as 'id kind name'; /TEXT = only lines with that text (/from, /chain, /drop)

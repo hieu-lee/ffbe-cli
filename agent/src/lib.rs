@@ -194,7 +194,7 @@ fn classify(n: &str) -> (Kind, String) {
     if n.contains("missionstar") && n.contains("mini") {
         return (Kind::Cap, if n.contains("frame") { "☆" } else { "★" }.into());
     }
-    const WORDS: [(&str, &str); 17] = [("moogleking_icon1", "exchange"), ("quest_new", "NEW"), ("middlebutton_label_on", "ON"), ("middlebutton_label_off", "OFF"), ("minibutton_label_on", "ON"), ("minibutton_label_off", "OFF"), ("home_VC_default", "vision card"), ("mypage_icon_pq1", "panel quests"), ("mypage_icon_emblempass1", "adventurer rewards"), ("rule_icon1", "how to play"), ("unit_magic_-", "-"), ("quest_rankbonus", "till rank"), ("quest_stamina", "energy"), ("quest_wave", "battles"), ("quest_level", "difficulty"), ("text_mp", "mp"), ("unit_lvup_info", "next")];
+    const WORDS: [(&str, &str); 18] = [("moogleking_icon1", "exchange"), ("summon_nothing", "no esper"), ("quest_new", "NEW"), ("middlebutton_label_on", "ON"), ("middlebutton_label_off", "OFF"), ("minibutton_label_on", "ON"), ("minibutton_label_off", "OFF"), ("home_VC_default", "vision card"), ("mypage_icon_pq1", "panel quests"), ("mypage_icon_emblempass1", "adventurer rewards"), ("rule_icon1", "how to play"), ("unit_magic_-", "-"), ("quest_rankbonus", "till rank"), ("quest_stamina", "energy"), ("quest_wave", "battles"), ("quest_level", "difficulty"), ("text_mp", "mp"), ("unit_lvup_info", "next")];
     // The equipment types a unit can use read as one row of words.
     if let Some(t) = n.strip_prefix("equip_category_") {
         return (Kind::Text, t.into());
@@ -408,6 +408,12 @@ impl Ctx {
                         let (k, s) = classify(stem); // "icon_lapis"
                         return Some((k, s, r));
                     }
+                    // "december-world", "espers-orb-left": a tile of Home in the season's look.
+                    // Its parts float up and down, which must not count as a changing screen.
+                    if path.contains("/sd/home/") {
+                        let r = if r[1] > 0.5 * self.fh { [r[0], 0.6 * self.fh, r[2], 0.76 * self.fh] } else { r };
+                        return route::tile(stem).map(|t| (Kind::Cap, t.into(), r));
+                    }
                     if let Some(name) = data::picture_name(stem) {
                         return Some((Kind::Thing, name, r));
                     }
@@ -417,7 +423,7 @@ impl Ctx {
                     // Animation parts only name a button that has nothing else.
                     let k = if area(&r) > 0.05 * self.fw * self.fh && !path.starts_with("spritestudio/") { Kind::Img } else { Kind::Anon };
                     // Map tiles, ambient effects and the Home backdrop are scenery.
-                    let scenery = ["mapchip", "map_effect", "battle_bg"].iter().any(|p| stem.starts_with(p)) || (path.contains("/sd/home/") && area(&r) > 0.5 * self.fw * self.fh);
+                    let scenery = ["mapchip", "map_effect", "battle_bg"].iter().any(|p| stem.starts_with(p));
                     (!scenery && !matches!(stem, "" | "fill" | "cc_2x2_white_image")).then(|| (k, format!("[{stem}]"), r))
                 }
                 None => None,
@@ -590,6 +596,13 @@ fn go(jni: &mut Option<touch::Jni>, to: (i32, i32)) -> String {
         let Some(m) = map::read(true) else { return String::new() };
         let Some(path) = m.path(to) else { return format!("!no path from {},{} to {},{}\n", m.player.0, m.player.1, to.0, to.1) };
         if path.is_empty() {
+            // A tap opens a chest only from its front, a bump from any side.
+            let (dx, dy) = (to.0 - m.player.0, to.1 - m.player.1);
+            if m.chest(to) && dx.abs() + dy.abs() == 1 {
+                let d = ["l1", "r1", "u1", "d1"][if dy == 0 { usize::from(dx > 0) } else { 2 + usize::from(dy > 0) }];
+                moves(jni, &[d]);
+                return String::new();
+            }
             // Next to an NPC or object: tap it to talk / open it.
             if m.player != to {
                 let Some(p) = tile_points(&m, &[to])[0] else { return format!("!next to {},{} but it is not on screen to tap\n", to.0, to.1) };
@@ -922,6 +935,11 @@ fn union(a: &mut [f32; 4], b: &[f32; 4]) {
     *a = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
 }
 
+/// The frame of a row in a list of goods or recipes.
+fn list_row(e: &El) -> bool {
+    e.s.starts_with("list_frame") || e.s == "cre_recipe_bg"
+}
+
 /// Frames that only decorate (plates, frames, portraits' stands) never label anything.
 fn decorative(name: &str) -> bool {
     name.split('_').any(|t| matches!(t, "plate" | "frame" | "bg" | "base" | "line" | "small" | "shadow" | "glow" | "charastand" | "nameplate" | "resistbg"))
@@ -943,9 +961,9 @@ fn state(name: &str) -> String {
 /// One output line: tap rect, the elements labeling it, disabled flag; `talk` items (dialog
 /// windows, map stage icons) take the texts inside them first, `dialog` ones print "»"; `map`
 /// is the map layer of a stage, which takes its name from there only. `tap`: where to tap, when
-/// that is not the middle.
+/// that is not the middle; `row`: the frame of a list row.
 #[derive(Default)]
-struct Item<'a> { r: [f32; 4], tap: Option<(f32, f32)>, labels: Vec<&'a El>, off: bool, pics: bool, talk: bool, dialog: bool, map: Option<u64>, state: String }
+struct Item<'a> { row: bool, r: [f32; 4], tap: Option<(f32, f32)>, labels: Vec<&'a El>, off: bool, pics: bool, talk: bool, dialog: bool, map: Option<u64>, state: String }
 
 /// Line by line, left to right: an element starts a new line when it is centered below the
 /// current one.
@@ -1034,8 +1052,8 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>, all: bool) -> String {
     let panels = buttons.len();
     buttons.extend(
         vis.iter()
-            .filter(|e| matches!(e.k, Kind::Img | Kind::Pic) && !e.s.starts_with('[') && (0.01..if e.s.starts_with("list_frame") { 0.2 } else { 0.12 }).contains(&(area(&e.r) / (w * h))))
-            .map(|e| Item { r: e.r, state: state(&e.s), ..Default::default() }),
+            .filter(|e| matches!(e.k, Kind::Img | Kind::Pic) && !e.s.starts_with('[') && (0.01..if list_row(e) { 0.2 } else { 0.12 }).contains(&(area(&e.r) / (w * h))))
+            .map(|e| Item { r: e.r, state: state(&e.s), row: list_row(e), ..Default::default() }),
     );
     let mut loose: Vec<&El> = Vec::new();
     // Texts and captions first so that plain images only name otherwise unlabeled buttons.
@@ -1065,16 +1083,23 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>, all: bool) -> String {
             None => {}
         }
     }
-    // The row of a list is tapped on its "Details" button.
-    for p in (panels..buttons.len()).filter(|p| !buttons[*p].labels.is_empty()).collect::<Vec<_>>() {
-        let inside = |b: &Item| contains(&buttons[p].r, center(&b.r));
-        let Some(i) = buttons[..panels].iter().position(|b| inside(b) && b.labels.len() == 1 && b.labels[0].s.starts_with("detail")) else { continue };
-        // The frame of the picture only repeats the name.
-        let same = |b: &Item| inside(b) && b.labels.iter().all(|l| buttons[p].labels.iter().any(|t| t.s == l.s));
-        for j in (0..buttons.len()).filter(|j| *j == i || *j != p && same(&buttons[*j])).collect::<Vec<_>>() {
-            buttons[j].labels.clear();
+    // The row of a list also says what the frames in it say, and is tapped on its "Details"
+    // button if it has one.
+    for p in (panels..buttons.len()).filter(|p| buttons[*p].row).collect::<Vec<_>>() {
+        let row = buttons[p].r;
+        for j in (panels..buttons.len()).filter(|j| *j != p && contains(&row, center(&buttons[*j].r))).collect::<Vec<_>>() {
+            for l in std::mem::take(&mut buttons[j].labels) {
+                // Only a picture repeats the row; equal numbers are two numbers.
+                if l.k == Kind::Text || !buttons[p].labels.iter().any(|t| t.s == l.s) {
+                    buttons[p].labels.push(l);
+                }
+            }
         }
-        buttons[p].tap = buttons[i].tap;
+        let detail = |b: &Item| contains(&row, center(&b.r)) && b.labels.len() == 1 && b.labels[0].s.starts_with("detail");
+        if let Some(i) = buttons[..panels].iter().position(detail) {
+            buttons[p].tap = buttons[i].tap;
+            buttons[i].labels.clear();
+        }
     }
     // Unlabeled buttons: keep enabled ones not overlapping a labeled button, shown as "?".
     // Empty panels are just decoration.
@@ -1650,8 +1675,11 @@ mod tests {
             el(Kind::Cap, [725.0, 583.0, 846.0, 656.0], "detail_town"),
             el(Kind::Text, [190.0, 532.0, 260.0, 558.0], "Antidote"),
             el(Kind::Text, [674.0, 532.0, 731.0, 558.0], "100"),
+            el(Kind::Img, [300.0, 600.0, 660.0, 680.0], "window_caption"),
+            el(Kind::Text, [310.0, 620.0, 360.0, 650.0], "Held"),
+            el(Kind::Text, [400.0, 620.0, 440.0, 650.0], "100"),
         ];
-        assert_eq!(format("18StoreItemListScene", 900.0, 1600.0, els, false), "StoreItemListScene 900 1600\n0 785 619 Antidote 100\n");
+        assert_eq!(format("18StoreItemListScene", 900.0, 1600.0, els, false), "StoreItemListScene 900 1600\n0 785 619 Antidote 100 Held 100\n");
     }
 
     #[test]

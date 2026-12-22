@@ -1274,6 +1274,10 @@ pub fn picture_name(stem: &str) -> Option<String> {
     if let Some(id) = stem.strip_prefix("vc_vignette_icon_s_") {
         return cached_name(&format!("MST_VISION_CARD_NAME_{id}"));
     }
+    // "beast_thum" + esper + rarity.
+    if let Some(id) = stem.strip_prefix("beast_thum").and_then(|n| n.get(..n.len().checked_sub(1)?)) {
+        return cached_name(&format!("MST_BEAST_NAME_{id}"));
+    }
     // Skills share their pictures: a name would mislead.
     if ["ability_", "global_ability_", "limit_"].iter().any(|p| stem.starts_with(p)) {
         return None;
@@ -1319,7 +1323,7 @@ pub fn cached_name(key: &str) -> Option<String> {
     let mut guard = NAMES.lock().unwrap_or_else(|e| e.into_inner());
     let names = guard.get_or_insert_with(|| {
         let (db, mut m) = (Db::new(package_dir()), HashMap::new());
-        for table in ["MONSTER_NAME", "UNITS_NAME", "VISION_CARD_NAME", "AREA_NAME", "DUNGEON_NAME"] {
+        for table in ["MONSTER_NAME", "UNITS_NAME", "VISION_CARD_NAME", "AREA_NAME", "DUNGEON_NAME", "BEAST_NAME"] {
             db.texts(table, "MST_").each(|l| m.extend(field(l, "key").zip(field(l, "v").map(|v| v.replace("<br>", " ")))));
         }
         m
