@@ -39,8 +39,9 @@ const N_PARENT: u64 = 0x190;
 const N_VIS: u64 = 0x1f9;
 const N_FREE: u64 = 0x1fa; // _ignoreAnchorPointForPosition
 const N_OPA: u64 = 0x218; // _displayedOpacity
-const HDR: u64 = N_SCALE; // node bytes read in one go: N_SCALE ..= N_OPA
-const HDR_LEN: usize = (N_OPA - HDR + 1) as usize;
+const N_COLOR: u64 = 0x21a; // _displayedColor: r, g, b
+const HDR: u64 = N_SCALE; // node bytes read in one go: N_SCALE ..= N_COLOR
+const HDR_LEN: usize = (N_COLOR - HDR + 3) as usize;
 const LABEL_TXT: u64 = 0x328; // Label::_utf8Text
 const SPR_TEX: u64 = 0x368; // Sprite::_texture
 const SPR_RECT: u64 = 0x408; // Sprite::_rect
@@ -207,6 +208,8 @@ fn choice(n: &str) -> Option<String> {
     };
     Some(name + if state.ends_with('2') { " +selected" } else { "" })
 }
+/// Ends the name of the black copy that the game draws over a skill that cannot be chosen now.
+const DIM: &str = "_dim";
 /// The button in the Chamber of the Fallen that turns its list to the Scorn trials and back.
 const SCORN: &str = "Attack/Scorn trials";
 /// Frame name -> element kind and short label:
@@ -219,6 +222,10 @@ fn classify(n: &str) -> (Kind, String) {
     // Mission stars of a quest: earned or not.
     if n.contains("missionstar") && n.contains("mini") {
         return (Kind::Cap, if n.contains("frame") { "☆" } else { "★" }.into());
+    }
+    // "checkbox_off", "common_radiobutton_on", "checkbox_on_yell"
+    if let Some(mark) = n.strip_prefix("checkbox_").or(n.strip_prefix("common_radiobutton_")) {
+        return (Kind::Cap, if mark.starts_with("on") { "(on)" } else { "(off)" }.into());
     }
     const WORDS: [(&str, &str); 27] = [("minimum_arrow_r", ">"), ("middlebutton_label_cancellation", "cancel"), ("minibutton_label_cancellation", "cancel"), ("minibutton_label_preemption", "include all"), ("moogleking_icon1", "exchange"), ("mypage_expedition3", "expedition (locked)"), ("mypage_colosseum3", "arena (locked)"), ("lack_limit", "(LB gauge low)"), ("lack_mp", "(MP low)"), ("lack_summon", "(can't evoke)"), ("unit_charastand_common_small", "empty slot"), ("summon_nothing", "no esper"), ("quest_new", "NEW"), ("middlebutton_label_on", "ON"), ("middlebutton_label_off", "OFF"), ("minibutton_label_on", "ON"), ("minibutton_label_off", "OFF"), ("home_VC_default", "vision card"), ("mypage_icon_pq1", "panel quests"), ("mypage_icon_emblempass1", "adventurer rewards"), ("rule_icon1", "how to play"), ("unit_magic_-", "-"), ("quest_stamina", "energy"), ("quest_wave", "battles"), ("quest_level", "difficulty"), ("text_mp", "mp"), ("unit_lvup_info", "next")];
     // The equipment types a unit can use read as one row of words.
@@ -380,7 +387,8 @@ impl Ctx {
     /// battle background, which has nothing behind it.
     fn translucent(&mut self, n: u64) -> bool {
         let name = self.name(n);
-        ["monster_anime_", "unit_anime_", "battle_bg_", "gradation", "gradient", "shadow", "glow", "light", "effect", "fade"].iter().any(|k| name.contains(k))
+        // The frame of a window with only its corners painted lies over what the window holds.
+        ["monster_anime_", "unit_anime_", "battle_bg_", "gradation", "gradient", "shadow", "glow", "light", "effect", "fade", "frame_cornerdot", "bg_cornerDot"].iter().any(|k| name.contains(k))
     }
 
     fn element(&mut self, n: u64, info: &ClassInfo, r: [f32; 4]) -> Option<(Kind, String, [f32; 4])> {
@@ -408,8 +416,9 @@ impl Ctx {
             if path.is_empty() && rc == [0.0, 0.0, 118.0, 80.0] {
                 return Some((Kind::Pic, "speed".into(), r));
             }
-            // The base of the shift button in the list of a unit's skills, without a touch area.
-            if path == "spritestudio/battle/battle_animation_ext3.png" && rc == [1.0, 651.0, 500.0, 128.0] {
+            // The base of the shift button in the list of a unit's skills, without a touch area, in the
+            // two colors of the kinds of shift. (A third one, y 391, is the grey one.)
+            if path == "spritestudio/battle/battle_animation_ext3.png" && [651.0, 781.0].iter().any(|y| rc == [1.0, *y, 500.0, 128.0]) {
                 return Some((Kind::Cap, "brave shift".into(), [r[0].max(0.0), r[1], r[2], r[3]]));
             }
             return match frame(path, rc) {
@@ -566,7 +575,15 @@ impl Ctx {
                 let r = [r[0] - edge, r[1] - edge, r[2] + edge, r[3] + edge];
                 self.out.push(El { k: Kind::Cover, r: overlap(&r, &clip), s: String::new(), node: n });
             }
-            if let Some((k, s, mut r)) = self.element(n, &info, r) {
+            if let Some((k, mut s, mut r)) = self.element(n, &info, r) {
+                let color = &h[(N_COLOR - HDR) as usize..][..3];
+                if color.iter().all(|c| *c < 200) {
+                    if self.view == View::Raw && k == Kind::Img {
+                        let _ = write!(s, " color {color:?}");
+                    } else if s.starts_with("button_") {
+                        s.push_str(DIM);
+                    }
+                }
                 // A list row partly scrolled out of view is tapped on its visible part, if
                 // that is big enough to show what the row is; the cell of a skill has its name
                 // at the top.
@@ -1096,12 +1113,9 @@ fn flush(run: &mut Vec<El>, out: &mut Vec<El>) {
     }
 }
 
-/// One screen snapshot: scene name, then "id x y label" per item, top-to-bottom.
-fn snapshot(view: View) -> String {
-    let (scene, mut cx) = match scan(view) {
-        Ok(s) => s,
-        Err(e) => return format!("!{e}\n"),
-    };
+/// The scene and its elements, with the texts of bitmap fonts joined.
+fn elements(view: View) -> Result<(String, Ctx), &'static str> {
+    let (scene, mut cx) = scan(view)?;
     // Bitmap-font text is one sprite per glyph: join each parent's glyphs left to right.
     let mut out: Vec<El> = Vec::new();
     let mut run: Vec<El> = Vec::new();
@@ -1113,6 +1127,15 @@ fn snapshot(view: View) -> String {
     }
     flush(&mut run, &mut out);
     cx.out = out;
+    Ok((scene, cx))
+}
+
+/// One screen snapshot: scene name, then "id x y label" per item, top-to-bottom.
+fn snapshot(view: View) -> String {
+    let (scene, mut cx) = match elements(view) {
+        Ok(s) => s,
+        Err(e) => return format!("!{e}\n"),
+    };
     if view == View::Raw { return cx.out.iter().map(|e| format!("{} {:?} {:x} {}\n", e.k as u8, e.r.map(|v| v as i32), p(e.node + N_PARENT), e.s)).collect(); }
     route::caption(&mut cx.out);
     count_things(&mut cx.out);
@@ -1198,9 +1221,14 @@ fn decorative(name: &str) -> bool {
     name.split('_').any(|t| matches!(t, "plate" | "frame" | "bg" | "base" | "line" | "small" | "shadow" | "glow" | "charastand" | "nameplate" | "resistbg"))
 }
 
+/// The grey face of a button that is a choice and not taken ("commonR_btnS_bg-inactive-off").
+const UNCHOSEN: &str = "bg_inactive";
 /// State words in a panel's frame name ("quest_missionplate_clear" -> "+clear"); the limit
 /// burst's cell in the skill menu says "+LB", and the lit button of a choice "+selected".
 fn state(name: &str) -> String {
+    if name == UNCHOSEN {
+        return " +unselected".into();
+    }
     if name.starts_with("button_limit") {
         return " +LB".into();
     }
@@ -1267,7 +1295,16 @@ impl Item<'_> {
     }
 }
 
-fn format(scene: &str, w: f32, h: f32, els: Vec<El>, all: bool) -> String {
+fn format(scene: &str, w: f32, h: f32, mut els: Vec<El>, all: bool) -> String {
+    // The skills taken for this turn carry badges with their order, side by side for one taken twice.
+    if scene.contains("Ability") || scene.contains("Magic") {
+        let badges: Vec<(f32, f32)> = els.iter().filter(|e| e.s == "badge").map(|e| center(&e.r)).collect();
+        let on = |b: &(f32, f32), c: (f32, f32)| (b.0 - c.0).abs() < 6.0 && (b.1 - c.1).abs() < 20.0;
+        // One digit: a cost that lies under a badge has more.
+        for e in els.iter_mut().filter(|e| e.k == Kind::Text && e.s.len() == 1 && badges.iter().any(|b| on(b, center(&e.r)))) {
+            e.s = format!("+pick{}", e.s);
+        }
+    }
     // Drop what big opaque sprites hide (but not the button such a sprite is the face of),
     // then what is off screen. The header bar (rank, energy, money) shows on Home only.
     let header = els.iter().filter(|e| e.k == Kind::Bar && !scene.ends_with("HomeScene")).map(|e| e.r[3]).fold(0.0, f32::max);
@@ -1280,6 +1317,11 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>, all: bool) -> String {
             vis.push(e);
         }
     }
+    let dim: Vec<[f32; 4]> = vis.iter().filter(|e| e.s.ends_with(DIM)).map(|e| e.r).collect();
+    vis.retain(|e| !e.s.ends_with(DIM));
+    // The mark of a chosen option is drawn over the empty one.
+    let chosen: Vec<[f32; 4]> = vis.iter().filter(|e| e.s == "(on)").map(|e| e.r).collect();
+    vis.retain(|e| e.s != "(off)" || !chosen.contains(&e.r));
     // A type icon drawn on an unlit lamp ("cannot equip") says nothing.
     let unlit: Vec<[f32; 4]> = vis.iter().filter(|e| e.s == "unit_icon_off").map(|e| e.r).collect();
     vis.retain(|e| !unlit.contains(&e.r));
@@ -1316,7 +1358,7 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>, all: bool) -> String {
     }
     // The face of a button may tell its state.
     for b in &mut buttons {
-        let face = vis.iter().find(|e| e.k == Kind::Img && e.s.starts_with("button_") && e.r.iter().zip(&b.r).all(|(a, b)| (a - b).abs() < 2.0));
+        let face = vis.iter().find(|e| e.k == Kind::Img && (e.s.starts_with("button_") || e.s == UNCHOSEN) && e.r.iter().zip(&b.r).all(|(a, b)| (a - b).abs() < 2.0));
         b.state = face.map_or(String::new(), |e| state(&e.s));
     }
     // Mid-size framed panels (list cells, skill slots) group the texts drawn on them too.
@@ -1324,7 +1366,7 @@ fn format(scene: &str, w: f32, h: f32, els: Vec<El>, all: bool) -> String {
     buttons.extend(
         vis.iter()
             .filter(|e| matches!(e.k, Kind::Img | Kind::Pic) && !e.s.starts_with('[') && (0.01..if list_row(e) { 0.2 } else { 0.125 }).contains(&(area(&e.r) / (w * h))))
-            .map(|e| Item { r: e.r, state: state(&e.s), row: list_row(e), ..Default::default() }),
+            .map(|e| Item { r: e.r, state: state(&e.s), off: dim.contains(&e.r), row: list_row(e), ..Default::default() }),
     );
     let mut loose: Vec<&El> = Vec::new();
     // Texts and captions first so that plain images only name otherwise unlabeled buttons.
@@ -1683,6 +1725,108 @@ fn gesture(jni: &mut Option<touch::Jni>, from: (f32, f32), to: (f32, f32), ms: u
     "!touch failed\n".into()
 }
 
+/// A slider that chooses a number: its handle, its two arrows, the number now and the highest.
+#[derive(Debug, PartialEq)]
+struct Slider { at: (f32, f32), less: (f32, f32), more: (f32, f32), now: Option<u32>, max: Option<u32> }
+
+/// The slider among the elements of a screen, unless a window lies over it.
+fn slider(els: &[El]) -> Option<Slider> {
+    let handle = els.iter().position(|e| e.s == "num_slider_handle")?;
+    if els[handle..].iter().any(|e| e.k == Kind::Cover && contains(&e.r, center(&els[handle].r))) {
+        return None;
+    }
+    let named = |n: &str| els.iter().filter(|e| e.s == n).map(|e| center(&e.r)).collect::<Vec<_>>();
+    let at = center(&els[handle].r);
+    let arrow = |n: &str| named(n).into_iter().find(|p| (p.1 - at.1).abs() < 40.0);
+    let (less, more) = (arrow("arrow_large_l")?, arrow("arrow_large_r")?);
+    let number = |e: &El| {
+        let digits: String = e.s.chars().filter(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    };
+    // Above it stand the lowest number, the present one, and the highest ("1Times .. 7 .. 100Times").
+    let above = |x: f32| {
+        els.iter()
+            .filter(|e| e.k == Kind::Text && (10.0..150.0).contains(&(at.1 - center(&e.r).1)))
+            .map(|e| ((center(&e.r).0 - x).abs(), e))
+            .filter(|(d, _)| *d < 0.17 * (more.0 - less.0))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .and_then(|(_, e)| number(e))
+    };
+    Some(Slider { at, less, more, now: above((less.0 + more.0) / 2.0), max: above(more.0 - 0.08 * (more.0 - less.0)) })
+}
+
+/// Where the handle of a slider has been, as (x, number): the nearest points below and above the goal.
+struct Search { lo: (f32, f32), hi: (f32, f32), drags: u32 }
+
+/// How the number comes closer to the goal: tap an arrow, or drag the handle to this x.
+#[derive(Debug, PartialEq)]
+enum Nudge { More, Less, Drag(f32) }
+
+impl Search {
+    fn new(s: &Slider, max: u32) -> Search {
+        let edge = 0.06 * (s.more.0 - s.less.0);
+        Search { lo: (s.less.0 + edge, 1.0), hi: (s.more.0 - edge, max as f32), drags: 0 }
+    }
+    /// The next step from `now` with the handle at `x`. The scale of some sliders grows (the middle
+    /// of 1 to 100 is 13): every other drag goes to the middle instead of the proportion.
+    fn next(&mut self, x: f32, now: u32, goal: u32) -> Nudge {
+        // Before the first drag the handle may stand elsewhere than the number says.
+        if self.drags > 0 {
+            *(if now < goal { &mut self.lo } else { &mut self.hi }) = (x, now as f32);
+        }
+        // Near the goal the arrows count one by one.
+        if now.abs_diff(goal) <= 12 || self.drags > 12 || self.drags > 0 && self.hi.0 - self.lo.0 < 2.0 {
+            return if now < goal { Nudge::More } else { Nudge::Less };
+        }
+        self.drags += 1;
+        let (lo, hi) = (self.lo, self.hi);
+        let part = if self.drags % 2 == 0 || hi.1 <= lo.1 { 0.5 } else { ((goal as f32 - lo.1) / (hi.1 - lo.1)).clamp(0.05, 0.95) };
+        Nudge::Drag(lo.0 + part * (hi.0 - lo.0))
+    }
+}
+
+/// Set the number slider of the screen to `goal`; `None` = its far end (which may mean "no limit").
+fn set_number(jni: &mut Option<touch::Jni>, goal: Option<u32>) -> String {
+    let read = || elements(View::Screen).ok().and_then(|(_, cx)| slider(&cx.out));
+    let Some(first) = read() else { return "!no number slider on this screen\n".into() };
+    const LOCKED: &str = "!the slider does not move; is its option turned on?\n";
+    let Some(goal) = goal else {
+        let r = gesture(jni, first.at, (first.more.0, first.at.1), 500);
+        stable(250, 2000, 400);
+        let at_end = read().is_some_and(|s| s.now >= s.max || s.now.is_none());
+        return if r.is_empty() && !at_end { LOCKED.into() } else { r };
+    };
+    let Some(max) = first.max else { return "!the slider shows no number\n".into() };
+    if goal == 0 || goal > max {
+        return format!("!the number has to be 1 to {max}\n");
+    }
+    let mut search = Search::new(&first, max);
+    let (mut last, mut same) = (None, 0);
+    for _ in 0..60 {
+        let Some(s) = read() else { break };
+        // Past the highest number may stand a word ("Infinite").
+        let now = s.now.unwrap_or(max + 1);
+        if now == goal {
+            return String::new();
+        }
+        same = if last == Some(now) { same + 1 } else { 0 };
+        last = Some(now);
+        if same > 3 {
+            return LOCKED.into();
+        }
+        let (r, settle) = match search.next(s.at.0, now, goal) {
+            Nudge::More => (gesture(jni, s.more, s.more, 60), 100),
+            Nudge::Less => (gesture(jni, s.less, s.less, 60), 100),
+            Nudge::Drag(x) => (gesture(jni, s.at, (x, s.at.1), 500), 250),
+        };
+        if r.starts_with('!') {
+            return r;
+        }
+        stable(settle, 2000, 400);
+    }
+    "!the slider does not take this number\n".into()
+}
+
 fn handle(cmd: &str, jni: &mut Option<touch::Jni>) -> String {
     let mut a = cmd.split_whitespace();
     let name = a.next().unwrap_or("d");
@@ -1717,6 +1861,8 @@ fn handle(cmd: &str, jni: &mut Option<touch::Jni>) -> String {
                 None => "!no map\n".into(),
             }
         }
+        ("num", [n]) => set_number(jni, Some(*n as u32)),
+        ("num", _) => set_number(jni, None),
         ("mv", _) => moves(jni, &cmd.split_whitespace().skip(1).collect::<Vec<_>>()),
         ("i", _) => data::info(cmd[1..].trim()),
         ("own", _) => data::own(cmd[3..].trim()),
@@ -1849,7 +1995,7 @@ fn serve(port: u16) {
             let failed = r.starts_with('!');
             out += &r;
             if failed {
-                if ["t ", "s ", "x ", "mv ", "g ", "to "].iter().any(|c| cmd.starts_with(c)) {
+                if ["t ", "s ", "x ", "mv ", "g ", "to ", "num "].iter().any(|c| cmd.starts_with(c)) {
                     out += &with_info(snapshot(View::Screen));
                 }
                 break;
@@ -2054,6 +2200,98 @@ mod tests {
         assert_eq!(classify("middlebutton_label_off").1, "OFF");
         assert_eq!(classify("unavailable_ability").1, "(unavailable)");
         assert_eq!(classify("mb_unavailable").1, "(unavailable)");
+    }
+
+    #[test]
+    fn skills_of_a_turn_show_their_order_and_what_cannot_be_chosen() {
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let (left, right) = ([8.0, 775.0, 438.0, 927.0], [444.0, 775.0, 874.0, 927.0]);
+        let els = vec![
+            el(Kind::Img, left, "button_limit"),
+            el(Kind::Img, right, "button_item"),
+            el(Kind::Text, [151.0, 795.0, 285.0, 820.0], "Omnibus Omega"),
+            el(Kind::Text, [587.0, 795.0, 700.0, 820.0], "Graviton Gun"),
+            el(Kind::Text, [508.0, 893.0, 549.0, 915.0], "50"),
+            // The black copy lies over the cell of the limit burst.
+            el(Kind::Img, left, "button_limit1_dim"),
+            // Two badges side by side: taken as the first and the second skill. The second lies over the cost.
+            el(Kind::Img, [450.0, 885.0, 495.0, 935.0], "badge"),
+            el(Kind::Img, [495.0, 885.0, 562.0, 935.0], "badge"),
+            el(Kind::Text, [462.0, 893.0, 483.0, 918.0], "1"),
+            el(Kind::Text, [517.0, 893.0, 538.0, 918.0], "2"),
+        ];
+        let out = format("17BattleAbilityMenu", 900.0, 1600.0, els, false);
+        assert_eq!(out, "BattleAbilityMenu 900 1600\n0 218 807 ~Omnibus Omega +LB\n1 581 856 Graviton Gun +pick1 50 +pick2\n");
+    }
+
+    #[test]
+    fn options_say_whether_they_are_on() {
+        assert_eq!(["common_radiobutton_on", "checkbox_on_yell", "checkbox_off"].map(|n| classify(n).1), ["(on)", "(on)", "(off)"]);
+        assert_eq!(classify("commonR_btnS_bg-inactive-off").1, UNCHOSEN);
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let (off, on) = ([158.0, 352.0, 459.0, 492.0], [447.0, 352.0, 748.0, 492.0]);
+        let (first, second) = ([104.0, 688.0, 149.0, 733.0], [104.0, 748.0, 149.0, 793.0]);
+        let els = vec![
+            el(Kind::Touch, off, ""),
+            el(Kind::Img, off, "bg_blue"),
+            el(Kind::Text, [284.0, 399.0, 333.0, 437.0], "OFF"),
+            el(Kind::Img, on, UNCHOSEN),
+            el(Kind::Touch, on, ""),
+            el(Kind::Text, [578.0, 399.0, 616.0, 437.0], "ON"),
+            el(Kind::Cap, first, "(off)"),
+            el(Kind::Touch, [104.0, 688.0, 338.0, 733.0], ""),
+            el(Kind::Cap, second, "(off)"),
+            el(Kind::Touch, [104.0, 748.0, 319.0, 793.0], ""),
+            el(Kind::Cap, first, "(on)"),
+            el(Kind::Text, [156.0, 696.0, 338.0, 725.0], "on Repeat"),
+            el(Kind::Text, [156.0, 756.0, 319.0, 786.0], "on Auto"),
+        ];
+        let out = format("20MissionRepeatSetting", 900.0, 1600.0, els, false);
+        assert_eq!(out, "MissionRepeatSetting 900 1600\n0 308 422 OFF\n1 597 422 ON +unselected\n2 221 710 (on) on Repeat\n3 211 770 (off) on Auto\n");
+    }
+
+    #[test]
+    fn a_number_slider_is_read_and_searched() {
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let mut els = vec![
+            el(Kind::Pic, [91.0, 1042.0, 142.0, 1130.0], "arrow_large_l"),
+            el(Kind::Pic, [749.0, 1042.0, 800.0, 1130.0], "arrow_large_r"),
+            el(Kind::Pic, [749.0, 642.0, 800.0, 730.0], "arrow_large_r"),
+            el(Kind::Text, [97.0, 923.0, 548.0, 952.0], "Set the number of times"),
+            el(Kind::Text, [410.0, 987.0, 427.0, 1028.0], "7"),
+            el(Kind::Text, [109.0, 999.0, 179.0, 1028.0], "1Times"),
+            el(Kind::Text, [665.0, 999.0, 757.0, 1028.0], "100Times"),
+        ];
+        assert_eq!(slider(&els), None, "arrows without a handle belong to something else");
+        els.push(el(Kind::Img, [130.0, 1031.0, 218.0, 1144.0], "num_slider_handle"));
+        let s = Slider { at: (174.0, 1087.5), less: (116.5, 1086.0), more: (774.5, 1086.0), now: Some(7), max: Some(100) };
+        assert_eq!(slider(&els), Some(s));
+        els.push(el(Kind::Cover, [0.0, 500.0, 900.0, 1200.0], ""));
+        assert_eq!(slider(&els), None, "a window over it");
+        els.pop();
+        els[4].s = "Infinite".into();
+        assert_eq!(slider(&els).map(|s| (s.now, s.max)), Some((None, Some(100))));
+
+        // The number under the handle for scales that grow in step, or as those of the autoplay do.
+        for (max, scale) in [(376, (|part| 1.0 + part * 375.0) as fn(f32) -> f32), (100, |part| 100f32.powf(part)), (9999, |part| 1.0 + part * part * 9998.0)] {
+            for goal in (1..=max).step_by(if max > 1000 { 7 } else { 1 }) {
+                let track = Slider { at: (400.0, 0.0), less: (100.0, 0.0), more: (800.0, 0.0), now: None, max: None };
+                // The handle stands in the middle, but the page has remembered the highest number.
+                let (mut search, mut x, mut now, mut steps) = (Search::new(&track, max), 450.0, max + 1, 0);
+                while now != goal {
+                    steps += 1;
+                    assert!(steps <= 60, "{goal} of {max} not found: {now} at {x}");
+                    match search.next(x, now, goal) {
+                        Nudge::More => now += 1,
+                        Nudge::Less => now -= 1,
+                        Nudge::Drag(to) => {
+                            x = to.round();
+                            now = scale(((x - 142.0) / 616.0).clamp(0.0, 1.0)).round() as u32;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

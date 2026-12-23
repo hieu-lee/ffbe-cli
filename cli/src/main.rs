@@ -19,6 +19,7 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               in battle it waits until the attacks are over
  hits         when the last `x` hit and for how much; a gap that ends a chain starts a new line (last)
  k KEY        key (back|home|menu|enter|N)       w ms         wait
+ num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
               summon up to the list of its results; from that list, closes it
  start        launch the game; wake it when it sleeps, relaunch it when it hangs
@@ -35,6 +36,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               banner event monster; takes the rest of the line, like own
  own [KIND] [NAME]   what the save owns, with counts (worn = in the active party; each party
               has its own gear)
+ own trust TEXT   the trust rewards (TMR, STMR) of your units with TEXT in what they do (evade,
+              provoke, stop, death, chain cap, a name), your progress, and your trust moogles
  st           effective stats and gear of the active party
  st UNIT      all totals of an owned unit (party slot 1-6, name part, or NAME#2 for the
               second match; 'NAME shift' = Brave Shift form)
@@ -55,7 +58,7 @@ T = id from the last printed screen | x,y | label text (case-insensitive; exact,
     in a list type whole words: a part of a word is slow, it searches the whole list first
 -c  show item centers (x y); the screen counts as 900 wide at any size
 Output: scene, then 'id label' top-to-bottom; '~' disabled, '»' dialog, '?x,y' unlabeled
-button, [name] picture/sprite, LBn% limit gauge, +word panel state.";
+button, [name] picture/sprite, LBn% limit gauge, +word panel state, (on)/(off) a mark to tap.";
 
 /// Shell single-quoted string.
 fn sq(s: &str) -> String {
@@ -132,6 +135,7 @@ impl Dev {
                 ("t", 4) | ("s", 6) => v.last()?.parse::<f32>().ok(),
                 ("x", _) => Some(v.iter().skip(3).step_by(3).filter_map(|f| f.parse().ok()).fold(0.0, f32::max) * 50.0 + 20000.0), // may stand still for a cut-in
                 ("g" | "to", _) => Some(120000.0), // a long walk, many screens
+                ("num", _) => Some(60000.0),
                 ("mv", n) => Some(30000.0 * (n - 1) as f32),
                 _ => None,
             }
@@ -283,7 +287,8 @@ fn find_label(items: &Items, t: &str, sure: bool) -> Option<(f32, f32)> {
     let t = t.to_lowercase();
     let word = |c: Option<char>| c.is_some_and(char::is_alphabetic);
     let rank = |l: &str| {
-        let l = l.trim_start_matches(['~', '»']).to_lowercase();
+        let l = l.trim_start_matches(['~', '»']);
+        let l = l.strip_prefix("(on) ").or(l.strip_prefix("(off) ")).unwrap_or(l).to_lowercase();
         let whole = |i: usize| !word(l[..i].chars().next_back()) && !word(l[i + t.len()..].chars().next());
         let at = l.match_indices(&t).map(|m| m.0).find(|i| whole(*i)).or_else(|| l.find(&t).filter(|_| !sure))?;
         Some(match at {
@@ -304,7 +309,7 @@ fn is_move(m: &str) -> bool {
 
 /// The words of a name, up to the next command; a quoted name may hold any word.
 fn name<'a>(cmd: &str, a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
-    const COMMANDS: [&str; 18] = ["s", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "chain", "map", "mv", "go", "raw"];
+    const COMMANDS: [&str; 19] = ["s", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "chain", "map", "mv", "go", "raw"];
     let mut words = vec![need(cmd, a.next())];
     while let Some(w) = a.next_if(|w| !COMMANDS.contains(w)) {
         words.push(w);
@@ -631,6 +636,14 @@ fn main() {
                 print!("{out}");
                 exit(i32::from(out.starts_with('!')));
             }
+            "num" => {
+                let n = need("num", a.next());
+                if n != "max" && !n.parse::<u32>().is_ok_and(|n| (1..100_000).contains(&n)) {
+                    die("num: a number or max expected");
+                }
+                s.refresh(); // the page with the slider may still open
+                s.push(Step::Agent(format!("num {n}")));
+            }
             "mv" => {
                 let mut seq = Vec::new();
                 while let Some(m) = a.next_if(|m| is_move(m)) {
@@ -809,6 +822,8 @@ mod tests {
         let names = parse_screen("S 1 1\n0 1 1 Boost accuracy\n1 2 2 Embracer of Freedom Sabin lv 1\n2 3 3 ~Curada\n3 4 4 ~Rain LB25%\n");
         assert_eq!((find_label(&names, "cura", true), find_label(&names, "sabin", true)), (None, Some((2.0, 2.0))));
         assert_eq!(find_label(&names, "rain lb", true), Some((4.0, 4.0)));
+        let options = parse_screen("S 1 1\n0 1 1 Auto Battle Settings\n1 2 2 (off) Auto\n2 3 3 (on) Repeat\n");
+        assert_eq!(["auto", "repeat"].map(|t| find_label(&options, t, true)), [Some((2.0, 2.0)), Some((3.0, 3.0))], "the mark is no part of the name");
     }
 
     #[test]
@@ -864,6 +879,7 @@ mod tests {
         assert!(Dev::nc("t 1 2 5000;s 1 2 3 4 2000").contains("timeout 37 "));
         assert!(Dev::nc("mv u3 r5").contains("timeout 90 "));
         assert!(Dev::nc("x 1 2 400 3 4 0").contains("timeout 70 "));
+        assert!(Dev::nc("num 300").contains("timeout 90 "));
         assert!(Dev::nc("g 3 4").contains("timeout 150 "));
     }
 

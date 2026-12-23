@@ -844,6 +844,15 @@ impl Show<'_> {
         }
     }
 
+    /// Lines for the skills that those shown so far unlock.
+    fn unlocked(&mut self) {
+        while !self.refs.is_empty() {
+            for id in std::mem::take(&mut self.refs) {
+                self.skill("+", &id);
+            }
+        }
+    }
+
     /// One skill on its own line, once.
     fn skill(&mut self, label: &str, id: &str) {
         if matches!(id, "" | "0") || !self.seen.insert(id.to_string()) {
@@ -1118,11 +1127,7 @@ fn info_in(root: &str, q: &str) -> String {
         let ids: Vec<String> = found.iter().filter(|m| m.kind.tag == k.tag && m.name == best.name).map(|m| m.id.clone()).collect();
         show.monster(&ids, &best.name);
     }
-    while !show.refs.is_empty() {
-        for id in std::mem::take(&mut show.refs) {
-            show.skill("+", &id);
-        }
-    }
+    show.unlocked();
     let mut o = format!("{} {} {}", best.id, k.tag, best.name);
     if !head.is_empty() {
         let _ = write!(o, " {}", head.join(" "));
@@ -1185,12 +1190,81 @@ fn own_in(root: &str, q: &str) -> String {
     let Ok(save) = std::fs::read_to_string(format!("{root}/state/campaign.json")) else { return format!("!no save under {root}\n") };
     let db = Db::new(root.into());
     let q = q.trim();
+    if let Some(want) = q.strip_prefix("trust").filter(|w| w.is_empty() || w.starts_with(' ')) {
+        return trust(&db, &save, &want.to_lowercase());
+    }
     let list = |only: Option<&str>, want: &str| owned(&db, &save, only, &want.to_lowercase());
     let Some(k) = kind(q.split_whitespace().next().unwrap_or("")) else { return list(None, q) };
     let rest = q.split_once(' ').map_or("", |x| x.1).trim();
     // A kind word may also start a name: "Magic Choker".
     let whole = if rest.is_empty() { None } else { Some(list(None, q)).filter(|o| !o.starts_with('!')) };
     whole.unwrap_or_else(|| list(Some(k.tag), rest))
+}
+
+/// `own trust TEXT`: the trust rewards of the owned units, and what each does, with all words of
+/// `want` (lower case) in the line; before them the moogles that raise trust.
+fn trust(db: &Db, save: &str, want: &str) -> String {
+    let percent = |points: &str| points.trim_matches('"').parse::<u32>().unwrap_or(0) / 10;
+    // Trust moogles by what they give; the best progress of each unit, with the number of them.
+    let mut moogles: [BTreeMap<u32, u32>; 2] = Default::default();
+    let mut units: BTreeMap<String, (u32, [u32; 2])> = BTreeMap::new();
+    for u in members(part(save, "roster")) {
+        let id = field(u, "master_id").unwrap_or_default();
+        let points = members(part(u, "affinity_points"));
+        let points = [0, 1].map(|i| points.get(i).map_or(0, |p| percent(p)));
+        if let Some(i) = ["904", "906"].iter().position(|p| id.starts_with(p)) {
+            *moogles[i].entry(points[i]).or_default() += 1;
+            continue;
+        }
+        let e = units.entry(id).or_default();
+        *e = (e.0 + 1, [0, 1].map(|i| e.1[i].max(points[i])));
+    }
+    let mut o = String::new();
+    for (name, m) in ["trust moogles", "super trust moogles"].iter().zip(&moogles) {
+        let m: Vec<String> = m.iter().rev().map(|(percent, n)| format!("{percent}% x{n}")).collect();
+        let _ = writeln!(o, "{name}: {}", if m.is_empty() { "none".into() } else { m.join(", ") });
+    }
+    // What players call an effect may also stand in a name.
+    let has = |line: &str, word: &str| line.contains(word) || match word {
+        "provoke" => line.contains("draw attacks+"),
+        "death" => line.contains("ko immune"),
+        _ => false,
+    };
+    let words: Vec<&str> = want.split_whitespace().collect();
+    if words.is_empty() {
+        o.push_str("own trust TEXT lists the rewards of your units with TEXT: evade, provoke, stop, death, chain cap, killer, a unit's name ..\n");
+        return o;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for (id, (count, progress)) in &units {
+        let row = db.mst("UNIT", "3HriTp6B").get(id);
+        let grown = field(&row, "9fW0TePj").is_some_and(|r| r == "7");
+        for (i, (label, key)) in [("TMR", TMR), ("STMR", STMR)].into_iter().enumerate() {
+            let reward = field(&row, key).unwrap_or_default();
+            let mut part = reward.split(':');
+            let (Some(k), Some(thing)) = (part.next().and_then(|num| KINDS.iter().find(|k| k.num == num)), part.next()) else { continue };
+            // Its effects, without where it comes from.
+            let end = k.fields.iter().position(|f| matches!(f, Rows(r) if matches!(r.table, "RECIPE" | "UNIT"))).unwrap_or(k.fields.len());
+            let mut show = Show { db, lines: Vec::new(), seen: HashSet::new(), refs: Vec::new(), num: k.num, drops: false, filter: String::new(), currency: String::new() };
+            let head = show.row(thing, &db.mst(k.mst.0, k.mst.1).get(thing), &k.fields[..end], false);
+            show.unlocked();
+            let many = if *count > 1 { format!(" x{count}") } else { String::new() };
+            let locked = if i == 1 && !grown { " (from 7*)" } else { "" };
+            let mut l = format!("{label} {}% {}{many}{locked}: {thing} {} {}", progress[i], db.name("unit", id), k.tag, db.name(k.tag, thing));
+            for x in head.iter().chain(&show.lines) {
+                let _ = write!(l, "{}{x}", if show.lines.contains(x) { "; " } else { " " });
+            }
+            let low = l.to_lowercase();
+            if words.iter().all(|w| has(&low, w)) {
+                lines.push(l);
+            }
+        }
+    }
+    if lines.is_empty() {
+        lines.push("!no unit of yours has such a reward".into());
+    }
+    lines.sort();
+    o + &lines.join("\n") + "\n"
 }
 
 /// What the save holds of one kind or all, with `want` (lower case) in its line.
@@ -1554,6 +1628,27 @@ pub mod tests {
         g.write("data/static/text_decoded/F_TEXT_UNITS_NAME.ndjson", "{\"key\":\"MST_UNIT_NAME_1\",\"v\":[\"A\"]}\n{\"key\":\"MST_UNIT_NAME_2\",\"v\":[\"B\"]}\n");
         g.write("data/static/mst_decoded/F_UNIT_MST.ndjson", "{\"3HriTp6B\":\"1\",\"9fW0TePj\":\"7\",\"5Mgpv8hJ\":\"1\"}\n{\"3HriTp6B\":\"2\",\"9fW0TePj\":\"7\",\"5Mgpv8hJ\":\"2\"}\n");
         assert_eq!(own_in(&g, "unit"), "1 unit A NV L1 LB1\n2 unit B NV+ L1 LB1\n");
+    }
+
+    #[test]
+    fn trust_rewards_are_found_by_what_they_do() {
+        let g = game("trust");
+        g.write("data/static/mst_decoded/F_UNIT_MST.ndjson", "{\"3HriTp6B\":\"100000202\",\"9fW0TePj\":\"5\",\"9mu4boy7\":\"21:302000100:1:1000:10:30:50\",\"C74EmZ1I\":\"21:302000100:1:1000:0:0:500\"}\n");
+        g.write("state/campaign.json", r#"{"roster":[{"master_id":"100000202","affinity_points":["","0"]},{"master_id":"100000202","affinity_points":["130",""]},
+            {"master_id":"904000105","affinity_points":["1000",""]},{"master_id":"904000105","affinity_points":["500",""]},{"master_id":"904000105","affinity_points":["1000",""]}]}"#);
+        let moogles = "trust moogles: 100% x2, 50% x1\nsuper trust moogles: none\n";
+        assert_eq!(own_in(&g, "trust mastery sword"), format!("{moogles}STMR 0% Lasswell x2 (from 7*): 302000100 gear Broadsword sword atk12; Edge Mastery: LB dmg+50%\nTMR 13% Lasswell x2: 302000100 gear Broadsword sword atk12; Edge Mastery: LB dmg+50%\n"));
+        g.write("data/static/mst_decoded/F_EQUIP_ITEM_MST.ndjson", "{\"J1YX9kmM\":\"302000100\",\"zPu2iUK8\":\"1\"}\n");
+        assert_eq!(own_in(&g, "trust death lasswell").matches("KO immune").count(), 2);
+        g.write("data/static/mst_decoded/F_EQUIP_ITEM_MST.ndjson", "{\"J1YX9kmM\":\"302000100\",\"t42Xb3jV\":\"10\"}\n");
+        assert_eq!(own_in(&g, "trust + secret edge").matches("+ Secret Edge").count(), 2, "a skill that another one unlocks");
+        let ability = |ty: &str| format!("{{\"Ga5V42LZ\":\"10\",\"KosY4a18\":\"1\",\"2kq0BpnD\":\"{ty}\",\"Ha9G5sCS\":\"30\"}}\n");
+        g.write("data/static/mst_decoded/F_ABILITY_MST.ndjson", &ability("24"));
+        assert_eq!(own_in(&g, "trust provoke").matches("draw attacks+30%").count(), 2);
+        g.write("data/static/mst_decoded/F_ABILITY_MST.ndjson", &ability("25"));
+        assert!(own_in(&g, "trust provoke").contains("!no unit"), "one that lowers it is no help");
+        assert_eq!(own_in(&g, "trust evade"), format!("{moogles}!no unit of yours has such a reward\n"));
+        assert!(own_in(&g, "trust").starts_with(&format!("{moogles}own trust TEXT")));
     }
 
     #[test]

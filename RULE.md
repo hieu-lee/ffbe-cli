@@ -100,7 +100,8 @@ acted. The turn ends when all have acted; the next screen comes when the foes ar
   a single foe then waits for a tap on the target), and `t UNIT` casts it.
 - **Defend**: `sw UNIT d150 t UNIT`. **Items** (packed before the quest): `sw UNIT l250`.
 - **Skills cast several times a turn** ("cast 3/turn"): pick that skill, then the picks, one by
-  one: `sw Ingus r250 t "Triple Determined Knight" t Fira t Fira t Fira t Ingus`.
+  one: `sw Ingus r250 t "Triple Determined Knight" t Fira t Fira t Fira t Ingus`. Tap the target of a pick
+  for an ally right after it: `t Prayer t Rain t Prayer t Clive`. `~` = cannot be chosen now.
 - **Brave Shift** (units with it): `sw UNIT r250 t "brave shift" t list_return`. The other form has
   other skills and often its own role; `st "UNIT shift"` shows it.
 - **Repeat**: `t reload` queues everybody's commands of the last turn, `t memory` carries them out.
@@ -123,12 +124,14 @@ ATK² / DEF  (magic: MAG² / SPR)
 
 1. **ATK/MAG counts squared.** Passive stat % adds up to a cap (400%, Neo Vision+ 600%); `st` shows
    `(+25 over)` for what is wasted. The leader skill comes on top of that cap.
-2. **Buffs and breaks**: only the highest ATK buff, DEF break, and element imperil count, so two
-   casters of the same effect waste a turn. LB damage boosts are different: those active at the
-   same time add up.
+2. **Buffs and breaks**: of each kind only the highest one counts: ATK buff, LB damage buff, element
+   damage buff, killer buff, DEF break, element imperil, weapon imperil. A second caster of the same
+   effect, or the same skill twice on one ally, wastes the action. What comes from another source adds
+   up: passives (up to their cap), the best buff, and the field.
 3. **Break** DEF against physical attackers and SPR against magical ones.
 4. **Element**: imperil it, hit a weakness (`res Fire -50%` in the skill list), avoid a
    resistance. Amplify fields are for one element: build the party around one element.
+   A field is another kind than a buff or an imperil: both count.
 5. **Killers**: a bonus against a race, capped at 300. `ffbe i MONSTER` tells the race,
    `st UNIT +dragon` the gear that helps. A killer for the wrong race is worth nothing.
 6. **Chain**: a hit chains when it comes from **another unit** than the last hit on that foe, at
@@ -138,6 +141,29 @@ ATK² / DEF  (magic: MAG² / SPR)
 7. The **finisher** lands on the top of the chain (next section).
 
 Order in a turn: imperils and breaks, buffs, then the chainers together, then the finisher.
+
+**Limit burst level.** `i UNIT` shows a limit burst at its highest level, and behind it what it does before:
+`L1: 12900LB x150, L40: x150` next to `mag x1100` means that this one is seven times weaker up to
+level 40, and only the awakened unit (NV+, `awaken to` in `i UNIT`) gets to 50. Many newer ones are nearly at
+full strength from level 1 (`L1: x620, L40: x740`); `other effects` there means that too much differs to list. `own unit` shows the level (`LB1`). So look there
+before you choose the finisher.
+
+### Kill on turn 1
+
+A boss that is dead after turn 1 does nothing. Build the party for that:
+
+1. **Leader** with the biggest leader skill (+2000%), and party members of its categories. It counts
+   more than all gear together.
+2. **One finisher**: the limit burst with the highest `x` at its present level. Its gauge has to be full
+   on turn 1: an ally has to fill it (`other ally: .. LB+6000`), because `Fill LB` costs the turn.
+3. The buffer and breaker: DEF/SPR break, element imperil, weapon imperil on the boss, then the buff
+   with LB damage on the finisher. One cast on each unit; use the rest for a second damage dealer.
+4. **Companion** for what the party lacks: element damage buff for all, killer against all races, a higher
+   imperil. `battle start:` effects cost no action.
+5. The others chain with the finisher's element (next section).
+
+Multiply it all before the fight, cut each attack at 10 billion before the chain ("Damage limit" below), and
+compare with the HP. With several times the HP in hand nothing can go wrong.
 
 ### Land the finisher on the top of the chain
 
@@ -218,21 +244,22 @@ With doublehand at its cap, a weapon with 50 ATK more gives 250.
 **Dual wield** makes a unit use its physical abilities once per weapon, but not limit bursts,
 magic, or evocations. For an LB attacker one strong setup counts, not the second swing.
 
-**Damage limit: 9,999,999,999 for each hit** (10 billion). Everything above it is lost. It is a limit
-per hit, not per attack: an attack of 10 hits can do 100 billion.
+**Damage limit: 9,999,999,999 for each attack** (10 billion). The game computes the damage of the whole
+attack first, cuts it at this limit, splits it over the hits, and only then multiplies each hit with the
+chain. (A limit burst at the limit shows it: each of its hits of 3% does 300,000,000. The hits are not
+equal: in many limit bursts the last ones carry a third or more, and those have to be on top of the chain.) So:
 
-- **One-hit finishers** meet it first. Once their hit reaches 10 billion, more ATK, killers,
-  or a better chain do nothing for them.
-- Then **take gear away from the finisher and give it to a unit with many hits**, as long as the
-  finisher still reaches the limit. Damage grows with ATK squared: with twice the needed damage
-  it can lose about 30% of its ATK, with four times half.
+- An attack at the limit gains nothing from more ATK, killers, or imperils. **Only the chain still counts**: an
+  attack of many hits on top of a chain of x5 does up to 50 billion. (Seen up to 15.6 billion so far, with 24 hits.)
+- Then **take gear away from the finisher and give it to the next damage dealer**, as long as the finisher
+  still reaches the limit. Damage grows with ATK squared: with twice the needed damage it can lose about 30% of
+  its ATK, with four times half.
 - Leave a margin for the random 0.85 and the low end of the weapon range: aim at about 1.3 times
   the limit on average, or use a weapon with a narrow range.
-- `t "Damage Details"` on the result page lists each unit's damage. A one-hit finisher that shows
-  exactly 9,999,999,999 is at the limit: it has gear to give. `i UNIT` shows `9hit` for the
-  number of hits.
-- Once the party reaches the limit, only more hits do more damage: then a unit with many hits
-  beats a one-hit finisher.
+- `t "Damage Details"` on the result page lists the sum of each unit's damage. Exactly 9,999,999,999 = one attack at
+  the limit without a chain; more = a chain, or several attacks.
+- Bosses with hundreds of billions of HP need more attacks at the limit: a skill cast several times, dual wield,
+  and more than one finisher.
 
 **Slots that are easy to waste**
 
@@ -312,8 +339,9 @@ Cheapest first:
    menu has `leaderchange`. A leader skill of +500% ATK is more than any gear.
 4. **Level**: experience units and quests. Spend them on the units that you keep, damage dealers
    first. `awaken to` in `i UNIT` lists what the next step needs.
-5. **Trust and Super Trust rewards**, abilities and materia: long projects, only for units of the
-   final party.
+5. **Trust rewards** (TMR, STMR): `own trust TEXT` lists those of your units by what they do. A trust moogle of 100%
+   gives one at once, whatever the rarity of the unit; a super trust moogle needs an NV or 7* unit. The shops of
+   series events sell both for the certificates of 3 or 4 runs. Fuse them at `Enhance/Awaken`, `Awaken Unit/Obtain`.
 6. **EX awakening** needs fragments of the same unit (from converting copies) and pearls. Ask
    before you convert.
 
@@ -321,6 +349,14 @@ Choose units by role and by what they share: same element, category (leader skil
 family. `i UNIT` shows all of it.
 
 ## 7. Lapis for free, in order of worth
+
+**Series events first** (`ffbe i event NAME` says `Series Event`; there are about 18). Quests did not cost energy when
+this was written. The highest level pays 100 lapis for each run, points with more lapis, and certificates for
+the event's shop and box summon. `Exchange Shop` on its page sells pearls, super trust moogles, and
+Azure Pearls (awakening to NV+). EX units in the party add points; the first clear of each level pays 100 lapis.
+Let the game repeat it by itself: on the start page `t repeatsetting t ON num max t OK t departure` (the far end of
+the slider means no limit). In a battle `t repeatswitch` ends it, `t auto` finishes the run.
+`Gil Snapper Tower` from these shops is an item that sells for 500,000 gil (`to item t Items t sell`).
 
 1. **Story quests**: 20 for completing each, 10 for each objective. They also open the maps,
    espers, and features (arena, expeditions). `NEW` rows and rows below `★3/3` are your list.

@@ -36,6 +36,7 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               in battle it waits until the attacks are over
  hits         when the last `x` hit and for how much; a gap that ends a chain starts a new line (last)
  k KEY        key (back|home|menu|enter|N)       w ms         wait (up to 600000)
+ num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
               summon up to the list of its results; from that list, closes it
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
@@ -51,6 +52,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               banner event monster; takes the rest of the line, like own
  own [KIND] [NAME]   what the save owns, with counts (worn = in the active party; each party
               has its own gear)
+ own trust TEXT   the trust rewards (TMR, STMR) of your units with TEXT in what they do (evade,
+              provoke, stop, death, chain cap, a name), your progress, and your trust moogles
  chain A / B x2 ..   best tap frames for `x` to chain 2-6 attacks (ability, LB, magic, or a
               unit's normal attack; x2 = cast twice), with hits and damage multipliers;
               `finish C +200` = C has to land on the top of the chain, its chaincap is 200;
@@ -111,7 +114,12 @@ Steps run in order:
   (`t 450,800`).
 
 Shops: each product is one line, `Potion Held 0 coin 100 ..`; tapping it opens the page to buy it:
-`ffbe t Potion t buy_town t yes t ok`.
+`ffbe t Potion t buy_town t yes t ok`. A slider chooses how many: `num 300` sets it, `num max` moves
+it to its far end.
+
+Options: `(on)` and `(off)` before a line are marks to tap, and `+unselected` is a choice not taken.
+On the start page of a quest, `ffbe t repeatsetting t ON num max t OK t departure` lets the game repeat
+the quest by itself, until `t repeatswitch` in a battle.
 
 Gear: `ffbe t unit t Rain t equip t "lhand Empty" t "Leather Shield"` puts on one piece; `st rain +def`
 tells which. The esper slot is under the unit on the `UnitTop` screen (`no esper`). `ffbe to craft t
@@ -133,15 +141,15 @@ Battle: foes are items with their HP; tap one to make it the `+target`. A unit p
 default); no `cmd=` means the unit has acted or cannot act. Ailments follow the HP of units and
 foes: `353/581 sleep 2t`. Swiping only changes the command: down for
 defend, left for the items packed before the quest (`itemedit` on the departure page), or right
-for abilities, magic, and LB (marked `+LB`), then pick an entry; `(unavailable)` and the like
-say why one cannot be used. What needs a target waits for a tap on a unit or foe. Tap the
+for abilities, magic, and LB (marked `+LB`), then pick an entry. One with `~` cannot be chosen
+now; `(unavailable)` and the like say why. `brave shift` is the button that changes the form. What needs a target waits for a tap on a unit or foe. Tap the
 panel afterwards. The turn ends once every unit has acted. One call can do a whole turn, for
 example an LB, a defend, and an attack: `ffbe sw Rain r250 t +LB t Rain sw Lasswell d150 t
 Lasswell t Grim`. `auto` toggles auto battle, `speed` (`speed x1` to `speed x3`) cycles the
 battle speed, and `memory` repeats the last turn's commands. The skill menu also lists the
 target's non-zero resistances (`res Fire -50%`). A skill that casts several times (`Triple
-Helt`) takes its picks next, the number of picks shows after each: `t "Triple Helt" t Firaga t
-Firaga t Enlightga`. Espers can be evoked at `evoke gauge 10/10` (no line while it is empty).
+Helt`) takes its picks next, and each shows its order (`+pick1 +pick2`): `t "Triple Helt" t Firaga t
+Firaga t Enlightga`. A pick for an ally asks for its target at once, before the next pick. Espers can be evoked at `evoke gauge 10/10` (no line while it is empty).
 Use `i <unit name>` to plan: for example, a companion whose abilities "fill LB gauge for all
 allies" makes LB missions easy.
 
@@ -166,9 +174,12 @@ and `event` names are searched when their kind is given (banners and events also
 else matches). For example, `ffbe i excalibur`, `ffbe i 100044937 /stance`, `ffbe i banner
 ellesperis`, `ffbe i life orb /drop`.
 
-- `phys x400 ice 8hit` is a damage modifier of 400 (LB: at its highest level), `3t` is three
-  turns, `*` cannot be dispelled, and `[every 4t]` and `[1/battle]` limit the use. `chain` names
-  the chain family. LB costs and fills are in gauge points (100 for each crystal).
+- `phys x400 ice 8hit` is a damage modifier of 400, `3t` is three turns, `*` cannot be
+  dispelled, and `[every 4t]` and `[1/battle]` limit the use. `chain` names the chain family.
+  An LB is shown at its highest level; `L1: 12900LB x150, L40: x150` behind it is what is
+  different at those levels, or `other effects` when that is much (level 41 to 50 need the
+  awakening to NV+). LB costs and fills are in gauge
+  points (100 for each crystal).
 - A unit's lines start with the condition: rarity (`6*`), level (`L80`), or EX awakening
   (`EX2`). `+` lines are skills that other skills unlock; `enhanced` is the last tier of an
   ability enhancement.
@@ -183,6 +194,9 @@ ellesperis`, `ffbe i life orb /drop`.
   banner that has a unit in its pool but does not feature it is not listed.
 - `x9` before a mission line counts equal missions. Long lists end with `+N more`; with a
   `/TEXT` they are complete.
+- `own trust evade` lists the trust rewards (TMR and STMR) of the owned units that say `evade`, with
+  the progress of each; before them stand the trust moogles you have. `(from 7*)` = the unit
+  has to be 7* or Neo Vision first.
 - `own gear sword` lists what the save has. `(2 worn)` counts equipped copies, also of materia,
   vision cards, and the espers of the active party. Each party keeps its own gear, so `own`
   and `st` tell what the units wear in the active one; the rest is free there.

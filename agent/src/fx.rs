@@ -615,14 +615,24 @@ pub fn skill(db: &Db, id: &str, depth: u8, refs: &mut Vec<String>) -> String {
     let (cost, only) = terms(db, &row);
     let mut o = cost;
     let mut params = f("Ha9G5sCS");
+    let mut levels: Vec<(u32, String, String)> = Vec::new();
     if kind == "lb" {
         // Damage and cost at the highest LB level.
-        if let Some(l) = db.mst("LIMITBURST_LV", "PR2HIc71").rows("PR2HIc71", id).into_iter().max_by_key(|l| val(&field(l, "7wV3QZ80").unwrap_or_default()) as u32) {
-            params = field(&l, "Ha9G5sCS").unwrap_or(params);
-            let _ = write!(o, "{}LB", field(&l, "7LIoPpG9").unwrap_or_default());
+        let level = |l: &String| (val(&field(l, "7wV3QZ80").unwrap_or_default()) as u32, field(l, "7LIoPpG9").unwrap_or_default(), field(l, "Ha9G5sCS").unwrap_or_default());
+        levels.extend(db.mst("LIMITBURST_LV", "PR2HIc71").rows("PR2HIc71", id).iter().map(level));
+        levels.sort();
+        if let Some((_, cost, p)) = levels.last() {
+            params = p.clone();
+            let _ = write!(o, "{cost}LB");
         }
     }
-    let fx = effects(db, id, kind, &|k| if k == "Ha9G5sCS" { params.clone() } else { f(k) }, depth, refs);
+    let show = |params: &str, refs: &mut Vec<String>| effects(db, id, kind, &|k| if k == "Ha9G5sCS" { params.to_string() } else { f(k) }, depth, refs);
+    let fx = show(&params, refs);
+    // What it does at the levels where a unit starts and where one that is not awakened ends.
+    let max = levels.last().map_or(0, |l| l.0);
+    levels.retain(|l| l.0 == max || l.0 == 1 || l.0 == 40);
+    levels.iter_mut().for_each(|l| l.2 = if l.0 == max { fx.clone() } else { show(&l.2, &mut Vec::new()) });
+    let weaker = lb_levels(&levels);
     // A wrapper has the cost of the skill in it.
     if o.is_empty() || fx.starts_with(&o) {
         o = fx;
@@ -635,7 +645,34 @@ pub fn skill(db: &Db, id: &str, depth: u8, refs: &mut Vec<String>) -> String {
             o.push_str(&family);
         }
     }
-    o + &only
+    o + &weaker + &only
+}
+
+/// "; L1: 12900LB x150, L40: x150" = cost and damage of a limit burst at the levels (level, cost,
+/// effects) before the last one, as far as they differ from it: the words of the effects that are
+/// others there, of more than three only the damage ("x500 other effects").
+fn lb_levels(levels: &[(u32, String, String)]) -> String {
+    let Some(((_, cost, fx), before)) = levels.split_last() else { return String::new() };
+    let top: Vec<&str> = fx.split(' ').collect();
+    let mut o = String::new();
+    for (level, c, fx) in before {
+        let words: Vec<&str> = fx.split(' ').collect();
+        let mut other: Vec<&str> = words.iter().zip(&top).filter(|(a, b)| a != b).map(|x| *x.0).collect();
+        let c = if c == cost { String::new() } else { format!(" {c}LB") };
+        let mut more = "";
+        if words.len() != top.len() {
+            // Not word against word: nothing to compare.
+            (other, more) = (Vec::new(), " other effects");
+        } else if other.len() > 3 {
+            other.retain(|w| w.strip_prefix('x').is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit())));
+            more = " other effects";
+        }
+        let less = other.iter().map(|w| format!(" {}", w.trim_end_matches(';'))).collect::<String>() + more;
+        if !(less.is_empty() && c.is_empty()) {
+            let _ = write!(o, "{}L{level}:{c}{less}", if o.is_empty() { "; " } else { ", " });
+        }
+    }
+    o
 }
 
 /// The effects of a skill whose fields `f` gives, with their targets. In those of a monster's
@@ -712,6 +749,30 @@ mod tests {
         assert_eq!(show("0,11", "<equip index=1>, <equips index=2>"), "any weapon, instrument");
         assert_eq!(show("4", "<if cond=param;3/ne/blank>x</if><calc form=param;1-1 var=1><calc form=var;1*param;1>"), "12");
         assert_eq!(show("0,20", "ATK: <param index=1>%<t>DEF: <param index=2>%"), "DEF: 20%");
+    }
+
+    #[test]
+    fn a_limit_burst_says_how_weak_its_low_levels_are() {
+        let l = |rows: &[(u32, &str, &str)]| lb_levels(&rows.iter().map(|r| (r.0, r.1.to_string(), r.2.to_string())).collect::<Vec<_>>());
+        let kuja = [(1, "12900", "DEF-87% 4t; mag x150 fire 24hit"), (40, "9000", "DEF-87% 4t; mag x150 fire 24hit"), (50, "9000", "DEF-87% 4t; mag x1100 fire 24hit")];
+        assert_eq!(l(&kuja), "; L1: 12900LB x150, L40: x150");
+        assert_eq!(l(&kuja[..2]), "; L1: 12900LB", "the damage does not grow before level 40");
+        assert_eq!(l(&[(1, "6000", "allies: HP+2000; DEF+50% 3t"), (20, "6000", "allies: HP+3000; DEF+50% 3t")]), "; L1: HP+2000");
+        assert_eq!(l(&[(1, "6000", "DEF-50% 3t; phys x300 9hit"), (25, "6000", "DEF-74% 3t; phys x540 9hit")]), "; L1: DEF-50% x300");
+        assert_eq!(l(&[(1, "6000", "ATK-55% DEF-45% SPR-35% 3t; phys x500 xyz"), (20, "6000", "ATK-74% DEF-64% SPR-54% 3t; phys x1450 xyz")]), "; L1: x500 other effects");
+        assert_eq!(l(&[(1, "6000", "phys x300"), (25, "6000", "phys x540 9hit")]), "; L1: other effects");
+        assert_eq!(l(&[]), "");
+    }
+
+    #[test]
+    fn a_limit_burst_is_shown_at_its_highest_level_and_the_first() {
+        let g = crate::data::tests::game("lb-levels");
+        g.write("data/static/mst_decoded/F_LIMITBURST_MST.ndjson", "{\"PR2HIc71\":\"900\",\"KosY4a18\":\"2\",\"a4hXTIm0\":\"1\",\"oPD4yL58\":\"1\",\"Jn6BbR2P\":\"1,0,0,0,0,0,0,0\",\"Isb1GDe2\":\"2\",\"2kq0BpnD\":\"1\",\"Ha9G5sCS\":\"0,0,0,0,0,0,100,0\",\"a9DvZ70c\":\"4:50:2:2-8:50:2:2\"}\n");
+        // Not in order, and level 2 is of no interest.
+        let level = |n: u32, cost: u32, damage: u32| format!("{{\"PR2HIc71\":\"900\",\"7wV3QZ80\":\"{n}\",\"7LIoPpG9\":\"{cost}\",\"Ha9G5sCS\":\"0,0,0,0,0,0,{damage},0\"}}\n");
+        g.write("data/static/mst_decoded/F_LIMITBURST_LV_MST.ndjson", &[level(50, 9000, 110000), level(1, 12900, 15000), level(2, 12800, 16000), level(40, 9000, 15000)].concat());
+        let db = Db::new(g.to_string());
+        assert_eq!(skill(&db, "900", 0, &mut Vec::new()), "9000LB; 1 enemy: mag x1100 fire 2hit; L1: 12900LB x150, L40: x150");
     }
 
     #[test]
