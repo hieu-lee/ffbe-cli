@@ -38,7 +38,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  k KEY        key (back|home|menu|enter|N)       w ms         wait (up to 600000)
  num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
-              summon up to the list of its results; from that list, closes it
+              summon up to the list of its results; from that list, closes it; from the results
+              of a quest or a lost battle, taps through all their pages (never answers a question)
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
               world, or vortex event by name or id; stops where its quests are listed (a quest: at
               its start page). KIND = dungeon town quest area land world. Also the game's pages:
@@ -87,7 +88,8 @@ end the run; if steps ran before them, the screen comes first.
 How to read the output:
 
 - The first line is the scene, for example `Home`, `WaveBattle`, or `BattleAbilityMenu`.
-- `~` marks a disabled item and `»` marks dialog. Use `n` to skip all dialog.
+- `~` marks a disabled item and `»` marks dialog. Use `n` to skip all dialog, and to tap through
+  the results of a quest or of a lost battle up to the next question or place.
 - `?x,y` is a button with no label. `[name]` is a picture or sprite, for example
   `[tuto25000_1]` (a tutorial page).
 - `+clear` and other `+word` suffixes are states taken from the panel's art. `★1/3` counts
@@ -110,8 +112,8 @@ Steps run in order:
   name is on screen twice, use the id (`t 4`) or a longer text (`t "Rain LB"`). In a list,
   type whole words: `Cura` does not take `Curada` before the whole list has been searched,
   which can take a minute or more in a long one.
-- A screen without buttons, such as a result page, continues with a tap anywhere
-  (`t 450,800`).
+- A screen without buttons continues with a tap anywhere (`t 450,800`); `n` does that on the
+  pages after a battle.
 
 Shops: each product is one line, `Potion Held 0 coin 100 ..`; tapping it opens the page to buy it:
 `ffbe t Potion t buy_town t yes t ok`. A slider chooses how many: `num 300` sets it, `num max` moves

@@ -31,8 +31,11 @@ file tells how to use them to play well. Read it once in full, then act.
   `ffbe own gear sword`, `ffbe st rain +atk`.
 - No waiting is needed between steps. `w MS` is only for effects that never settle.
 - Story and dialog (`»` lines, `skip`): `n` goes through all of it.
-- A page that only shows something, such as the results of a battle, goes on with `t Next` or a tap
-  anywhere: `t 450,800`. `ffbe to PLACE` goes through all result pages by itself.
+- Results of a quest: `n` goes through all their pages, also those without a button, and
+  `ffbe to PLACE` does the same on its way.
+- A lost battle: `n` goes on to the question that follows, which wants lapis: `t no`, then `t yes`
+  gives up. Before that no `to` works.
+- Another page that only shows something goes on with a tap anywhere: `t 450,800`.
 
 ## 3. Find your way
 

@@ -166,7 +166,8 @@ fn route(db: &Db, q: &str) -> Vec<Step> {
     let (level, whole) = find(db, None, &q);
     // A kind word may also start a name: "Land of Darkness".
     match q.split_once(' ').filter(|(k, _)| level > 1 && PLACES.iter().any(|p| p.0 == *k)) {
-        Some((kind, name)) => Some(find(db, Some(kind), name).1).filter(|w| !w.is_empty()).unwrap_or(whole),
+        // The list of a quest's levels, which `i quest` shows, is a dungeon here.
+        Some((kind, name)) => [Some(kind), (kind == "quest").then_some("dungeon")].into_iter().flatten().map(|k| find(db, Some(k), name).1).find(|w| !w.is_empty()).unwrap_or(whole),
         None => whole,
     }
 }
@@ -469,7 +470,7 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
                 screen = crate::stable(500, 6000, 0);
             }
             continue;
-        } else if let Some([w, h]) = crate::frame_size().filter(|_| scene.starts_with("Result") || scene.starts_with("WaveResult")) {
+        } else if let Some([w, h]) = crate::frame_size().filter(|_| ["Result", "WaveResult", "RaidResult", "MissionResult"].iter().any(|s| scene.starts_with(s))) {
             // The results of a quest: several pages of one scene, some without a button.
             item(&UP).unwrap_or((0.5 * w, 0.8 * h))
         } else if waits < if scene == "HomeScene" { 12 } else { 4 } && item(&UP).is_none() {
@@ -679,6 +680,7 @@ mod tests {
         assert_eq!(way("land grandshelt"), "world 1 Lapis > land 11 Grandshelt");
         assert_eq!(way("town of mitra"), way("town mitra"), "a name that starts with a kind");
         assert_eq!(way("quest of doom"), "world 2 Dimensional Vortex > area 218 Cactuar Dunes > dungeon 21802 Quest of Doom");
+        assert_eq!(way("quest 21802"), way("quest of doom"), "a quest by the number that `i quest` shows");
         assert_eq!(way("nowhere"), "");
         let vortex = "world 2 Dimensional Vortex";
         assert_eq!(way("Vortex"), vortex);

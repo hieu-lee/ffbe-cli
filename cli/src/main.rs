@@ -21,7 +21,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  k KEY        key (back|home|menu|enter|N)       w ms         wait
  num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
-              summon up to the list of its results; from that list, closes it
+              summon up to the list of its results; from that list, closes it; from the results
+              of a quest or a lost battle, taps through all their pages (never answers a question)
  start        launch the game; wake it when it sleeps, relaunch it when it hangs
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
               world, or vortex event by name or id; stops where its quests are listed (a quest: at
@@ -280,8 +281,8 @@ fn frame(s: &str) -> Option<(f32, f32)> {
 }
 
 /// Label lookup, case-insensitive: exact match, then prefix, then substring (plain labels
-/// before [pictures]). `sure` takes whole words only: not "Curada" for "Cura", which may be
-/// further up or down.
+/// before [pictures]), and of equal ones a ~disabled or covered item last. `sure` takes whole
+/// words only: not "Curada" for "Cura", which may be further up or down.
 fn find_label(items: &Items, t: &str, sure: bool) -> Option<(f32, f32)> {
     let t = t.to_lowercase();
     let word = |c: Option<char>| c.is_some_and(char::is_alphabetic);
@@ -298,7 +299,23 @@ fn find_label(items: &Items, t: &str, sure: bool) -> Option<(f32, f32)> {
             _ => 3,
         })
     };
-    items.iter().filter_map(|i| Some((rank(&i.3)?, i))).min_by_key(|x| x.0).map(|(_, i)| (i.1, i.2))
+    items.iter().filter_map(|i| Some(((rank(&i.3)?, i.3.starts_with('~')), i))).min_by_key(|x| x.0).map(|(_, i)| (i.1, i.2))
+}
+
+/// Whether a page of the results of a quest, or of a lost battle, is open.
+fn results(screen: &str) -> bool {
+    ["Result", "WaveResult", "MissionResult", "RaidResult", "BattleGameOver"].iter().any(|s| screen.starts_with(s))
+}
+
+/// Where to tap to go on from such a page: many have no button. None at a question, like the one
+/// to go on for lapis, and after the last page.
+fn past_results(screen: &str) -> Option<(f32, f32)> {
+    let items = parse_screen(screen);
+    let at = |what: &[&str]| items.iter().find(|i| what.contains(&i.3.to_lowercase().as_str())).map(|i| (i.1, i.2));
+    if !results(screen) || at(&["yes", "no", "ok", "cancel"]).is_some() {
+        return None;
+    }
+    at(&["next", "close"]).or_else(|| frame(screen).map(|(w, h)| (0.5 * w, 0.8 * h)))
 }
 
 /// A map move token: a direction letter and a tile count ("u3", "r12").
@@ -693,6 +710,7 @@ fn main() {
                 // gets one more settle before giving up. A summon plays on at each tap, up to the
                 // whole list of its results.
                 let mut waited = false;
+                let (results, mut same) = (results(&s.screen), 0);
                 for step in 0..90 {
                     let items = parse_screen(&s.screen);
                     let at = |what: &str| items.iter().find(|i| i.3 == what).map(|i| (i.1, i.2));
@@ -710,6 +728,14 @@ fn main() {
                         let out = s.dev.agent(&format!("t {x} {y};d 300 700")); // it never settles
                         s.ran = true;
                         s.accept(out);
+                        continue;
+                    }
+                    if results {
+                        let Some((x, y)) = past_results(&s.screen).filter(|_| same < 4) else { break };
+                        let before = s.screen.clone();
+                        s.push(Step::Agent(format!("t {x} {y}")));
+                        s.flush();
+                        same = if s.screen == before { same + 1 } else { 0 };
                         continue;
                     }
                     let next = items.iter().find(|i| i.3 == "skip").or_else(|| items.iter().find(|i| i.3.starts_with('»')));
@@ -823,6 +849,25 @@ mod tests {
         assert_eq!(find_label(&names, "rain lb", true), Some((4.0, 4.0)));
         let options = parse_screen("S 1 1\n0 1 1 Auto Battle Settings\n1 2 2 (off) Auto\n2 3 3 (on) Repeat\n");
         assert_eq!(["auto", "repeat"].map(|t| find_label(&options, t, true)), [Some((2.0, 2.0)), Some((3.0, 3.0))], "the mark is no part of the name");
+    }
+
+    #[test]
+    fn a_covered_item_yields_to_one_of_the_same_name() {
+        let popup = parse_screen("S 1 1\n0 1 1 ~return\n1 2 2 Rules\n2 3 3 return\n3 4 4 ~Cura\n4 5 5 Cura II\n");
+        assert_eq!(find_label(&popup, "return", true), Some((3.0, 3.0)));
+        assert_eq!(find_label(&popup, "cura", true), Some((4.0, 4.0)), "the exact name still wins");
+    }
+
+    #[test]
+    fn results_are_tapped_through_up_to_a_question() {
+        let at = |s: &str| past_results(s);
+        assert_eq!(at("ResultSummaryScene 900 1600\n0 450 90 Results\n1 450 1500 Next\n"), Some((450.0, 1500.0)));
+        assert_eq!(at("ResultUnitExpScene 900 1600\n0 450 90 Results\n"), Some((450.0, 1280.0)));
+        assert_eq!(at("BattleGameOverScene 900 1600\n0 450 778 battle_result\n"), Some((450.0, 1280.0)));
+        assert_eq!(at("MissionResultDamageLogScene 900 1600\n0 450 1400 Close\n"), Some((450.0, 1400.0)));
+        assert_eq!(at("RaidResultPointScene 900 1600\n0 700 1400 (New Companion) Repeat\n1 450 1500 Next\n"), Some((450.0, 1500.0)), "never again by itself");
+        assert_eq!(at("BattleGameOverScene 900 1600\n0 450 300 Continue?\n1 250 900 no\n2 650 900 yes\n"), None);
+        assert_eq!(at("GateMissionScene 900 1600\n0 90 270 return\n"), None);
     }
 
     #[test]

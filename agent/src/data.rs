@@ -1029,9 +1029,14 @@ fn search(db: &Db, q: &str, only: Option<&'static Kind>, owned: &dyn Fn(&str) ->
         }
         let table = db.texts(k.name.0, k.name.1);
         if by_id {
-            let row = table.rows("key", &format!("_{q}")).into_iter().find(|l| table.id(l.as_bytes()).is_some());
-            if let Some(l) = row {
-                add(q.into(), 0, &field(&l, "v").unwrap_or_default());
+            let named = |id: &str| table.rows("key", &format!("_{id}")).into_iter().find(|l| table.id(l.as_bytes()).is_some());
+            // The levels of a quest have numbers of their own, some the same as those of shops.
+            let of_level = || {
+                let id = if k.tag == "quest" && only.is_some() { field(&db.mst("MISSION", "qo3PECw6").get(q), k.mst.1)? } else { return None };
+                named(&id).map(|l| (id, l))
+            };
+            if let Some((id, l)) = named(q).map(|l| (q.to_string(), l)).or_else(of_level) {
+                add(id, 0, &field(&l, "v").unwrap_or_default());
             }
             continue;
         }
@@ -1196,9 +1201,9 @@ fn own_in(root: &str, q: &str) -> String {
     let list = |only: Option<&str>, want: &str| owned(&db, &save, only, &want.to_lowercase());
     let Some(k) = kind(q.split_whitespace().next().unwrap_or("")) else { return list(None, q) };
     let rest = q.split_once(' ').map_or("", |x| x.1).trim();
+    let of_kind = list(Some(k.tag), rest);
     // A kind word may also start a name: "Magic Choker".
-    let whole = if rest.is_empty() { None } else { Some(list(None, q)).filter(|o| !o.starts_with('!')) };
-    whole.unwrap_or_else(|| list(Some(k.tag), rest))
+    if of_kind.starts_with('!') && !rest.is_empty() { list(None, q) } else { of_kind }
 }
 
 /// `own trust TEXT`: the trust rewards of the owned units, and what each does, with all words of
@@ -1622,12 +1627,15 @@ pub mod tests {
         g.write("data/static/text_decoded/F_TEXT_ITEM_NAME.ndjson", "{\"key\":\"MST_ITEM_NAME_202000100\",\"v\":[\"Magic Orb\"]}\n");
         assert_eq!(own_in(&g, "magic orb"), "item: 202000100 Magic Orb x7\n", "a name that starts with a kind");
         assert_eq!(own_in(&g, "elixir"), "!nothing owned matches\n");
+        assert_eq!(own_in(&g, "magic"), "!nothing owned matches\n", "a kind alone is no name");
         g.write("state/campaign.json", r#"{"roster":[{"master_id":"100000202","level":1,"lb_level":1},{"master_id":"100000202","level":6,"lb_level":1},{"master_id":"100000202","level":1,"lb_level":1}]}"#);
         assert_eq!(own_in(&g, "unit"), "100000202 unit Lasswell 2* L1 LB1 x2\n100000202 unit Lasswell 2* L6 LB1\n");
         g.write("state/campaign.json", r#"{"roster":[{"master_id":"1","level":1,"lb_level":1},{"master_id":"2","level":1,"lb_level":1}]}"#);
         g.write("data/static/text_decoded/F_TEXT_UNITS_NAME.ndjson", "{\"key\":\"MST_UNIT_NAME_1\",\"v\":[\"A\"]}\n{\"key\":\"MST_UNIT_NAME_2\",\"v\":[\"B\"]}\n");
         g.write("data/static/mst_decoded/F_UNIT_MST.ndjson", "{\"3HriTp6B\":\"1\",\"9fW0TePj\":\"7\",\"5Mgpv8hJ\":\"1\"}\n{\"3HriTp6B\":\"2\",\"9fW0TePj\":\"7\",\"5Mgpv8hJ\":\"2\"}\n");
         assert_eq!(own_in(&g, "unit"), "1 unit A NV L1 LB1\n2 unit B NV+ L1 LB1\n");
+        g.write("data/static/text_decoded/F_TEXT_UNITS_NAME.ndjson", "{\"key\":\"MST_UNIT_NAME_1\",\"v\":[\"Moogle\"]}\n{\"key\":\"MST_UNIT_NAME_2\",\"v\":[\"Trust Moogle\"]}\n");
+        assert_eq!(own_in(&g, "unit moogle").lines().count(), 2, "not only the name right after the kind word");
     }
 
     #[test]
@@ -1711,6 +1719,8 @@ pub mod tests {
         let o = info_in(&g, "quest chamber");
         assert!(o.starts_with("1 quest Chamber\nx3 Room 12: 5NRG\nobjectives: No items = lapis x20\nRoom 13: 5NRG\n"), "{o}");
         assert!(o.ends_with("Room 31: 5NRG\n+2 more\n"), "{o}");
+        assert_eq!(info_in(&g, "quest 33"), o, "the number of a level shows its quest");
+        assert_eq!(info_in(&g, "33"), "!no match\n", "only when asked for a quest");
         assert!(info_in(&g, "quest chamber /room").ends_with("Room 33: 5NRG\n"), "a filter leaves nothing out");
     }
 

@@ -411,7 +411,7 @@ impl Ctx {
             if self.view == View::Raw {
                 return Some((Kind::Img, format!("{path}@{},{},{},{} {}", rc[0], rc[1], rc[2], rc[3], frame(path, rc).unwrap_or("")), r));
             }
-            self.list |= path.contains("window/scroll_b");
+            self.list |= path.contains("window/scroll_b") || path.contains("window/scroll2_b");
             // The offline build's battle speed toggle uses an uncached 118x80 texture.
             if path.is_empty() && rc == [0.0, 0.0, 118.0, 80.0] {
                 return Some((Kind::Pic, "speed".into(), r));
