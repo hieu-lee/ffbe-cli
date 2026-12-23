@@ -47,6 +47,7 @@ const SHORT: &[(bool, &[&str], &str)] = &[
     (false, &["32"], "evoke gauge+<param index=1><if cond=param;1/ne/param;2>-<param index=2></if>"),
     (false, &["63"], "LB fill rate+<param index=1>%<turns index=2>"),
     (false, &["120"], "LB dmg+<param index=1>%<turns index=2><if cond=param;4/eq/0>*</if>"),
+    (false, &["87"], "calls allies"),
     (false, &["101"], "dmg taken-<param index=1>%<turns index=2><if cond=param;4/eq/0>*</if>"),
     (false, &["18"], "phys dmg taken-<param index=1>%<turns index=2><if cond=param;4/eq/0>*</if>"),
     (false, &["19"], "mag dmg taken-<param index=1>%<turns index=2><if cond=param;4/eq/0>*</if>"),
@@ -176,6 +177,8 @@ fn val(s: &str) -> f64 {
 /// One effect of one skill while its template is rendered.
 struct Fx<'a> {
     db: &'a Db,
+    /// The ids of other skills in it are those of monsters.
+    monster: bool,
     /// Id of the skill, its effect type, params, damage class (1 phys, 2 mag, 3 hybrid), hits.
     sid: &'a str,
     ty: &'a str,
@@ -259,15 +262,24 @@ impl Fx<'_> {
         acc
     }
 
+    fn skill_name(&mut self, id: &str) -> String {
+        if !self.monster {
+            return self.db.skill_name(id);
+        }
+        // `monster::habits` reads the tables with the names, for all `refs`.
+        self.refs.push(id.to_string());
+        format!("#{id}#")
+    }
+
     /// Names of the skills in an `&` list; `follow` also queues them for their own line.
     fn skills(&mut self, ids: &str, follow: bool) -> String {
         let mut v: Vec<String> = Vec::new();
         for id in ids.split('&').filter(|x| !matches!(*x, "" | "0")) {
-            let n = self.db.skill_name(id);
+            let n = self.skill_name(id);
             if !v.contains(&n) {
                 v.push(n);
             }
-            if follow {
+            if follow && !self.monster {
                 self.refs.push(id.to_string());
             }
         }
@@ -433,8 +445,9 @@ impl Fx<'_> {
             }
             // A delayed effect can start itself again.
             "ability" if v == self.sid => o.push_str("repeats"),
+            "ability" if self.monster => o.push_str(&self.skill_name(&v)),
             "ability" => o.push_str(&skill(self.db, &v, self.depth + 1, self.refs)),
-            "ability_name" => o.push_str(&self.db.skill_name(&v)),
+            "ability_name" => o.push_str(&self.skill_name(&v)),
             "ability_name_link" | "skill_list" => {
                 let s = self.skills(&v, true);
                 o.push_str(&s);
@@ -598,7 +611,7 @@ pub fn skill(db: &Db, id: &str, depth: u8, refs: &mut Vec<String>) -> String {
         return db.skill_name(id);
     }
     let Some((kind, row)) = db.skill_row(id) else { return db.skill_name(id) };
-    let f = |k| field(&row, k).unwrap_or_default();
+    let f = |k: &str| field(&row, k).unwrap_or_default();
     let (cost, only) = terms(db, &row);
     let mut o = cost;
     let mut params = f("Ha9G5sCS");
@@ -609,49 +622,7 @@ pub fn skill(db: &Db, id: &str, depth: u8, refs: &mut Vec<String>) -> String {
             let _ = write!(o, "{}LB", field(&l, "7LIoPpG9").unwrap_or_default());
         }
     }
-    let passive = f("KosY4a18") == "1";
-    let (types, elem, class) = (f("2kq0BpnD"), f("Jn6BbR2P"), f("Isb1GDe2"));
-    let (scope, count, frames) = (f("a4hXTIm0"), f("oPD4yL58"), f("a9DvZ70c"));
-    let nth = |s: &str, i: usize| s.split('@').nth(i).or(s.split('@').next_back()).unwrap_or("").to_string();
-    let (mut last, mut unknown) = ("", types.is_empty());
-    let mut fx: Vec<String> = Vec::new();
-    for (i, ty) in types.split('@').enumerate().filter(|x| !x.1.is_empty()) {
-        let p = nth(&params, i);
-        let hits = nth(&frames, i);
-        let mut x = Fx {
-            db, sid: id, ty, class: &class, elem: &elem, depth, refs, vars: [0.0; 10],
-            p: p.split(',').collect(),
-            hits: hits.split('-').filter(|x| !x.is_empty()).count(),
-        };
-        let mut s = String::new();
-        let short = SHORT.iter().find(|t| t.0 == passive && t.1.contains(&ty));
-        match short {
-            Some(t) => x.render(t.2, &mut s),
-            None => {
-                let t = db.effect(passive, ty);
-                unknown |= t.is_empty();
-                x.render(&t, &mut s);
-            }
-        }
-        let s = tidy(&s);
-        if s.is_empty() {
-            continue; // an effect with zero params: animation only
-        }
-        let to = target(&nth(&scope, i), &nth(&count, i));
-        // A wrapper of another skill shows that skill's own targets.
-        let wrapper = short.is_some_and(|t| t.2.starts_with("<ability"));
-        fx.push(if passive || wrapper || last == to { s } else { format!("{to}: {s}") });
-        if !wrapper {
-            last = to;
-        }
-    }
-    if unknown || fx.is_empty() {
-        let text = strip(&db.skill_text(id));
-        if !text.is_empty() && !text.contains("Refer to long") {
-            fx.push(text);
-        }
-    }
-    let fx = fx.join("; ");
+    let fx = effects(db, id, kind, &|k| if k == "Ha9G5sCS" { params.clone() } else { f(k) }, depth, refs);
     // A wrapper has the cost of the skill in it.
     if o.is_empty() || fx.starts_with(&o) {
         o = fx;
@@ -667,12 +638,62 @@ pub fn skill(db: &Db, id: &str, depth: u8, refs: &mut Vec<String>) -> String {
     o + &only
 }
 
+/// The effects of a skill whose fields `f` gives, with their targets. In those of a monster's
+/// skill `#id#` stands for the name of another one.
+pub fn effects(db: &Db, id: &str, kind: &str, f: &dyn Fn(&str) -> String, depth: u8, refs: &mut Vec<String>) -> String {
+    let passive = f("KosY4a18") == "1";
+    let (types, elem, class) = (f("2kq0BpnD"), f("Jn6BbR2P"), f("Isb1GDe2"));
+    let (params, scope, count, frames) = (f("Ha9G5sCS"), f("a4hXTIm0"), f("oPD4yL58"), f("a9DvZ70c"));
+    let nth = |s: &str, i: usize| s.split('@').nth(i).or(s.split('@').next_back()).unwrap_or("").to_string();
+    let (mut last, mut unknown) = ("", types.is_empty());
+    let mut fx: Vec<String> = Vec::new();
+    for (i, ty) in types.split('@').enumerate().filter(|x| !x.1.is_empty()) {
+        let p = nth(&params, i);
+        let hits = nth(&frames, i);
+        let mut x = Fx {
+            db, monster: kind == "monster", sid: id, ty, class: &class, elem: &elem, depth, refs, vars: [0.0; 10],
+            p: p.split(',').collect(),
+            hits: hits.split('-').filter(|x| !x.is_empty()).count(),
+        };
+        let mut s = String::new();
+        let short = SHORT.iter().find(|t| t.0 == passive && t.1.contains(&ty));
+        match short {
+            Some(t) => x.render(t.2, &mut s),
+            None => {
+                let t = db.effect(passive, ty);
+                unknown |= t.is_empty();
+                // The game has no words for some effects of monsters.
+                if t.is_empty() && x.monster { s.push('?') } else { x.render(&t, &mut s) }
+            }
+        }
+        let s = tidy(&s);
+        if s.is_empty() {
+            continue; // an effect with zero params: animation only
+        }
+        let to = target(&nth(&scope, i), &nth(&count, i));
+        // A wrapper of another skill shows that skill's own targets.
+        let wrapper = short.is_some_and(|t| t.2.starts_with("<ability"));
+        fx.push(if passive || wrapper || last == to { s } else { format!("{to}: {s}") });
+        if !wrapper {
+            last = to;
+        }
+    }
+    // The texts are those of the player's skills.
+    if kind != "monster" && (unknown || fx.is_empty()) {
+        let text = strip(&db.skill_text(id));
+        if !text.is_empty() && !text.contains("Refer to long") {
+            fx.push(text);
+        }
+    }
+    fx.join("; ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn fx<'a>(db: &'a Db, refs: &'a mut Vec<String>, params: &'a str) -> Fx<'a> {
-        Fx { db, sid: "7", ty: "1", p: params.split(',').collect(), class: "1", elem: "0,1,0,0,0,0,0,0", hits: 8, depth: 0, refs, vars: [0.0; 10] }
+        Fx { db, monster: false, sid: "7", ty: "1", p: params.split(',').collect(), class: "1", elem: "0,1,0,0,0,0,0,0", hits: 8, depth: 0, refs, vars: [0.0; 10] }
     }
 
     fn show(params: &str, template: &str) -> String {

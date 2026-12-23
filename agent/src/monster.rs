@@ -1,10 +1,11 @@
 //! Monster stats and drops from the offline server's battle tables (tab separated, with the
 //! field names in the first line).
 
-use crate::data::{each_line, elements, field, find, holds, shorten, Db, BAD, ELEM};
-use crate::fx::percents;
+use crate::data::{clean, each_line, elements, field, find, holds, shorten, Db, BAD, ELEM};
+use crate::fx::{effects, percents};
 use crate::summon::rules;
-use std::collections::HashSet;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
 const DROPS: [&str; 3] = ["9BetM2Ds", "MZn8LC6H", "Vf5DGw07"];
@@ -32,13 +33,26 @@ fn first(l: &[u8]) -> &str {
     std::str::from_utf8(&l[..l.iter().position(|&c| c == b'\t').unwrap_or(l.len())]).unwrap_or("")
 }
 
+/// What decides the actions of a monster: its AI and its set of skills, and the versions with them: HP, "id part N".
+pub struct Mind {
+    ai: String,
+    set: String,
+    of: Vec<(String, String)>,
+}
+
+impl Mind {
+    pub fn has(&self, hp: &str) -> bool {
+        self.of.iter().any(|v| v.0 == hp)
+    }
+}
+
 /// The stats of all monsters with these ids, one line per different version, weakest first;
-/// then what they drop, what can be stolen, and the quests with them. Also the ids of their skill sets.
-pub fn stats(db: &Db, ids: &[String], all: bool) -> (Vec<String>, Vec<String>) {
+/// then what they drop, what can be stolen, and the quests with them. Also their minds.
+pub fn stats(db: &Db, ids: &[String], all: bool) -> (Vec<String>, Vec<Mind>) {
     let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
     let mut versions: Vec<(u64, String)> = Vec::new();
     let mut loot = [Vec::new(), Vec::new()];
-    let mut sets: Vec<String> = Vec::new();
+    let mut minds: Vec<Mind> = Vec::new();
     let mut add = |get: &dyn Fn(&str) -> String| {
         let mut s = String::new();
         for (n, k) in [("L", "7wV3QZ80"), (" hp", "fh31sk7B"), (" mp", "PC97pWQj"), (" atk", "9NBV1XCS"), (" def", "Pn5w9dfh"), (" mag", "84FJM3PD"), (" spr", "T8xMDAZ4")] {
@@ -62,7 +76,14 @@ pub fn stats(db: &Db, ids: &[String], all: bool) -> (Vec<String>, Vec<String>) {
                 versions.push(v);
             }
         }
-        sets.extend(Some(get("A5x02C6a")).filter(|s| !matches!(s.as_str(), "" | "0") && !sets.contains(s)));
+        let (ai, set, hp) = (get("8a6gAwN9"), get("A5x02C6a"), get("fh31sk7B"));
+        let version = (hp, format!("{} part {}", get("xqartN26"), get("6Yc4RkdM")));
+        match minds.iter_mut().find(|m| m.ai == ai && m.set == set) {
+            Some(m) if m.of.contains(&version) => {}
+            Some(m) => m.of.push(version),
+            None if matches!(set.as_str(), "" | "0") => {}
+            None => minds.push(Mind { ai, set, of: vec![version] }),
+        }
         for (list, keys) in loot.iter_mut().zip([&DROPS[..], &STEALS[..]]) {
             for g in keys.iter().flat_map(|k| get(k).split(',').map(String::from).collect::<Vec<_>>()) {
                 let name = g.split_once(':').and_then(|(kind, rest)| Some(db.goods_name(kind, rest.split(':').next()?)));
@@ -88,7 +109,241 @@ pub fn stats(db: &Db, ids: &[String], all: bool) -> (Vec<String>, Vec<String>) {
     }
     v.extend(loot.iter().zip(["drops", "steal"]).filter(|(l, _)| !l.is_empty()).map(|(l, n)| format!("{n}: {}", l.join(", "))));
     v.extend(fought(db, met, all));
-    (v, sets)
+    (v, minds)
+}
+
+/// What monsters with these minds do: each skill with its effects ("enemies" are the player's
+/// units); and what they do when their HP falls, or all rules of their AI if `all`.
+pub fn habits(db: &Db, minds: &[Mind], all: bool) -> (Vec<String>, Vec<String>) {
+    let ids: HashSet<&str> = minds.iter().map(|m| m.set.as_str()).collect();
+    let mut lists: HashMap<String, String> = HashMap::new();
+    rows(db, "F_MONSTER_SKILL_SET_MST", |l| ids.contains(first(l)), |get| {
+        lists.insert(get("A5x02C6a"), get("7qxLC5hP"));
+    });
+    // The sets of some event monsters are only in the game's own table.
+    let list = |set: &str| lists.get(set).cloned().or_else(|| field(&db.mst("MONSTER_SKILL_SET", "A5x02C6a").get(set), "7qxLC5hP")).unwrap_or_default();
+    let sets: Vec<Vec<String>> = minds.iter().map(|m| list(&m.set).split(',').map(String::from).collect()).collect();
+    let mut skills: HashMap<String, (String, String)> = HashMap::new();
+    // The server's translations of skills without an English text.
+    let translations: OnceCell<String> = OnceCell::new();
+    let read = || {
+        let mut json = String::new();
+        let _ = rules(&db.root, "content/battle_skill_translations.json").read_to_string(&mut json);
+        json
+    };
+    // Then the skills that those skills cast.
+    let (mut cast, mut want): (Vec<String>, HashSet<String>) = (Vec::new(), sets.iter().flatten().filter(|i| !i.is_empty()).cloned().collect());
+    while !want.is_empty() {
+        let mut more = Vec::new();
+        let mut learn = |id: &str, get: &dyn Fn(&str) -> String| {
+            let mut name = clean(&db.text("MONSTER_SKILL_NAME", "MST_MONSTER_SKILL_NAME_", id));
+            if name.is_empty() {
+                let japanese = get("G4L0YIB2");
+                name = field(translations.get_or_init(read), &japanese).unwrap_or(japanese);
+            }
+            skills.insert(id.into(), (name, effects(db, id, "monster", get, 0, &mut more)));
+        };
+        let mut missing = want.clone();
+        rows(db, "F_MONSTER_SKILL_MST", |l| want.contains(first(l)), |get| {
+            let id = get("6E5u1xrs");
+            missing.remove(&id);
+            learn(&id, get);
+        });
+        // Rebuilt events bring their own skills, the same one in several of them.
+        if !missing.is_empty() {
+            event_rows(rules(&db.root, "event_encounters.json"), "\"6E5u1xrs\"", |row| {
+                if let Some(id) = field(row, "6E5u1xrs").filter(|id| missing.remove(id)) {
+                    learn(&id, &|k| field(row, k).unwrap_or_default());
+                }
+            });
+        }
+        want = more.iter().filter(|i| !skills.contains_key(*i)).cloned().collect();
+        cast.append(&mut more);
+    }
+    // Different skills with the same name get numbers: "Dispel", "Dispel (2)".
+    let mut alike: HashMap<String, Vec<String>> = HashMap::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for id in sets.iter().flatten().chain(&cast).filter(|id| seen.insert(id)) {
+        let Some((name, effects)) = skills.get_mut(id) else { continue };
+        let known = alike.entry(name.clone()).or_default();
+        let at = known.iter().position(|e| e == effects).unwrap_or(known.len());
+        if at == known.len() {
+            known.push(effects.clone());
+        }
+        if at > 0 {
+            *name += &format!(" ({})", at + 1);
+        }
+    }
+    let mut does: Vec<String> = Vec::new();
+    for (name, effects) in sets.iter().flatten().chain(&cast).filter_map(|id| skills.get(id)) {
+        let mut line = if effects.is_empty() { name.clone() } else { format!("{name}: {effects}") };
+        for id in &cast {
+            line = line.replace(&format!("#{id}#"), skills.get(id).map_or(id, |s| &s.0));
+        }
+        if !does.contains(&line) {
+            does.push(line);
+        }
+    }
+    // The rules of each mind; equal ones together.
+    let mut found: Vec<(Vec<(String, String)>, Vec<String>)> = Vec::new();
+    let mut more = false;
+    for (mind, set) in minds.iter().zip(&sets) {
+        let mut own = db.mst("AI", "8a6gAwN9").all(&mind.ai);
+        own.sort_by_key(|r| field(r, "w7VR6ypY").and_then(|n| n.parse::<u32>().ok()));
+        more |= !all && !own.is_empty();
+        let mut rules: Vec<String> = Vec::new();
+        for r in &own {
+            let skill = |n: usize| set.get(n).filter(|id| !id.is_empty()).map(|id| skills.get(id).map_or("?", |s| &s.0));
+            let Some((when, does, sets)) = rule(r, skill) else { continue };
+            // Its own HP; that of others stands behind their name.
+            let falls = when.iter().any(|w| w.starts_with("hp<")) && !when.iter().any(|w| w.starts_with("hp>"));
+            let when = if when.is_empty() { "else".into() } else { when.join(" ") };
+            if all {
+                rules.push(format!("ai {}: {when}: {does}{sets}", field(r, "w7VR6ypY").unwrap_or_default()));
+            } else if falls && !["wait", "attack", "end turn"].iter().any(|w| does.starts_with(w)) {
+                let fall = format!("{when}: {does}");
+                rules.extend(Some(fall).filter(|f| !rules.contains(f)));
+            }
+        }
+        match found.iter_mut().find(|f| f.1 == rules) {
+            Some(same) => same.0.extend(mind.of.iter().cloned()),
+            None if rules.is_empty() => {}
+            None => found.push((mind.of.clone(), rules)),
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for (of, rules) in &found {
+        // The parts of one boss may have the same HP: those also get their id and part.
+        let label = |v: &(String, String)| {
+            let same = found.iter().filter(|f| f.0.iter().any(|w| w.0 == v.0)).count() > 1;
+            if same { format!("hp{} monster {}", v.0, v.1) } else { format!("hp{}", v.0) }
+        };
+        let mut labels: Vec<String> = Vec::new();
+        for l in of.iter().map(label) {
+            if !labels.contains(&l) {
+                labels.push(l);
+            }
+        }
+        let whose = if minds.len() > 1 { format!("ai of {}", labels.join("/")) } else { "ai".into() };
+        if !all {
+            lines.push(format!("{whose}: {}", rules.join("; ")));
+            continue;
+        }
+        lines.extend(Some(whose).filter(|_| minds.len() > 1));
+        lines.extend(rules.iter().cloned());
+    }
+    if let Some(mind) = minds.last().filter(|_| more) {
+        let one = if minds.len() > 1 { format!(", /hp{} = only that version", mind.of[0].0) } else { String::new() };
+        lines.push(format!("/ai = all rules of its AI{one}"));
+    }
+    (does, lines)
+}
+
+/// A word of the AI tables with the names that the rest of the CLI uses.
+fn plain(word: &str) -> String {
+    const NAMES: [(&str, &str); 10] = [
+        ("int_m", "mag_m"), ("mind_m", "spr_m"), ("rifrect_mode", "reflect"), ("refrect", "reflect"), ("stup_buff", "buffed"), ("stdown_buff", "debuffed"),
+        ("physics_", "phys_"), ("_thunder", "_lightning"), ("_aero", "_wind"), ("_quake", "_earth"),
+    ];
+    NAMES.iter().fold(word.into(), |w, (from, to)| w.replace(from, to))
+}
+
+/// A condition of an AI; `None` if it always holds.
+fn term(name: &str, value: &str) -> Option<String> {
+    let (n, amount) = value.split_once(',').unwrap_or((value, ""));
+    Some(match name {
+        "act" => format!("turn {n}"),
+        "actbetween" if n == "1" => return None,
+        "actbetween" => format!("every {n}t"),
+        "limited_act" if n == "1" => "once".into(),
+        "limited_act" => format!("{n}x at most"),
+        "hp_pr_under" => format!("hp<{n}%"),
+        "hp_pr_over" => format!("hp>{n}%"),
+        "alive" => if n == "0" { "dead" } else { "alive" }.into(),
+        "abnormal_state" => n.parse::<usize>().ok().and_then(|n| BAD.get(n.checked_sub(1)?)).unwrap_or(&"any ailment").to_string(),
+        // 1 = it is so, 0 = it is not.
+        "outside_field" | "rifrect_mode" if n == "0" => format!("!{}", plain(name)),
+        "outside_field" | "rifrect_mode" => plain(name),
+        _ if name.starts_with("before_turn_") => if n == "0" { format!("!{name}") } else { name.into() },
+        "flg_on" => format!("F{n}"),
+        "flg_off" => format!("!F{n}"),
+        "flg2_on" => format!("G{n}"),
+        "flg2_off" => format!("!G{n}"),
+        _ => {
+            let counts = [("flg_cntup_", "C"), ("flg2_cntup_", "D"), ("flg_timer_", "T")].iter().find_map(|(p, c)| Some((c, name.strip_prefix(p)?)));
+            match counts {
+                Some((c, "act")) => format!("{c}{n}={amount}"),
+                Some((c, "over")) => format!("{c}{n}>={amount}"),
+                Some((c, "under")) => format!("{c}{n}<{amount}"),
+                _ if value == "0" => plain(name),
+                _ => format!("{} {value}", plain(name)),
+            }
+        }
+    })
+}
+
+/// A rule of an AI: when it holds, what the monster does then, and the flags and counters it changes.
+/// `None` if it needs a skill that the monster does not have: such a rule never holds.
+fn rule<'a>(row: &str, skill: impl Fn(usize) -> Option<&'a str>) -> Option<(Vec<String>, String, String)> {
+    let f = |k| field(row, k).unwrap_or_default();
+    let terms = f("B2FW5Qjq");
+    let (others, own) = terms.split_once('#').unwrap_or(("", &terms));
+    let mut nth = 0;
+    let mut when: Vec<String> = Vec::new();
+    // "who:which:term:value"; the monster itself is 1. "0:non:non:non" and "non:0" are empty places.
+    for v in others.split('@').map(|t| t.splitn(4, ':').collect::<Vec<_>>()).filter(|v| v.len() == 4 && v[2] != "non") {
+        let who = match v[0] {
+            "0" | "1" => String::new(),
+            "2" => format!("monster {} ", v[1]),
+            "3" => format!("foe {} ", v[1]),
+            "4" => "foes ".into(),
+            "5" => "your party ".into(),
+            "7" => format!("your unit {} ", v[1]),
+            "8" => format!("monster {} ", v[1].replace('&', " part ")),
+            _ => format!("{}:{} ", v[0], v[1]),
+        };
+        when.extend(term(v[2], v[3]).map(|t| who + &t));
+    }
+    for (name, value) in own.split('@').filter_map(|t| t.split_once(':')).filter(|t| !matches!(t.0, "non" | "")) {
+        match name {
+            "skill" if nth == 0 => nth = value.parse().unwrap_or(0),
+            "skill" => {}
+            _ => when.extend(term(name, value)),
+        }
+    }
+    let name = if nth == 0 { "random skill" } else { skill(nth - 1)? };
+    let action = f("z5hB3P01");
+    let (does, changes) = action.split_once('@').unwrap_or((&action, ""));
+    let mut does: String = match does {
+        "skill" => name.into(),
+        "turn_end" => "end turn".into(),
+        other => other.into(),
+    };
+    match f("VuUTL8v6").split(':').next() {
+        None | Some("" | "random" | "non" | "disp_order") => {}
+        Some(who) => does += &format!(" at {}", plain(who)),
+    }
+    if let Some(chance) = f("ixDq7yJ8").parse::<f64>().ok().filter(|c| *c < 100.0) {
+        does += &format!(" {chance}%");
+    }
+    // "id,value,id,value,..@id,value,.." for the first and second kind of flags and counters.
+    let mut sets = String::new();
+    for (second, list) in changes.split('@').enumerate() {
+        let v: Vec<&str> = list.split(',').filter(|c| !c.is_empty()).collect();
+        for (n, to) in v.chunks_exact(2).filter_map(|c| Some((c[0].parse::<u32>().ok()?, c[1]))) {
+            let count = |c: String| if to == "0" { format!("{c}=0") } else { format!("{c}+{to}") };
+            let flag = |f: &str| if to == "0" { format!("!{f}{n}") } else { format!("{f}{n}") };
+            sets += " ";
+            sets += &match (second, n) {
+                (0, 21..=25) => format!("T{}={to}", n - 20),
+                (0, 26..=30) => count(format!("C{}", n - 25)),
+                (0, _) => flag("F"),
+                (_, 91..) => count(format!("D{}", n - 90)),
+                _ => flag("G"),
+            };
+        }
+    }
+    Some((when, does, if sets.is_empty() { sets } else { format!(" ->{sets}") }))
 }
 
 /// Call `f` with each flat object that holds `what` in the event battles (one line of 26 MB,
@@ -270,9 +525,72 @@ mod tests {
     fn an_event_monster_has_its_stats_in_the_battles() {
         let g = battles("event-monster");
         g.write("rules/event_encounters.json", r#"{"missions":{"1":{"parts":[{"xqartN26":"7","6Yc4RkdM":"1","fh31sk7B":"500","PC97pWQj":"9","9NBV1XCS":"1","Pn5w9dfh":"2","84FJM3PD":"3","T8xMDAZ4":"4","hn42BL3Q":"0,0,0,0,0,0,0,0","D9Nb7jgd":"0,0,0,0,0,0,0,0","7wV3QZ80":"30","f67khsQZ":"0","Q1qLbx93":"0","A5x02C6a":"70","3frn4ILX":"20:20200010:1:100"}],"group":[{"qo3PECw6":"50","xqartN26":"7","9BetM2Ds":"20:202000100:1:30"}]}}}"#);
-        let (lines, sets) = stats(&Db::new(g.to_string()), &["7".into()], false);
+        let (lines, minds) = stats(&Db::new(g.to_string()), &["7".into()], false);
         assert_eq!(lines, ["L30 hp500 mp9 atk1 def2 mag3 spr4", "drops: Life Orb", "steal: Decoy", "fought in Entrance"]);
-        assert_eq!(sets, ["70"]);
+        assert_eq!(minds.iter().map(|m| m.set.as_str()).collect::<Vec<_>>(), ["70"]);
+        assert_eq!(minds[0].of, [("500".into(), "7 part 1".into())]);
+    }
+
+    #[test]
+    fn a_boss_tells_what_it_does_and_when() {
+        let g = battles("habits");
+        let head = "#{\"fields\":[\"6E5u1xrs\",\"G4L0YIB2\",\"a4hXTIm0\",\"oPD4yL58\",\"Isb1GDe2\",\"2kq0BpnD\",\"Ha9G5sCS\"]}\n";
+        g.write("rules/content/battle/F_MONSTER_SKILL_MST.tsv", &format!("{head}1\t王座\t1\t2\t4\t6\t0,0,0,0,100,0,0,0,1\n2\tBe done!\t3\t0\t4\t101\t100,1,1\n3\tUnused\t3\t0\t4\t101\t50,1,1\n4\tGlow\t3\t0\t4\t136\t6,1,0,100,3\n5\tChoice\t1\t1\t4\t100\t1,1&6,1,1\n6\tSpores\t1\t1\t4\t6\t0,0,0,0,0,0,0,100\n7\tCome!\t3\t0\t4\t87\t1,2,none,100,0\n9\tBe done!\t3\t0\t4\t101\t50,1,1\n"));
+        g.write("rules/content/battle_skill_translations.json", r#"{"names": {"玉座": "Throne", "王座": "No place!"}}"#);
+        g.write("data/static/text_decoded/F_TEXT_MONSTER_SKILL_NAME.ndjson", "{\"key\":\"MST_MONSTER_SKILL_NAME_6\",\"v\":[\"Spores\"]}\n");
+        g.write("rules/content/battle/F_MONSTER_SKILL_SET_MST.tsv", "#{\"fields\":[\"A5x02C6a\",\"7qxLC5hP\"]}\n70\t1,2,4,5,7,,9,\n");
+        let rule = |n, terms, act, who, chance| format!("{{\"8a6gAwN9\":\"5\",\"w7VR6ypY\":\"{n}\",\"B2FW5Qjq\":\"0:non:non:non@{terms}@non:0@\",\"VuUTL8v6\":\"{who}:0\",\"z5hB3P01\":\"{act}\",\"ixDq7yJ8\":\"{chance}\"}}\n");
+        g.write("data/static/mst_decoded/F_AI_MST.ndjson", &[
+            rule("10", "1:0:hp_pr_under:30@8:77&2:alive:0@5:0:before_turn_lb:1@7:2:abnormal_state:8@1:0:before_turn_guard:0@#magic_fire:0@skill:2", "skill@27,1,-1,-1,@-1,", "random", "100.00"),
+            rule("1", "#flg_on:11@flg2_off:31@flg_cntup_over:2,8", "turn_end@27,0,11,0,-1,@31,1,30,0,91,1,-1,", "random", "100.00"),
+            rule("2", "#hp_pr_under:50@limited_act:1@skill:2", "skill@11,1,26,1,-1,@-1,", "random", "100.00"),
+            rule("5", "3:2:physics_thunder:0@#hp_pr_under:80@hp_pr_over:60@skill:2", "skill@-1,@-1,", "mind_max", "100.00"),
+            rule("6", "#hp_pr_under:20", "turn_end@-1,@-1,", "random", "100.00"),
+            rule("7", "4:0:hp_pr_under:90@#skill:2", "skill@-1,@-1,", "random", "100.00"),
+            rule("8", "#skill:6", "skill@-1,@-1,", "random", "100.00"),
+            rule("9", "#skill:7", "skill@-1,@-1,", "random", "100.00"),
+            rule("4", "#:@skill:0", "skill@-1,@-1,", "random", "30.00"),
+            rule("3", "#actbetween:3@flg_timer_act:1,2@skill:1", "skill@-1,-1,@-1,", "atk_max", "60.00"),
+        ].concat());
+        let mind = || Mind { ai: "5".into(), set: "70".into(), of: vec![("9".into(), "1".into())] };
+        let of = |minds: &[Mind], all| habits(&Db::new(g.to_string()), minds, all);
+        let (skills, falls) = of(&[mind()], false);
+        assert_eq!(skills, [
+            "No place!: enemies: inflict paralysis+100%",
+            "Be done!: self: dmg taken-100% 1t*",
+            "Glow: self: mod+x1 3t for Spores",
+            "Choice: 1 enemy: unlock 1t 1x: No place!, Spores",
+            "Come!: self: calls allies",
+            "Be done! (2): self: dmg taken-50% 1t*",
+            "Spores: 1 enemy: inflict petrify+100%",
+        ]);
+        assert_eq!(falls, ["ai: hp<50% once: Be done!; hp<30% monster 77 part 2 dead your party before_turn_lb your unit 2 petrify !before_turn_guard magic_fire: Be done!", "/ai = all rules of its AI"]);
+        let rules = [
+            "ai 1: F11 !G31 C2>=8: end turn -> C2=0 !F11 G31 !G30 D1+1",
+            "ai 2: hp<50% once: Be done! -> F11 C1+1",
+            "ai 3: every 3t T1=2: No place! at atk_max 60%",
+            "ai 4: else: random skill 30%",
+            "ai 5: foe 2 phys_lightning hp<80% hp>60%: Be done! at spr_max",
+            "ai 6: hp<20%: end turn",
+            "ai 7: foes hp<90%: Be done!",
+            "ai 9: else: Be done! (2)",
+            "ai 10: hp<30% monster 77 part 2 dead your party before_turn_lb your unit 2 petrify !before_turn_guard magic_fire: Be done! -> C2+1",
+        ];
+        assert_eq!(of(&[mind()], true).1, rules);
+        // Other versions with the same rules, and one with other skills.
+        let more = [mind(), Mind { of: vec![("8".into(), "2".into()), ("8".into(), "4".into())], ..mind() }, Mind { set: "71".into(), of: vec![("9".into(), "3".into())], ..mind() }];
+        assert_eq!(of(&more, true).1[..11], [&["ai of hp9 monster 1/hp8"], &rules[..], &["ai of hp9 monster 3"]].concat());
+        assert_eq!(of(&more, false).1.last().unwrap(), "/ai = all rules of its AI, /hp9 = only that version");
+        g.write("data/static/mst_decoded/F_MONSTER_SKILL_SET_MST.ndjson", "{\"A5x02C6a\":\"70\",\"7qxLC5hP\":\"3\"}\n{\"A5x02C6a\":\"72\",\"7qxLC5hP\":\"6\"}\n");
+        assert_eq!(of(&[Mind { set: "72".into(), ..mind() }], false).0, ["Spores: 1 enemy: inflict petrify+100%"]);
+        assert_eq!(of(&[mind()], false).0, skills, "the server's table first");
+        g.write("rules/event_encounters.json", r#"{"m":[{"6E5u1xrs":"8","G4L0YIB2":"Drill","a4hXTIm0":"3","oPD4yL58":"0","Isb1GDe2":"4","2kq0BpnD":"101","Ha9G5sCS":"100,1,1"}]}"#);
+        g.write("data/static/mst_decoded/F_MONSTER_SKILL_SET_MST.ndjson", "{\"A5x02C6a\":\"73\",\"7qxLC5hP\":\"6,8\"}\n");
+        assert_eq!(of(&[Mind { set: "73".into(), ..mind() }], false), (
+            vec!["Spores: 1 enemy: inflict petrify+100%".into(), "Drill: self: dmg taken-100% 1t*".into()],
+            vec!["ai: hp<50% once: Drill; hp<30% monster 77 part 2 dead your party before_turn_lb your unit 2 petrify !before_turn_guard magic_fire: Drill".into(), "/ai = all rules of its AI".into()],
+        ), "a skill of a rebuilt event");
+        assert_eq!(of(&[], false), (vec![], vec![]));
     }
 
     #[test]

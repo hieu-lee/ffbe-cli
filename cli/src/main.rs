@@ -27,7 +27,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               banner NAME|ID = the page of a summon banner;
               other commands may follow; quote a name that holds a command word (map)
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
-              as 'id kind name'; /TEXT = only lines with that text (/from, /chain, /drop)
+              as 'id kind name'; /TEXT = only lines with that text (/from, /chain, /drop;
+              /ai = the rules a monster follows, /hp9000 = its version with that HP)
               KIND = unit gear materia card esper item key magic abi lb recipe quest shop
               banner event monster; takes the rest of the line, like own
  own [KIND] [NAME]   what the save owns, with counts (worn = in the active party; each party

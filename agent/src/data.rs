@@ -628,7 +628,7 @@ pub fn shorten(names: &mut Vec<String>, all: bool) {
 }
 
 /// Text on one line, without markup.
-fn clean(s: &str) -> String {
+pub fn clean(s: &str) -> String {
     strip(&s.replace("<br>", " ")).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -898,7 +898,7 @@ impl Show<'_> {
         }
     }
 
-    /// Tribe, lore and skill names of a monster: from all monsters with its name.
+    /// Tribe, lore, stats, skills and AI of a monster: from all monsters with its name.
     fn monster(&mut self, ids: &[String], name: &str) {
         let dict = self.db.texts("MONSTER_DICTIONARY_NAME", "MST_MONSTERDICTIONARY_NAME_");
         let same = dict.rows("v", name).into_iter().find(|l| field(l, "v").is_some_and(|v| clean(&v) == name));
@@ -909,21 +909,31 @@ impl Show<'_> {
             let text = clean(&self.db.text("MONSTER_DIC_EXPLAIN_SHORT", "MST_MONSTERDICTIONARY_SHORTDESCRIPTION_", &id));
             self.lines.push(format!("{tribe}: {text}"));
         }
-        let (lines, sets) = monster::stats(self.db, ids, !self.filter.is_empty());
-        self.lines.extend(lines);
-        let mut skills: Vec<String> = Vec::new();
-        for id in &sets {
-            let set = field(&self.db.mst("MONSTER_SKILL_SET", "A5x02C6a").get(id), "7qxLC5hP").unwrap_or_default();
-            for s in set.split(',').filter(|s| !s.is_empty()) {
-                let n = clean(&self.db.text("MONSTER_SKILL_NAME", "MST_MONSTER_SKILL_NAME_", s));
-                if !n.is_empty() && !skills.contains(&n) {
-                    skills.push(n);
-                }
+        let all = !self.filter.is_empty();
+        let (mut lines, mut minds) = monster::stats(self.db, ids, all);
+        // "/hp306000000": all about this version; "/ai": the rules. Not the lines with that text.
+        let hp = self.filter.strip_prefix("hp").filter(|n| n.parse::<u64>().is_ok()).map(String::from);
+        let rules = self.filter == "ai";
+        if let Some(hp) = &hp {
+            let version = |l: &str| l.starts_with('L') && l.contains(" hp");
+            lines.retain(|l| !version(l) || l.contains(&format!(" hp{hp} ")));
+            minds.retain(|m| m.has(hp));
+            if !lines.iter().any(|l| version(l)) {
+                lines = vec![format!("!no version with hp{hp}")];
             }
         }
-        if !skills.is_empty() {
-            self.lines.push(format!("skills: {}", skills.join(", ")));
+        let whole = rules || hp.is_some();
+        if whole {
+            self.filter.clear();
         }
+        let (skills, ai) = monster::habits(self.db, &minds, whole);
+        if rules {
+            self.lines.clear();
+        } else {
+            self.lines.extend(lines);
+            self.lines.extend(skills);
+        }
+        self.lines.extend(ai);
     }
 }
 
@@ -1472,6 +1482,14 @@ pub mod tests {
         g.write("rules/event_encounters.json", r#"{"m":[{"xqartN26":"77","G4L0YIB2":"Voa Wohlstok","fh31sk7B":"5","7wV3QZ80":"9"}]}"#);
         assert!(info_in(&g, "monster voa").starts_with("77 monster Voa Wohlstok\nL9 hp5 "), "named only in its battle");
         assert!(info_in(&g, "77 monster").starts_with("77 monster Voa Wohlstok"));
+        g.write("rules/event_encounters.json", r#"{"m":[{"xqartN26":"77","G4L0YIB2":"Voa","fh31sk7B":"5","7wV3QZ80":"9"},{"xqartN26":"77","G4L0YIB2":"Voa","fh31sk7B":"50","7wV3QZ80":"9","9BetM2Ds":"20:202000100:1:30"}]}"#);
+        assert_eq!(info_in(&g, "monster voa /hp50").lines().map(|l| l.split(" mp").next().unwrap()).collect::<Vec<_>>(), ["77 monster Voa", "L9 hp50", "drops: Life Orb"], "only the version with this HP");
+        assert_eq!(info_in(&g, "monster voa /hp7"), "77 monster Voa\n!no version with hp7\n");
+        g.write("rules/event_encounters.json", r#"{"m":[{"xqartN26":"77","G4L0YIB2":"Voa","fh31sk7B":"5","7wV3QZ80":"9","8a6gAwN9":"3","A5x02C6a":"4"}]}"#);
+        g.write("data/static/mst_decoded/F_AI_MST.ndjson", "{\"8a6gAwN9\":\"3\",\"w7VR6ypY\":\"1\",\"B2FW5Qjq\":\"#hp_pr_under:50@skill:0@\",\"z5hB3P01\":\"skill@-1,@-1,\"}\n");
+        assert_eq!(info_in(&g, "monster voa /ai"), "77 monster Voa\nai 1: hp<50%: random skill\n", "the rules alone");
+        assert!(info_in(&g, "monster voa /hp5").ends_with("spr\nai 1: hp<50%: random skill\n"), "with all about the version");
+        assert!(info_in(&g, "monster voa /hp").ends_with("spr\nai: hp<50%: random skill\n"), "a text, not a version");
         assert!(info_in(&g, "bruadsword").starts_with("302000100 gear Broadsword "));
         assert_eq!(info_in(&g, "nope"), "!no match\n");
     }

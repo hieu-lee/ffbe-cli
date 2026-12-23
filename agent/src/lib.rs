@@ -207,6 +207,8 @@ fn choice(n: &str) -> Option<String> {
     };
     Some(name + if state.ends_with('2') { " +selected" } else { "" })
 }
+/// The button in the Chamber of the Fallen that turns its list to the Scorn trials and back.
+const SCORN: &str = "Attack/Scorn trials";
 /// Frame name -> element kind and short label:
 /// "middlebutton_label_close" -> close, "footer_btn_home_off" -> home, "mypage_icon_mission1" -> mission.
 fn classify(n: &str) -> (Kind, String) {
@@ -226,6 +228,9 @@ fn classify(n: &str) -> (Kind, String) {
     // Written over a skill that cannot be used now, for whatever kind of skill.
     if n.starts_with("unavailable_") || n == "mb_unavailable" {
         return (Kind::Cap, "(unavailable)".into());
+    }
+    if n.starts_with("advent_icon") {
+        return (Kind::Cap, if n.ends_with("lock") { "Scorn trials (locked)" } else { SCORN }.into());
     }
     if n == "quest_rankbonus" {
         return (Kind::Thing, "till rank".into());
@@ -809,12 +814,18 @@ fn ailments(unit: u64) -> String {
     (0..p(list).min(16)).filter_map(one).collect()
 }
 
-/// Write a unit's ailments after its HP: the panel shows "353" "/" "581" as three texts.
-fn suffer(els: &mut [El], hp: i64, max: i64, ailments: &str) {
-    let (hp, max) = (hp.to_string(), max.to_string());
-    let beside = |m: &El| els.iter().any(|e| e.s == hp && e.r[0] < m.r[0] && m.r[0] - e.r[2] < 60.0 && (center(&e.r).1 - center(&m.r).1).abs() < 30.0);
-    let at = els.iter().position(|m| m.k == Kind::Text && m.s == max && beside(m));
-    if let Some(m) = at.filter(|_| !ailments.is_empty()) {
+/// Write a unit's ailments after its HP: the panel shows "353" "/" "581" as three texts, or
+/// "7669/" "7669" when the digits stand close. (The unit itself knows its maximum only without
+/// gear.) The panels stand in party order, down the left column and then the right one: `nth`
+/// counts those with the same HP.
+fn suffer(els: &mut [El], hp: i64, nth: usize, ailments: &str) {
+    let hp = hp.to_string();
+    let beside = |m: &El| els.iter().any(|e| e.s.trim_end_matches('/') == hp && e.r[0] < m.r[0] && m.r[0] - e.r[2] < 60.0 && (center(&e.r).1 - center(&m.r).1).abs() < 30.0);
+    // An ailment may stand there already.
+    let number = |s: &str| s.split(' ').next().is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
+    let mut at: Vec<usize> = (0..els.len()).filter(|&i| els[i].k == Kind::Text && number(&els[i].s) && beside(&els[i])).collect();
+    at.sort_by_key(|&i| ((els[i].r[0] / 300.0) as i32, els[i].r[1] as i32));
+    if let Some(&m) = at.get(nth).filter(|_| !ailments.is_empty()) {
         els[m].s += ailments;
     }
 }
@@ -1057,8 +1068,9 @@ fn snapshot(view: View) -> String {
         // A big foe reaches over the edge: tap it on its visible part.
         let screen = [0.0, 0.0, cx.fw, cx.fh];
         let foes = foes().into_iter().map(|([x, y, w, h], s, bad)| (overlap(&[x, y, x + w, y + h].map(|v| v * cx.scale), &screen), s, bad)).collect();
-        for u in party(0x310) {
-            suffer(&mut cx.out, cipher(u + 0x6c0), cipher(u + 0x708), &ailments(u));
+        let units: Vec<(i64, String)> = party(0x310).into_iter().map(|u| (cipher(u + 0x6c0), ailments(u))).collect();
+        for (i, (hp, bad)) in units.iter().enumerate() {
+            suffer(&mut cx.out, *hp, units[..i].iter().filter(|u| u.0 == *hp).count(), bad);
         }
         battle(&mut cx.out, foes, scene.ends_with("BattleScene"), cx.fw / 2.0);
     }
@@ -1969,6 +1981,8 @@ mod tests {
         assert_eq!(["sort_label_handr_s1", "sort_label_attack2_s2", "sort_label_ability1_s1", "sort_btn_att1_1", "sort_btn_att9_2", "sort_btn_badst1_1", "sort_btn_badst12_1", "sort_btn_msword_2", "sort_label_no_l1"].map(|n| classify(n).1), ["handr", "atk +selected", "ability1", "fire", "no element +selected", "poison", "stop", "msword +selected", "number"]);
         assert_eq!((classify("unit_status_label_attack").1, classify("fellow_status_label_mind").1), ("atk".into(), "spr".into()));
         assert_eq!(classify("battle_com_mini_defense").1, "cmd=defense");
+        assert_eq!(classify("advent_icon1_1").1, SCORN);
+        assert_eq!(classify("advent_icon_lock").1, "Scorn trials (locked)");
         assert!(!classify("battle_com_mini_baloon_jump").1.starts_with("cmd="));
         assert!(classify("footer_btn_bg").0 == Kind::Img);
         assert_eq!(classify("commonR_btnDiamondL_back-off").1, "back");
@@ -2045,10 +2059,18 @@ mod tests {
             el([600.0, 1205.0, 640.0, 1228.0], "581"),
             el([140.0, 880.0, 183.0, 905.0], "353"), el([185.0, 880.0, 202.0, 905.0], "/"), el([204.0, 886.0, 240.0, 905.0], "581"),
         ];
-        suffer(&mut els, 353, 581, " sleep 2t");
+        suffer(&mut els, 353, 0, " sleep 2t");
         assert_eq!(els.iter().map(|e| e.s.as_str()).collect::<Vec<_>>(), ["581", "353", "/", "581 sleep 2t"]);
-        suffer(&mut els, 90, 581, " poison");
+        suffer(&mut els, 90, 0, " poison");
         assert_eq!(els[0].s, "581", "no panel with this HP");
+        let mut full = vec![el([91.0, 879.0, 202.0, 905.0], "7669/"), el([201.0, 885.0, 264.0, 905.0], "7669")];
+        suffer(&mut full, 7669, 0, " paralysis 1t");
+        assert_eq!(full[1].s, "7669 paralysis 1t");
+        // Three units with 1 HP; the second (below the first) and the third (right column) suffer.
+        let mut low: Vec<El> = [(600.0, 880.0), (140.0, 880.0), (140.0, 1042.0)].into_iter().flat_map(|(x, y)| [el([x, y, x + 60.0, y + 25.0], "1/"), el([x + 61.0, y, x + 110.0, y + 25.0], "99")]).collect();
+        suffer(&mut low, 1, 1, " blind");
+        suffer(&mut low, 1, 2, " sleep");
+        assert_eq!(low.iter().map(|e| e.s.as_str()).collect::<Vec<_>>(), ["1/", "99 sleep", "1/", "99", "1/", "99 blind"]);
     }
 
     #[test]

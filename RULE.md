@@ -241,12 +241,54 @@ per hit, not per attack: an attack of 10 hits can do 100 billion.
 
 - Against bosses bring: one unit that heals and removes ailments, one that lowers damage or
   guards (cover, provoke), one that buffs or breaks, and one or two that deal damage.
-- `ffbe i MONSTER` shows HP, attacks, immunities, and what triggers its big attacks. Read it before
-  a hard fight, not after a defeat.
-- Ailments show behind the HP (`353/581 sleep 2t`). Gear and materia that resist them:
+- **Read the boss before the fight, not after a defeat**: next section.
+- Ailments show behind the HP (`353/581 sleep 2t`). A unit without `cmd=` at the start of a turn
+  cannot act: cure it, or plan the turn without it. Gear and materia that resist an ailment:
   `st UNIT +sleep`.
 - A defeat asks to continue for lapis: `no`. Then change something: level, gear, companion, or
   plan. Do not try the same again.
+
+### Read a boss
+
+`ffbe i monster NAME` lists each version (find yours by its HP), then its skills. In them
+"enemies" are your units. A monster with several versions has the skills of all of them there:
+`ffbe i monster NAME /hp306000000` shows only yours, with all its rules.
+
+```
+No place in the battle of kings!: enemies: inflict paralysis+100%
+Let it be done!: self: dmg taken-100% 1t*
+ai: hp<50% once: Dark Aura; hp<10% once: Spectral Charge
+```
+
+`ffbe i monster NAME /ai` prints only the rules, all of them. For each action the boss takes the first rule that
+holds:
+
+```
+ai 3: once: No place in the battle of kings! -> F11 C2+1
+ai 9: C1=0 every 4t !F12: Let it be done! -> F12 C2+1
+```
+
+- `turn 3` = on turn 3; `every 4t` = on turns 4, 8, 12 ..; `once` = once in the battle; `else` = always.
+- `F1` and `G1` = a flag is set, `!F1` = it is not; `C1` and `D1` count, `T1` is a timer. Behind
+  `->` stands what the rule changes. The flags `F11` to `F20` start anew each turn.
+- `foe 2 dead` speaks of the second monster of its group, `your party`, `your unit 3` of yours.
+  `monster 504001005` is the one with that id (`ffbe i monster 504001005` names it); the parts of
+  one boss share an id, and their headings count them: `ai of hp40000000 monster 411001001 part 2`.
+  `before_turn_lb` = a limit burst was used before this turn (`!before_turn_lb` = none was);
+  `magic_fire` = it was hit by fire magic.
+- `at atk_max` = hits the unit with the highest ATK. `40%` = the chance of the rule.
+  `Dispel (2)` = the second skill of that name in the list. `?` = an effect without a description.
+
+Answer three questions before you enter:
+
+1. **What stops my units?** Compare each `inflict` with the `ailment` line of `ffbe st UNIT` for
+   every unit you count on. 100% keeps it acting; else bring the resistance or a cure, and
+   know who casts it: that unit must resist by itself.
+2. **What can I not survive, and on which turn?** Be done before it, or bring the guard for it.
+3. **Where does its HP stop?** Several bosses cannot be brought from above to below a limit in one
+   blow. They stop at 49% (Ardyn, Kefka) or 9% (Emperor, Ardyn) and act first. All had a rule
+   `hp<50% once` or `hp<10% once` without a flag, with a skill on themselves. Keep a second
+   strong attack for the next turn, and do not waste the best limit burst on the first blow.
 
 ## 6. Make the party strong
 
@@ -281,7 +323,9 @@ family. `i UNIT` shows all of it.
 4. **Daily**: login bonus, `mission` and `panel quests` on Home, the mail (`mail`), the
    `Chamber of Riches` (`yes` only if the question says that the unlock is free, which it is once
    a day; else `no`), and the free summon of each banner (`to gacha`; the button says `free`).
-5. **Trials** and towns' quests when the party can do them.
+5. **Trials** and towns' quests when the party can do them. Old series bosses pay 500 to 20,000
+   lapis each, once. In the `Chamber of the Fallen` the button `Attack/Scorn trials` turns the
+   list to the Scorn trials, which give strong gear.
 
 Collect what is ready each time you pass Home: a number before `mission`, `mail`, or `news` says
 that something waits.

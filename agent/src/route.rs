@@ -348,6 +348,8 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
         format!("!{} is not open (way: {way}){}\n", goal.name, hidden(&way))
     };
     let vortex = way[0].id == VORTEX;
+    // Its list has two halves with a button between them.
+    let halves = way.iter().any(|s| s.name == "Chamber of the Fallen");
     // The places from which the way did not go on; the tile tapped last and where it was.
     let (mut left, mut tapped, mut waits) = (HashSet::new(), None, 0);
     // The place of the last tap, and how many before it left that place as it was.
@@ -383,6 +385,7 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
         let carousel = scene == "HomeScene" && !footer;
         let item = |want: &[&str]| item(&screen, want);
         let next = way.iter().enumerate().rev().find(|(_, s)| s.id.parse().is_ok_and(|id| tiles.iter().any(|t| t.2 == s.kind && t.3.contains(&id))));
+        let half = item(&[crate::SCORN]).filter(|_| halves && (lost || !left.contains(crate::SCORN)));
         // A map with "skip" is only a scene of the story, which any tap here may start; the button
         // comes after a while. Any other map outside of towns is a quest that is on.
         let map = scene == "MapScene" && item(&["townmenu", "skip"]).is_none();
@@ -419,6 +422,10 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
                     tapped = Some((i, here));
                     p
                 }
+                None if half.is_some() => {
+                    left.insert(crate::SCORN.into());
+                    half.unwrap_or_default()
+                }
                 None => {
                     // Its own tab of the vortex first.
                     let own = tab(step.id.parse().unwrap_or(0)).filter(|t| scene == "GateScene" && (lost || !left.contains(*t)));
@@ -435,6 +442,9 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
                 }
             }
         } else if let Some(p) = item(&["sp_dungeon"]).filter(|_| vortex) {
+            p
+        } else if let Some(p) = half {
+            left.insert(crate::SCORN.into());
             p
         } else if let Some(p) = item(&[&goal.id]).filter(|p| footer && taps % 5 < 4 && (goal.id == "home" || crate::frame_size().is_some_and(|[_, h]| p.1 > 0.9 * h))) {
             // After four taps, whatever lies over the bar is closed first.
