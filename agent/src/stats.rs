@@ -542,7 +542,7 @@ fn owner_ok(owner: &str, u: &Unit) -> bool {
     match owner.strip_prefix("2@") {
         Some(rules) => rules.split(',').any(|r| rule_ok(r, u)),
         None if owner.starts_with('&') => owner[1..].split(',').all(|r| rule_ok(r, u)),
-        None => owner.is_empty() || owner.split(',').any(|s| s == u.series),
+        None => owner.is_empty() || owner.split(',').any(|s| s.trim() == u.series),
     }
 }
 
@@ -1186,6 +1186,12 @@ mod tests {
         assert_eq!(totals(&unit(&["boost", "dual"]), &[Some(&a), Some(&b)], &skills).v[FIN], 295);
         assert_eq!(totals(&unit(&["boost", "dual"]), &[Some(&a), None], &skills).v[FIN], 200);
         assert_eq!(totals(&unit(&["boost"]), &[Some(&a), Some(&b)], &skills).v[FIN], 250);
+    }
+
+    #[test]
+    fn some_abilities_work_for_certain_units_only() {
+        let u = unit(&[]);
+        assert_eq!(["", "7", "8,7", "8, 7", "8"].map(|o| owner_ok(o, &u)), [true, true, true, true, false]);
     }
 
     #[test]

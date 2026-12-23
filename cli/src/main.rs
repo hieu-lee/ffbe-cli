@@ -318,9 +318,16 @@ fn cut_off(all: &str, t: &str, p: (f32, f32)) -> Option<(f32, f32)> {
 }
 
 /// The point of the item that this label, which may say more now, fits best; None if there are two.
+/// A counter over the edge of the list ("91 1000") may have been a part of the label there, so the
+/// words will do.
 fn only(items: &Items, label: &str) -> Option<(f32, f32)> {
     let label = label.to_lowercase();
     let mut same: Vec<_> = items.iter().filter_map(|i| Some((rank(&i.3, &label, true)?, i))).collect();
+    if same.is_empty() {
+        let has = |i: &str, w: &str| i.to_lowercase().split_whitespace().any(|x| x == w);
+        let words: Vec<&str> = label.split_whitespace().filter(|w| w.contains(char::is_alphabetic)).collect();
+        same.extend(items.iter().filter(|i| words.iter().all(|w| has(&i.3, w))).map(|i| (0, i)));
+    }
     same.sort_by_key(|i| i.0);
     same.first().filter(|a| same.get(1).is_none_or(|b| a.0 < b.0)).map(|(_, i)| (i.1, i.2))
 }
@@ -932,6 +939,8 @@ mod tests {
         let row = |y, s: &str| (0, 786.0, y, s.to_string());
         let mut items = vec![row(700.0, "Garland's Mask left 1"), row(900.0, "Garland's Cloak left 1 MAG +60")];
         assert_eq!(only(&items, "Garland's Cloak left 1"), Some((786.0, 900.0)));
+        assert_eq!(only(&items, "91 1000 Garland's Cloak left 1"), Some((786.0, 900.0)), "a counter lay over it");
+        assert_eq!((only(&items, "91 1000 left 1"), only(&items, "91 1000")), (None, None));
         items.push(row(540.0, "Recipe for Garland's Cloak left 1"));
         assert_eq!(only(&items, "Garland's Cloak left 1"), Some((786.0, 900.0)), "a part of another name");
         items.push(row(1080.0, "Garland's Cloak left 1 MAG +60"));

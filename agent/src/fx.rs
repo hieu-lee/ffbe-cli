@@ -586,8 +586,21 @@ fn terms(db: &Db, row: &str) -> (String, String) {
         cost.push(format!("{n}{}", if k == "1" { "evoke" } else { "LB" }));
     }
     let mut only: Vec<String> = Vec::new();
-    if let Some(rules) = f("6p90IFnC").strip_prefix("2@") {
-        only.extend(rules.split(',').map(|r| db.rule(r)));
+    // The units that it works for: rules, or unit ids (of each form of a unit).
+    let owner = f("6p90IFnC");
+    match owner.strip_prefix("2@") {
+        Some(rules) => only.extend(rules.split(',').map(|r| db.rule(r))),
+        None => {
+            // Some ids are of units that this game does not have; those have no name.
+            for name in owner.split(',').map(|u| db.name("unit", u.trim())).filter(|n| !n.chars().all(|c| c.is_ascii_digit())) {
+                if !only.contains(&name) {
+                    only.push(name);
+                }
+            }
+            if only.is_empty() && !owner.is_empty() {
+                only.push("units not in this game".into());
+            }
+        }
     }
     // "6@21:id@1" = with that gear; "8@id@1" = with that esper.
     for c in f("t5Q4wZ7v").split(',') {
@@ -794,7 +807,13 @@ mod tests {
     fn conditions_name_the_gear_or_esper() {
         let g = crate::data::tests::game("terms");
         g.write("data/static/text_decoded/F_TEXT_BEAST_NAME.ndjson", "{\"key\":\"MST_BEAST_NAME_1\",\"v\":[\"Siren\"]}\n");
-        assert_eq!(terms(&Db::new(g.to_string()), r#"{"t5Q4wZ7v":"8@1@1"}"#).1, " (only with Siren)");
+        let only = |row: &str| terms(&Db::new(g.to_string()), row).1;
+        assert_eq!(only(r#"{"t5Q4wZ7v":"8@1@1"}"#), " (only with Siren)");
+        // Unit ids: the forms of a unit share its name.
+        g.write("data/static/text_decoded/F_TEXT_UNITS_NAME.ndjson", "{\"key\":\"MST_UNIT_NAME_71\",\"v\":[\"Rain\"]}\n{\"key\":\"MST_UNIT_NAME_72\",\"v\":[\"Lid\"]}\n{\"key\":\"MST_UNIT_NAME_73\",\"v\":[\"Rain\"]}\n");
+        assert_eq!(only(r#"{"6p90IFnC":"71,72, 73,74"}"#), " (only with Rain/Lid)");
+        assert_eq!(only(r#"{"6p90IFnC":"74, 75"}"#), " (only with units not in this game)");
+        assert_eq!(only(r#"{"6p90IFnC":""}"#), "");
     }
 
     #[test]
