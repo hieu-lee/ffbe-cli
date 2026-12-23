@@ -1364,6 +1364,8 @@ fn format(scene: &str, w: f32, h: f32, mut els: Vec<El>, all: bool) -> String {
             .filter(|e| matches!(e.k, Kind::Img | Kind::Pic) && !e.s.starts_with('[') && (0.01..if list_row(e) { 0.2 } else { 0.125 }).contains(&(area(&e.r) / (w * h))))
             .map(|e| Item { r: e.r, state: state(&e.s), off: dim.contains(&e.r), row: list_row(e), ..Default::default() }),
     );
+    // The brave shift button has a face of its own: the third role of a unit, drawn over its edge, is no name for it.
+    let shift: Vec<[f32; 4]> = vis.iter().filter(|e| e.k == Kind::Img && e.s == "brave shift").map(|e| e.r).collect();
     let mut loose: Vec<&El> = Vec::new();
     // Texts and captions first so that plain images only name otherwise unlabeled buttons.
     let mut items: Vec<&&El> = vis.iter().filter(|e| matches!(e.k, Kind::Text | Kind::Cap | Kind::Img | Kind::Pic | Kind::Anon)).collect();
@@ -1380,7 +1382,7 @@ fn format(scene: &str, w: f32, h: f32, mut els: Vec<El>, all: bool) -> String {
             left.min(right) == 0.0 && left.max(right) > 0.3 * (e.r[2] - e.r[0])
         };
         let rank = |i: usize| (!buttons[i].talk, aside(&buttons[i].r), area(&buttons[i].r));
-        let best = (0..n).filter(|&i| contains(&buttons[i].r, c) && buttons[i].map.is_none_or(|map| e.s == "NEW" || parent(e) == map)).min_by(|&a, &b| rank(a).partial_cmp(&rank(b)).unwrap_or(std::cmp::Ordering::Equal));
+        let best = (0..n).filter(|&i| contains(&buttons[i].r, c) && !(e.k == Kind::Cap && shift.contains(&buttons[i].r)) && buttons[i].map.is_none_or(|map| e.s == "NEW" || parent(e) == map)).min_by(|&a, &b| rank(a).partial_cmp(&rank(b)).unwrap_or(std::cmp::Ordering::Equal));
         match best {
             Some(i) => {
                 let b = &mut buttons[i];
@@ -2559,6 +2561,15 @@ mod tests {
         std::hint::black_box(&mut cache)[0x160 / 8] = 1;
         list_textures(cache.as_ptr() as u64);
         assert_eq!(textures(), [(0xa, "11.png".into())].into());
+    }
+
+    #[test]
+    fn the_role_beside_the_brave_shift_button_does_not_name_it() {
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let role = |x: f32, s: &str| el(Kind::Cap, [x, 565.0, x + 50.0, 604.0], s);
+        let button = [172.0, 472.0, 330.0, 596.0];
+        let page = vec![el(Kind::Touch, button, ""), el(Kind::Text, [25.0, 567.0, 90.0, 601.0], "type"), role(98.0, "patk"), role(149.0, "mdef"), role(199.0, "obstruct"), el(Kind::Img, button, "brave shift")];
+        assert_eq!(format("15UnitDetailScene", 900.0, 1600.0, page, false), "UnitDetailScene 900 1600\n0 251 534 brave shift\n1 137 584 type patk mdef obstruct\n");
     }
 
     #[test]
