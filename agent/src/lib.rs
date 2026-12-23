@@ -295,18 +295,37 @@ fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
 enum Kind { Text, Cap, Img, Pic, Anon, Touch, Off, Talk, Stage, Cover, Bar, Foe, Thing, Glyph }
 struct El { k: Kind, r: [f32; 4], s: String, node: u64 }
 
-/// Texture names kept across snapshots: texture -> (its TextureCache node, the node's key
-/// hash, file path), plus
-/// textures known to be absent while the cache keeps the same size.
-#[derive(Default)]
-struct Textures { names: HashMap<u64, (u64, u64, String)>, absent: std::collections::HashSet<u64>, size: u64 }
+/// Texture -> (its TextureCache node, the node's key hash, file path once it was asked for).
+type Textures = HashMap<u64, (u64, u64, String)>;
 static TEXTURES: std::sync::Mutex<Option<Textures>> = std::sync::Mutex::new(None);
+
+/// List the textures anew for a snapshot: one that is freed leaves its node in memory as it was,
+/// and its address goes to the next texture, which may be a text. Known file paths are kept.
+fn list_textures(cache: u64) {
+    let mut known = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let old = known.take().unwrap_or_default();
+    let mut new = Textures::new();
+    // Again when the game changed the list meanwhile.
+    for _ in 0..3 {
+        new.clear();
+        let (mut node, mut seen) = (p(cache + 0x158), 0);
+        while let Some([next, hash, _, _, _, texture]) = rd::<[u64; 6]>(node).filter(|_| seen < 20_000) {
+            let path = old.get(&texture).filter(|e| (e.0, e.1) == (node, hash)).map(|e| e.2.clone());
+            new.insert(texture, (node, hash, path.unwrap_or_default()));
+            (node, seen) = (next, seen + 1);
+        }
+        if seen == p(cache + 0x160) {
+            break;
+        }
+    }
+    *known = Some(new);
+}
 
 /// What a snapshot lists: the screen, all of it in raw form, or also what is scrolled out of
 /// it (map stages marked "@").
 #[derive(Clone, Copy, PartialEq)]
 enum View { Screen, Raw, All }
-struct Ctx { view: View, scale: f32, vp: [f32; 16], fw: f32, fh: f32, vpr: [f32; 4], texcache: u64, rescanned: bool, out: Vec<El>, owned: Vec<u64>, list: bool, scroll: Option<[f32; 4]>, player: Option<((f32, f32), usize)> }
+struct Ctx { view: View, scale: f32, vp: [f32; 16], fw: f32, fh: f32, vpr: [f32; 4], out: Vec<El>, owned: Vec<u64>, list: bool, scroll: Option<[f32; 4]>, player: Option<((f32, f32), usize)> }
 
 impl Ctx {
     /// Screen rect (points, top-left origin) of a node's content box.
@@ -334,43 +353,13 @@ impl Ctx {
     }
 
     /// Texture file of a sprite ("" if unknown).
-    fn path(&mut self, n: u64) -> String {
+    fn path(&self, n: u64) -> String {
         let t = p(n + SPR_TEX);
         if t == 0 {
             return String::new();
         }
-        let mut guard = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let c = guard.get_or_insert_with(Textures::default);
-        // An entry is valid while its TextureCache node still holds this texture under the
-        // same key hash (addresses are reused once textures are freed); rescan once on a miss.
-        let live = |c: &Textures| c.names.get(&t).is_some_and(|(node, hash, _)| p(node + 0x28) == t && p(node + 8) == *hash);
-        let size = p(self.texcache + 0x160); // TextureCache::_textures element count
-        let mut ok = live(c);
-        if !ok && !self.rescanned && !(c.size == size && c.absent.contains(&t)) {
-            self.rescanned = true;
-            let mut nd = p(self.texcache + 0x158); // first node
-            for _ in 0..20000 {
-                if nd == 0 {
-                    break;
-                }
-                let (tex, hash) = (p(nd + 0x28), p(nd + 8));
-                if c.names.get(&tex).is_none_or(|e| (e.0, e.1) != (nd, hash)) {
-                    c.names.insert(tex, (nd, hash, String::new()));
-                }
-                nd = p(nd);
-            }
-            ok = live(c);
-            if c.size != size {
-                (c.absent, c.size) = (Default::default(), size);
-            }
-            if !ok {
-                c.absent.insert(t);
-            }
-        }
-        if !ok {
-            return String::new();
-        }
-        let e = c.names.get_mut(&t).expect("live entry");
+        let mut known = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(e) = known.as_mut().and_then(|k| k.get_mut(&t)) else { return String::new() };
         if e.2.is_empty() {
             e.2 = sstr(e.0 + 0x10);
         }
@@ -378,14 +367,14 @@ impl Ctx {
     }
 
     /// Atlas frame of a sprite, else its texture file.
-    fn name(&mut self, n: u64) -> String {
+    fn name(&self, n: u64) -> String {
         let path = self.path(n);
         frame(&path, rd(n + SPR_RECT).unwrap_or([0.0; 4])).map_or(path.clone(), str::to_string)
     }
 
     /// Whether a big sprite lets what is behind it show: overlays, foes and units; and the
     /// battle background, which has nothing behind it.
-    fn translucent(&mut self, n: u64) -> bool {
+    fn translucent(&self, n: u64) -> bool {
         let name = self.name(n);
         // The frame of a window with only its corners painted lies over what the window holds.
         ["monster_anime_", "unit_anime_", "battle_bg_", "gradation", "gradient", "shadow", "glow", "light", "effect", "fade", "frame_cornerdot", "bg_cornerDot"].iter().any(|k| name.contains(k))
@@ -1080,7 +1069,7 @@ fn scan(view: View) -> Result<(String, Ctx), &'static str> {
         return Err("loading");
     }
     let ([fw, fh], zoom) = (frame_size().unwrap_or([0.0; 2]), zoom());
-    let mut cx = Ctx { view, scale: rd(gl + 0x60).unwrap_or(1.0) * zoom, vp: [0.0; 16], fw, fh, vpr: rd(gl + 0x34).unwrap_or([0.0; 4]).map(|v| v * zoom), texcache: p(dir + 0x118), rescanned: false, out: Vec::new(), owned: Vec::new(), list: false, scroll: None, player: None };
+    let mut cx = Ctx { view, scale: rd(gl + 0x60).unwrap_or(1.0) * zoom, vp: [0.0; 16], fw, fh, vpr: rd(gl + 0x34).unwrap_or([0.0; 4]).map(|v| v * zoom), out: Vec::new(), owned: Vec::new(), list: false, scroll: None, player: None };
     let (mut a, e) = (p(scene + N_CHILD), p(scene + N_CHILD + 8));
     while a < e && a != 0 && e - a <= 8 * 4096 {
         let c = p(a);
@@ -1090,6 +1079,7 @@ fn scan(view: View) -> Result<(String, Ctx), &'static str> {
         }
         a += 8;
     }
+    list_textures(p(dir + 0x118));
     cx.walk(scene);
     let owned = std::mem::take(&mut cx.owned);
     cx.out.retain(|e| !owned.contains(&e.node));
@@ -1151,8 +1141,9 @@ fn snapshot(view: View) -> String {
         battle(&mut cx.out, foes, scene.ends_with("BattleScene"), cx.fw / 2.0);
     }
     let s = format(&scene, cx.fw, cx.fh, cx.out, view == View::All);
-    // Tells the CLI that there may be more rows than drawn.
-    if view == View::All && cx.list { s.replacen('\n', " list\n", 1) } else { s }
+    // Tells the CLI that there may be more rows than drawn, and between which heights they show.
+    let [_, y0, _, y1] = cx.scroll.unwrap_or_default();
+    if view == View::All && cx.list { s.replacen('\n', &format!(" list {y0} {y1}\n"), 1) } else { s }
 }
 
 /// A named picture takes the count written on it: "VIP Coin" "x50" -> "VIP Coin x50".
@@ -2549,6 +2540,25 @@ mod tests {
             false,
         );
         assert_eq!(out, "S 900 1600\n0 100 50 ~memory\n1 100 350 ON +selected\n");
+    }
+
+    #[test]
+    fn a_freed_texture_leaves_no_name_behind() {
+        // Nodes: next, key hash, key (three words), texture.
+        let mut nodes = [[0u64, 11, 0, 0, 0, 0xa], [0, 12, 0, 0, 0, 0xb]];
+        nodes[0][0] = nodes[1].as_ptr() as u64;
+        let mut cache = [0u64; 0x168 / 8];
+        (cache[0x158 / 8], cache[0x160 / 8]) = (nodes.as_ptr() as u64, 2);
+        let textures = || TEXTURES.lock().unwrap().as_ref().unwrap().iter().map(|(t, e)| (*t, e.2.clone())).collect::<std::collections::BTreeMap<_, _>>();
+        list_textures(cache.as_ptr() as u64);
+        TEXTURES.lock().unwrap().as_mut().unwrap().values_mut().for_each(|e| e.2 = format!("{}.png", e.1));
+        list_textures(cache.as_ptr() as u64);
+        assert_eq!(textures(), [(0xa, "11.png".into()), (0xb, "12.png".into())].into(), "known names are kept");
+        // The second one is freed: its node still looks the same, but is in the list no more.
+        std::hint::black_box(&mut nodes)[0][0] = 0;
+        std::hint::black_box(&mut cache)[0x160 / 8] = 1;
+        list_textures(cache.as_ptr() as u64);
+        assert_eq!(textures(), [(0xa, "11.png".into())].into());
     }
 
     #[test]

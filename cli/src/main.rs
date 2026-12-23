@@ -286,21 +286,43 @@ fn frame(s: &str) -> Option<(f32, f32)> {
 /// words only: not "Curada" for "Cura", which may be further up or down.
 fn find_label(items: &Items, t: &str, sure: bool) -> Option<(f32, f32)> {
     let t = t.to_lowercase();
+    items.iter().filter_map(|i| Some(((rank(&i.3, &t, sure)?, i.3.starts_with('~')), i))).min_by_key(|x| x.0).map(|(_, i)| (i.1, i.2))
+}
+
+/// How well a label fits the text `t` (lowercase): the lower, the better.
+fn rank(l: &str, t: &str, sure: bool) -> Option<u8> {
     let word = |c: Option<char>| c.is_some_and(char::is_alphabetic);
-    let rank = |l: &str| {
-        let l = l.trim_start_matches(['~', '»']);
-        let l = l.strip_prefix("(on) ").or(l.strip_prefix("(off) ")).unwrap_or(l).to_lowercase();
-        let whole = |i: usize| !word(l[..i].chars().next_back()) && !word(l[i + t.len()..].chars().next());
-        let at = l.match_indices(&t).map(|m| m.0).find(|i| whole(*i)).or_else(|| l.find(&t).filter(|_| !sure))?;
-        Some(match at {
-            _ if l == t => 0,
-            0 if whole(0) => 1,
-            0 => 2,
-            _ if l.starts_with('[') => 4,
-            _ => 3,
-        })
-    };
-    items.iter().filter_map(|i| Some(((rank(&i.3)?, i.3.starts_with('~')), i))).min_by_key(|x| x.0).map(|(_, i)| (i.1, i.2))
+    let l = l.trim_start_matches(['~', '»']);
+    let l = l.strip_prefix("(on) ").or(l.strip_prefix("(off) ")).unwrap_or(l).to_lowercase();
+    let whole = |i: usize| !word(l[..i].chars().next_back()) && !word(l[i + t.len()..].chars().next());
+    let at = l.match_indices(t).map(|m| m.0).find(|i| whole(*i)).or_else(|| l.find(t).filter(|_| !sure))?;
+    Some(match at {
+        _ if l == t => 0,
+        0 if whole(0) => 1,
+        0 => 2,
+        _ if l.starts_with('[') => 4,
+        _ => 3,
+    })
+}
+
+/// The button of the list row labeled `t` at `p`, if only the name shows and the button is cut off
+/// at the edge of the list: `all` is the view of the whole list, where the row is tapped on that
+/// button. A row that is a button itself is tapped on its visible part, above or below its middle.
+fn cut_off(all: &str, t: &str, p: (f32, f32)) -> Option<(f32, f32)> {
+    let mut list = all.lines().next()?.split_once(" list ")?.1.split(' ').map_while(|v| v.parse::<f32>().ok());
+    let (y0, y1) = (list.next()?, list.next()?);
+    let t = t.to_lowercase();
+    let far = |q: &(f32, f32)| (q.0 - p.0).hypot(q.1 - p.1);
+    let q = parse_screen(all).iter().filter(|i| rank(&i.3, &t, false).is_some()).map(|i| (i.1, i.2)).min_by(|a, b| far(a).total_cmp(&far(b)))?;
+    ((y0..=y1).contains(&p.1) && !(y0..=y1).contains(&q.1) && (q.0 - p.0).abs() > 1.0).then_some(q)
+}
+
+/// The point of the item that this label, which may say more now, fits best; None if there are two.
+fn only(items: &Items, label: &str) -> Option<(f32, f32)> {
+    let label = label.to_lowercase();
+    let mut same: Vec<_> = items.iter().filter_map(|i| Some((rank(&i.3, &label, true)?, i))).collect();
+    same.sort_by_key(|i| i.0);
+    same.first().filter(|a| same.get(1).is_none_or(|b| a.0 < b.0)).map(|(_, i)| (i.1, i.2))
 }
 
 /// Whether a page of the results of a quest, or of a lost battle, is open.
@@ -516,6 +538,17 @@ impl Session {
         let found = self.page_to(t).or_else(|| find_label(&parse_screen(&self.screen), t, false)).or_else(|| self.scroll_to(t, false));
         found.unwrap_or_else(|| die(&format!("no item matching '{t}'")))
     }
+    /// `target` to tap or hold: a list row of which only the name shows is scrolled in first, because
+    /// its button is cut off. Not with steps still to run: then the screen is another one.
+    fn button(&mut self, t: &str) -> (f32, f32) {
+        let p = self.target(t);
+        let here = parse_screen(&self.screen).into_iter().find(|i| (i.1, i.2) == p && self.queue.is_empty());
+        let Some((.., label)) = here else { return p };
+        let Some(q) = cut_off(&self.dev.agent("a"), &label, p) else { return p };
+        self.scroll(&format!("pan {} {}", q.0, q.1));
+        self.printed.clear(); // ids of later steps would tap what was there before
+        only(&parse_screen(&self.screen), &label).unwrap_or_else(|| die(&format!("'{label}' was cut off, the list has moved to it: choose again")))
+    }
     /// Scroll to an item that the game has drawn outside the screen (a stage on a map, a list
     /// row) and return its point once it is on screen.
     fn scroll_to(&mut self, t: &str, sure: bool) -> Option<(f32, f32)> {
@@ -533,7 +566,7 @@ impl Session {
         }
     }
     fn lists(&self) -> bool {
-        self.dev.agent("a").lines().next().unwrap_or("").ends_with(" list")
+        self.dev.agent("a").lines().next().unwrap_or("").contains(" list ")
     }
     /// Page through a list that draws only the rows near the screen, down and then up; then
     /// down again for a part of a word, if one was seen.
@@ -776,7 +809,7 @@ fn main() {
                 s.push(Step::Shell(format!("input keyevent {code};")));
             }
             "t" => {
-                let (x, y) = s.target(need(cmd, a.next()));
+                let (x, y) = s.button(need(cmd, a.next()));
                 s.push(Step::Agent(format!("t {x} {y}")));
             }
             "x" => {
@@ -792,7 +825,7 @@ fn main() {
                 s.push(Step::Agent(format!("x{taps}")));
             }
             "h" => {
-                let (x, y) = s.target(need(cmd, a.next()));
+                let (x, y) = s.button(need(cmd, a.next()));
                 let ms = opt_ms(&mut a, 800.0);
                 s.push(Step::Agent(format!("t {x} {y} {ms}")));
             }
@@ -885,6 +918,24 @@ mod tests {
         assert_eq!(direction(100.0, 100.0, "r250"), Some((350.0, 100.0)));
         assert_eq!(direction(100.0, 100.0, "return"), None);
         assert_eq!(direction(100.0, 100.0, ""), None);
+    }
+
+    #[test]
+    fn a_row_is_scrolled_in_when_its_button_is_cut_off() {
+        let all = "ShopScene 900 1600 list 546 1352\n0 779 160 Refresh Stock\n1 786 1203 Master's Crown left 2\n2 786 1383 Garland's Cloak left 1 MAG +60\n3 786 2103 Garland's Mask\n";
+        assert_eq!(cut_off(all, "garland's cloak", (437.0, 1309.0)), Some((786.0, 1383.0)), "only its name shows");
+        assert_eq!(cut_off(all, "Garland", (437.0, 1309.0)), Some((786.0, 1383.0)), "the nearest of the name");
+        assert_eq!(cut_off(all, "Master's Crown", (786.0, 1203.0)), None, "in full view");
+        assert_eq!(cut_off(all, "Refresh Stock", (779.0, 160.0)), None, "outside of the list");
+        assert_eq!(cut_off(all, "Garland's Cloak", (786.0, 1330.0)), None, "its button shows in part");
+        assert_eq!(cut_off(&all.replace(" list 546 1352", ""), "Garland's Cloak", (437.0, 1309.0)), None, "no list");
+        let row = |y, s: &str| (0, 786.0, y, s.to_string());
+        let mut items = vec![row(700.0, "Garland's Mask left 1"), row(900.0, "Garland's Cloak left 1 MAG +60")];
+        assert_eq!(only(&items, "Garland's Cloak left 1"), Some((786.0, 900.0)));
+        items.push(row(540.0, "Recipe for Garland's Cloak left 1"));
+        assert_eq!(only(&items, "Garland's Cloak left 1"), Some((786.0, 900.0)), "a part of another name");
+        items.push(row(1080.0, "Garland's Cloak left 1 MAG +60"));
+        assert_eq!(only(&items, "Garland's Cloak left 1"), None, "which of the two?");
     }
 
     #[test]
