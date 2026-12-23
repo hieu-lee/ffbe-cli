@@ -765,7 +765,8 @@ fn timed_taps(jni: &mut Option<touch::Jni>, taps: &[(f32, f32, u32)]) -> Result<
     let counter = || rd::<u32>(unit + 0xf30);
     let points: Vec<(f32, f32)> = taps.iter().map(|t| (t.0, t.1)).collect();
     let mut start = None;
-    with_jni(jni, |j| {
+    let mut watch = Watch { foes: foes_hp(), hits: Vec::new() };
+    let r = with_jni(jni, |j| {
         j.taps(&points, |i| {
             // Frame 0 is when the touch setup is done and the first tap is due.
             let (t0, c0) = *start.get_or_insert_with(|| (Instant::now(), counter()));
@@ -780,13 +781,64 @@ fn timed_taps(jni: &mut Option<touch::Jni>, taps: &[(f32, f32, u32)]) -> Result<
                 }
                 std::thread::sleep(Duration::from_millis(2));
                 let now = frame();
+                watch.look(now);
                 if now != last {
                     (last, moved) = (now, Instant::now());
                 }
             }
             Ok(())
         })
-    })
+    });
+    // Until the attacks are over: a limit burst may hit seconds after all others.
+    const QUIET: Duration = Duration::from_millis(1700);
+    const LONGEST: u32 = 660;
+    let end = taps.last().map_or(0, |t| t.2) + LONGEST;
+    let (tapped, mut moved, mut frame) = (Instant::now(), Instant::now(), 0);
+    while let Some((_, Some(c0))) = start.filter(|_| moved.elapsed() < QUIET || (frame < end && tapped.elapsed() < STALL && watch.foes > 0)) {
+        let Some(now) = counter().filter(|_| class(scene()).ends_with("BattleScene")) else { break };
+        frame = now.wrapping_sub(c0);
+        if watch.look(frame) {
+            moved = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    *HITS.lock().unwrap_or_else(|e| e.into_inner()) = watch.hits;
+    r
+}
+
+/// (frame, damage) of the hits on foes since the first tap of the last `x`.
+static HITS: std::sync::Mutex<Vec<(u32, i64)>> = std::sync::Mutex::new(Vec::new());
+
+/// HP of all foes together.
+fn foes_hp() -> i64 {
+    party(0x318).into_iter().map(|u| cipher(u + 0x6c0)).sum()
+}
+
+struct Watch { foes: i64, hits: Vec<(u32, i64)> }
+
+impl Watch {
+    /// Note what the foes lost since the last look; whether that was anything.
+    fn look(&mut self, frame: u32) -> bool {
+        let lost = self.foes - foes_hp();
+        self.foes -= lost;
+        self.hits.extend((lost != 0).then_some((frame, lost)));
+        lost != 0
+    }
+}
+
+/// The hits, a new line after 20 frames without one (which ends a chain): "@55-103 3330, 9 hit
+/// frames, most 1465 @103". Hits on the same frame are one here.
+fn chains(hits: &[(u32, i64)]) -> String {
+    let hits: Vec<(u32, i64)> = hits.iter().copied().filter(|h| h.1 > 0).collect();
+    if hits.is_empty() {
+        return "no hits in battle by the last x\n".into();
+    }
+    let line = |c: &[(u32, i64)]| {
+        let most = c.iter().max_by_key(|h| h.1).unwrap_or(&c[0]);
+        let (from, to, sum) = (c[0].0, c[c.len() - 1].0, c.iter().map(|h| h.1).sum::<i64>());
+        format!("@{from}-{to} {sum}, {} hit frames, most {} @{}\n", c.len(), most.1, most.0)
+    };
+    hits.chunk_by(|a, b| b.0.saturating_sub(a.0) <= 20).map(line).collect()
 }
 
 fn battle_speed() -> Option<u32> {
@@ -1668,6 +1720,7 @@ fn handle(cmd: &str, jni: &mut Option<touch::Jni>) -> String {
         ("mv", _) => moves(jni, &cmd.split_whitespace().skip(1).collect::<Vec<_>>()),
         ("i", _) => data::info(cmd[1..].trim()),
         ("own", _) => data::own(cmd[3..].trim()),
+        ("hits", _) => chains(&HITS.lock().unwrap_or_else(|e| e.into_inner())),
         ("chain", _) => {
             chain::command(cmd[5..].trim(), battle_speed().unwrap_or(1))
         }
@@ -2050,6 +2103,12 @@ mod tests {
         let el = |y: f32, right: f32, s: &str| El { k: Kind::Text, r: [100.0, y, right, y + 30.0], s: s.into(), node: 0 };
         let els = vec![el(500.0, 260.0, "Season 1"), el(535.0, 260.0, "Season 2"), el(900.0, 700.0, "A peaceful town"), el(935.0, 200.0, "by the sea.")];
         assert_eq!(format("9TestScene", 900.0, 1600.0, els, false), "TestScene 900 1600\n0 180 515 Season 1\n1 180 550 Season 2\n2 400 932 A peaceful town by the sea.\n");
+    }
+
+    #[test]
+    fn hits_show_where_a_chain_ended() {
+        assert_eq!(chains(&[(55, 234), (61, 233), (103, 1465), (106, -50), (120, 1), (566, 618_343_557)]), "@55-61 467, 2 hit frames, most 234 @55\n@103-120 1466, 2 hit frames, most 1465 @103\n@566-566 618343557, 1 hit frames, most 618343557 @566\n");
+        assert_eq!(chains(&[]), "no hits in battle by the last x\n");
     }
 
     #[test]

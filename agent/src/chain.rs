@@ -13,6 +13,9 @@ const CAP: i32 = 300;
 const WINDOW: i32 = 20;
 /// Ticks from the start of a chain family skill until its unit can start the next cast.
 const RECOVERY: i32 = 40;
+/// Limit bursts whose delay was measured in battle, and how many ticks later than its frames say
+/// each hits.
+const MEASURED: [(&str, i32); 2] = [("207002407", 33), ("100042407", 0)];
 /// Effect types that deal damage (F_TEXT_PROCESS_TYPE_EXPLAIN_LONG). Others never chain.
 const DAMAGE: [&str; 22] = [
     "1", "10", "15", "21", "22", "23", "25", "40", "41", "42", "43", "70", "72", "81", "102", "103", "105", "112", "113",
@@ -38,7 +41,7 @@ pub struct Attack {
     lead: i32,
     /// Start of the last cast.
     last: i32,
-    /// `lead` is constant. False for limit bursts (cut-in) and jump/warp/dash moves.
+    /// `lead` is known. False for jump/warp/dash moves and for limit bursts that nobody measured.
     pub sure: bool,
     /// Tag-team attack (effect 165): the unit chains with itself, and a hit counts as this many.
     tag: i32,
@@ -85,8 +88,10 @@ pub fn attack(row: &str) -> Option<Attack> {
         _ => (13, true),
     };
     // A unit row names its limit burst too.
-    let burst = field(row, "PR2HIc71").is_some() && field(row, "3HriTp6B").is_none();
-    (!hits.is_empty()).then_some(Attack { hits, lead, last: 0, sure: sure && !burst, tag, limit: 0, weight: 1.0 })
+    let burst = field(row, "PR2HIc71").filter(|_| field(row, "3HriTp6B").is_none());
+    let late = burst.as_ref().and_then(|id| MEASURED.iter().find(|m| m.0 == id)).map(|m| m.1);
+    let (lead, sure) = (lead + late.unwrap_or(0), sure && (burst.is_none() || late.is_some()));
+    (!hits.is_empty()).then_some(Attack { hits, lead, last: 0, sure, tag, limit: 0, weight: 1.0 })
 }
 
 impl Attack {
@@ -187,25 +192,30 @@ impl std::fmt::Display for Plan {
     }
 }
 
-/// One attack of the command: name, casts, what the unit adds to the highest chain bonus, and
-/// whether it is the finisher.
-fn order(part: &str) -> (&str, usize, i32, bool) {
+/// One attack of the command: name, casts, what the unit adds to the highest chain bonus,
+/// whether it is the finisher, and the frame of its first hit if that was measured.
+fn order(part: &str) -> (&str, usize, i32, bool, Option<i32>) {
     let (part, finish) = part.strip_prefix("finish ").map_or((part, false), |p| (p, true));
+    let (part, first) = part.rsplit_once(" @").and_then(|(a, f)| Some((a.trim(), Some(f.parse().ok()?)))).unwrap_or((part, None));
     // Names end in "+1" too; chain limits come in steps of 20 or more.
     let number = |n: &str| n.parse::<i32>().ok().filter(|n| *n >= 20);
     let (part, limit) = part.rsplit_once(" +").and_then(|(a, n)| Some((a.trim(), number(n)?))).unwrap_or((part, 0));
     let (name, n) = part.rsplit_once(" x").and_then(|(a, n)| Some((a, n.parse().ok()?))).unwrap_or((part, 1));
-    (name, n, limit, finish)
+    (name, n, limit, finish, first)
 }
 
 /// `chain A / B xN / ...`: the best tap frames for `x`, for abilities, magic, limit bursts, or
 /// units (their normal attack) by name or id; "xN" = cast N times in a row, "+N" = the unit's
-/// chaincap, "finish A" = the attack that has to land on the top of the chain.
+/// chaincap, "finish A" = the attack that has to land on the top of the chain, "@F" = its first
+/// hit comes F frames after the tap, as `hits` told.
 pub fn command(q: &str, speed: u32) -> String {
     let (mut attacks, mut names) = (Vec::new(), Vec::new());
     for part in q.split('/').map(str::trim) {
-        let (name, n, limit, finish) = order(part);
-        let Some((label, one)) = data::attack(name, attack) else { return format!("!no attack named '{name}'\n") };
+        let (name, n, limit, finish, first) = order(part);
+        let Some((label, mut one)) = data::attack(name, attack) else { return format!("!no attack named '{name}'\n") };
+        if let Some(f) = first {
+            (one.lead, one.sure) = (f - one.hits[0].tick, true);
+        }
         names.push(if one.sure { label } else { format!("~{label}") });
         let all = (1..n.clamp(1, 6)).fold(one.clone(), |a, _| a.then(&one));
         attacks.push(Attack { limit: limit.min(400), weight: if finish { 10.0 } else { 1.0 }, ..all });
@@ -248,17 +258,18 @@ mod tests {
 
     #[test]
     fn orders_name_casts_limit_and_finisher() {
-        assert_eq!(order("bolting strike x2"), ("bolting strike", 2, 0, false));
-        assert_eq!(order("finish True Octaslash +200"), ("True Octaslash", 1, 200, true));
-        assert_eq!(order("finish A x3 +100"), ("A", 3, 100, true));
-        assert_eq!(order("True Undermine +1"), ("True Undermine +1", 1, 0, false));
+        assert_eq!(order("bolting strike x2"), ("bolting strike", 2, 0, false, None));
+        assert_eq!(order("finish True Octaslash +200"), ("True Octaslash", 1, 200, true, None));
+        assert_eq!(order("finish A x3 +100 @566"), ("A", 3, 100, true, Some(566)));
+        assert_eq!(order("True Undermine +1"), ("True Undermine +1", 1, 0, false, None));
     }
 
     #[test]
     fn a_finisher_lands_on_the_top_of_the_chain() {
         // One list of frames for several effects: the damage is the last one.
-        let burst = get(r#"{"PR2HIc71":"207002407","2kq0BpnD":"163@24@1","PI18xnkD":"0@0@0","Jn6BbR2P":"0,0,0,0,0,0,0,1","a9DvZ70c":"509:100:2:2"}"#);
+        let burst = get(r#"{"PR2HIc71":"207002407","Af2Pc0Jz":"1","2kq0BpnD":"163@24@1","PI18xnkD":"0@0@0","Jn6BbR2P":"0,0,0,0,0,0,0,1","a9DvZ70c":"509:100:2:2"}"#);
         assert_eq!(burst.hits, [Hit { tick: 509, cast: 0, share: 100, elems: 128 }]);
+        assert_eq!((burst.lead + 509, burst.sure), (566, true), "measured in battle");
         let twice = get(BOLTING).then(&get(BOLTING));
         let finish = Attack { limit: 200, weight: 10.0, ..burst };
         let p = plan(&[twice.clone(), twice, finish], 1);

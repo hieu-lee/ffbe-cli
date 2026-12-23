@@ -32,7 +32,9 @@ WaveBattle
 ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  s            screen (default)        t T          tap
  h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms; D = u|d|l|r[N] (400) or T
- x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22
+ x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22;
+              in battle it waits until the attacks are over
+ hits         when the last `x` hit and for how much; a gap that ends a chain starts a new line (last)
  k KEY        key (back|home|menu|enter|N)       w ms         wait (up to 600000)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
               summon up to the list of its results; from that list, closes it
@@ -51,7 +53,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               has its own gear)
  chain A / B x2 ..   best tap frames for `x` to chain 2-6 attacks (ability, LB, magic, or a
               unit's normal attack; x2 = cast twice), with hits and damage multipliers;
-              `finish C +200` = C has to land on the top of the chain, its chaincap is 200
+              `finish C +200` = C has to land on the top of the chain, its chaincap is 200;
+              `C @566` = its first hit comes 566 frames after the tap (from `hits`), for a `~`
  st           effective stats and gear of the active party, one line per unit
  st UNIT      all totals of an owned unit: party slot 1-6, name part, or NAME#2 for the second
               match; `NAME shift` = its Brave Shift form
@@ -74,9 +77,9 @@ T = id from the last printed screen | x,y | label text (case-insensitive; exact,
 Any command first launches the game if it is not running and (re)injects the agent when
 needed. Errors print one `!message` line and exit with status 1. When the run fetched a
 live screen (for example after earlier steps, or while looking up a text target), that
-screen follows and becomes the one ids refer to. `i`, `own`, `st`, `chain`, `map`, `raw`
-and `pull` print
-other output and end the run; if steps ran before them, the screen comes first.
+screen follows and becomes the one ids refer to. `i`, `own`, `st`, `chain`, `hits`,
+`map`, `raw` and `pull` print other output and
+end the run; if steps ran before them, the screen comes first.
 
 How to read the output:
 
@@ -152,9 +155,10 @@ bolting strike / absolute mirror of equity` works the frames out from the game's
 `x @22 @0: 17 hits chain 16 spark 8 x3.27 x3.31 peak x4.00` gives the taps, the average
 multiplier of each attacker, and the highest one. Weapon elements are not
 counted. Pass the chaincap of a unit as `+N`, and mark the attack that matters most with `finish`:
-`ffbe chain bolting strike x2 / bolting strike x2 / finish True Octaslash +200`. `~` marks a limit burst or a jump, whose
-delay is an estimate. Chains need Options > Limit
-Burst Display off, because cutscenes stop the clock.
+`ffbe chain bolting strike x2 / bolting strike x2 / finish True Octaslash +200`. `~` marks a jump or an unmeasured limit
+burst, whose delay is an estimate. `hits` tells when the hits of the last `x` landed and what they did: use it once
+with that attack alone, and give the frame of its first hit to the planner (`Omnibus Omega @82`).
+Chains need Options > Limit Burst Display off, because cutscenes stop the clock.
 
 Lookup: `i` searches every kind of thing by English name (exact, then prefix, then
 substring) or id. An owned form of a unit wins, else its highest form. `recipe`, `banner`,

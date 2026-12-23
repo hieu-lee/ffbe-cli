@@ -154,16 +154,24 @@ late, and the chain is over, so it hits for x1.
 3. Let the planner find the frames. Name the finisher last, with its present chaincap from
    `st UNIT`, which is the first number (`chaincap 100/200` is `+100`; none there: no `+N`):
    `ffbe chain bolting strike x2 / bolting strike x2 / finish True Octaslash +200` prints
-   `x @360 @360 @0: 37 hits chain 36 spark 18 x3.63 x3.72 x6.00 peak x6.00`: the taps for each,
+   `x @391 @391 @0: 37 hits chain 36 spark 18 x3.63 x3.72 x6.00 peak x6.00`: the taps for each,
    then the average multiplier that each gets. The finisher should be near its limit.
    `xN` is how often the unit performs the skill in the turn. The planner does not know the
    weapons: a physical skill of a dual wielder is `x2`, cast three times it is `x6`. The second
    weapon does not repeat magic or a limit burst, but magic cast twice is `x2` too.
 4. Queue all commands (`sw UNIT r250 t SKILL ..`), then tap with these frames:
-   `ffbe x A@360 B@360 FINISHER@0`. The finisher is often tapped **first**, because a limit burst
-   hits seconds after the tap.
-5. `~` before a name means that its delay is an estimate. Test it once on a weak foe, compare the
-   damage (`Damage Details`), and shift the tap by 10 to 20 frames if it missed.
+   `ffbe x A@391 B@391 FINISHER@0 hits`. The finisher is often tapped **first**, because a limit
+   burst hits seconds after the tap.
+5. `hits` tells when the last `x` hit, with a new line after each gap of more than 20 frames:
+   `@378-586 1301010401, 58 hit frames, most 1300917600 @565`. The finisher (`most`) has to be in the
+   line of the chain, near its end. Alone in a later line it came too late,
+   alone in an earlier line too soon.
+   Compare its damage with the plan's multiplier: a chain also breaks when one unit hits twice in a
+   row, which the lines do not show. (Hits on one frame count as one here.) The numbers are the HP
+   that all foes lost together: judge a finisher on a single foe that survives it.
+6. `~` before a name means that its delay is an estimate, and 30 frames are enough to lose the
+   chain. Measure it once: `ffbe x UNIT@0 hits` with its attack alone on any foe. The first number
+   goes into the plan: `finish Omnibus Omega +400 @82`. A limit burst without `~` was measured before.
 
 - **One-hit finishers** need one exact moment: right after the last chain hit that reaches the limit,
   at most 20 frames later.

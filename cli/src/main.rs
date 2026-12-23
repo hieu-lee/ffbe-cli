@@ -15,7 +15,9 @@ const SETTLE: &str = "d 250 6000 1500";
 const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  s            screen (default)        t T          tap
  h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms; D = u|d|l|r[N] (400) or T
- x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22
+ x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22;
+              in battle it waits until the attacks are over
+ hits         when the last `x` hit and for how much; a gap that ends a chain starts a new line (last)
  k KEY        key (back|home|menu|enter|N)       w ms         wait
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
               summon up to the list of its results; from that list, closes it
@@ -40,7 +42,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               dragon, fire ..; a wrong STAT lists all), best first
  chain A / B x2 ..   best tap frames for `x` to chain 2-6 attacks (ability, LB, magic, or a
               unit's normal attack; x2 = cast twice), with hits and damage multipliers;
-              `finish C +200` = C has to land on the top of the chain, its chaincap is 200
+              `finish C +200` = C has to land on the top of the chain, its chaincap is 200;
+              `C @566` = its first hit comes 566 frames after the tap (from `hits`), for a `~`
  map [R]      exploration map around you, radius R tiles (default 10; no screen, last)
  mv u3 r5 .. walk tiles on a map: up/down/left/right N (stops early at walls)
  go X,Y|NAME  walk to a map tile, or to the nearest thing named so (item shop, chest, harvest, goal, npc); a blocked target (NPC, object):
@@ -301,7 +304,7 @@ fn is_move(m: &str) -> bool {
 
 /// The words of a name, up to the next command; a quoted name may hold any word.
 fn name<'a>(cmd: &str, a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
-    const COMMANDS: [&str; 17] = ["s", "t", "h", "sw", "x", "k", "w", "n", "start", "i", "own", "st", "chain", "map", "mv", "go", "raw"];
+    const COMMANDS: [&str; 18] = ["s", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "chain", "map", "mv", "go", "raw"];
     let mut words = vec![need(cmd, a.next())];
     while let Some(w) = a.next_if(|w| !COMMANDS.contains(w)) {
         words.push(w);
@@ -614,6 +617,11 @@ fn main() {
                 s.dev.adb(&["pull", tmp, &local]);
                 s.dev.sh(&format!("rm -f {tmp}"));
                 println!("{}", r.trim());
+                return;
+            }
+            "hits" => {
+                s.settle_pending();
+                print!("{}", s.dev.agent("hits"));
                 return;
             }
             "map" => {
