@@ -22,7 +22,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
               summon up to the list of its results; from that list, closes it; from the results
-              of a quest or a lost battle, taps through all their pages (never answers a question)
+              of a quest or a lost battle, taps through all their pages (never answers a question);
+              ends the show of an awakening
  start        launch the game; wake it when it sleeps, relaunch it when it hangs
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
               world, or vortex event by name or id; stops where its quests are listed (a quest: at
@@ -717,7 +718,7 @@ fn main() {
                     let shows = |scene: &str| s.screen.starts_with(scene);
                     let aside = frame(&s.screen).map(|(w, h)| (0.5 * w, 0.9 * h)); // a tap on a unit shows its details
                     let play = match at("Next") {
-                        _ if ["GachaEffect", "GachaVisionCardEffect", "UnitGet", "UnitExClassUp"].into_iter().any(shows) => aside,
+                        _ if ["GachaEffect", "GachaVisionCardEffect", "UnitGet", "UnitExClassUp", "Sublimation"].into_iter().any(shows) => aside,
                         None if shows("GachaResult") => aside,
                         next if shows("GachaResult") && step == 0 => next,
                         _ if shows("VisionCardDetail") && step > 0 => at("[tuto_close_btn]"),

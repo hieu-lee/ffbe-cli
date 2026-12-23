@@ -470,8 +470,9 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
                 screen = crate::stable(500, 6000, 0);
             }
             continue;
-        } else if let Some([w, h]) = crate::frame_size().filter(|_| ["Result", "WaveResult", "RaidResult", "MissionResult"].iter().any(|s| scene.starts_with(s))) {
-            // The results of a quest: several pages of one scene, some without a button.
+        } else if let Some([w, h]) = crate::frame_size().filter(|_| ["Result", "WaveResult", "RaidResult", "MissionResult", "Sublimation", "UnitExClassUp", "UnitGet"].iter().any(|s| scene.starts_with(s))) {
+            // The results of a quest: several pages of one scene, some without a button; also the
+            // show of an awakening.
             item(&UP).unwrap_or((0.5 * w, 0.8 * h))
         } else if waits < if scene == "HomeScene" { 12 } else { 4 } && item(&UP).is_none() {
             // The way out may still have to appear, like "Next" after a summon, or all of Home

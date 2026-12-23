@@ -599,7 +599,8 @@ impl Ctx {
                 }
             }
             let (a, e) = (u64at(N_CHILD), u64at(N_CHILD + 8));
-            if e < a || e - a > 8 * 4096 {
+            // A list of units has some eight parts for each of them, all side by side.
+            if e < a || e - a > 8 * 40_000 {
                 continue;
             }
             // Pushed last-child first so that children pop in draw order.
@@ -909,7 +910,7 @@ fn foes() -> Vec<Foe> {
         .into_iter()
         .filter_map(|u| {
             let id = rd::<i32>(u + 0x11e4)?;
-            Some((u, data::monster_name(id).unwrap_or_else(|| id.to_string())))
+            Some((u, data::foe_name(id).unwrap_or_else(|| id.to_string())))
         })
         .collect();
     let names = lettered(units.iter().map(|u| u.1.as_str()).collect());
