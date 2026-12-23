@@ -263,7 +263,9 @@ A new agent unloads the one it replaces, so the game can keep running during dev
 | `FFBE_PKG` | `com.exvius.offline.test` |
 | `FFBE_CACHE` | `~/.cache/ffbe` (last screen, the agent `.so` to push) |
 
-Enable ADB in the BlueStacks settings first.
+Enable ADB in the BlueStacks settings first. For portrait fullscreen on BlueStacks Desktop,
+close BlueStacks and set `bst.freeform_launch="0"` in `Users/<SID>/user.conf` under its data
+directory. This affects all apps. Resizing after launch can crop or freeze the game.
 
 ## How it works
 

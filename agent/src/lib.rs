@@ -1298,11 +1298,15 @@ impl Item<'_> {
 fn format(scene: &str, w: f32, h: f32, mut els: Vec<El>, all: bool) -> String {
     // The skills taken for this turn carry badges with their order, side by side for one taken twice.
     if scene.contains("Ability") || scene.contains("Magic") {
-        let badges: Vec<(f32, f32)> = els.iter().filter(|e| e.s == "badge").map(|e| center(&e.r)).collect();
-        let on = |b: &(f32, f32), c: (f32, f32)| (b.0 - c.0).abs() < 6.0 && (b.1 - c.1).abs() < 20.0;
-        // One digit: a cost that lies under a badge has more.
-        for e in els.iter_mut().filter(|e| e.k == Kind::Text && e.s.len() == 1 && badges.iter().any(|b| on(b, center(&e.r)))) {
-            e.s = format!("+pick{}", e.s);
+        // Only what is drawn after a badge is its number: the cost may lie under it.
+        let mut badges: Vec<(f32, f32)> = Vec::new();
+        for e in &mut els {
+            let c = center(&e.r);
+            if e.s == "badge" {
+                badges.push(c);
+            } else if e.k == Kind::Text && badges.iter().any(|b| (b.0 - c.0).abs() < 6.0 && (b.1 - c.1).abs() < 20.0) {
+                e.s = format!("+pick{}", e.s);
+            }
         }
     }
     // Drop what big opaque sprites hide (but not the button such a sprite is the face of),
@@ -2211,7 +2215,7 @@ mod tests {
             el(Kind::Img, right, "button_item"),
             el(Kind::Text, [151.0, 795.0, 285.0, 820.0], "Omnibus Omega"),
             el(Kind::Text, [587.0, 795.0, 700.0, 820.0], "Graviton Gun"),
-            el(Kind::Text, [508.0, 893.0, 549.0, 915.0], "50"),
+            el(Kind::Text, [518.0, 893.0, 539.0, 915.0], "5"),
             // The black copy lies over the cell of the limit burst.
             el(Kind::Img, left, "button_limit1_dim"),
             // Two badges side by side: taken as the first and the second skill. The second lies over the cost.
@@ -2221,7 +2225,7 @@ mod tests {
             el(Kind::Text, [517.0, 893.0, 538.0, 918.0], "2"),
         ];
         let out = format("17BattleAbilityMenu", 900.0, 1600.0, els, false);
-        assert_eq!(out, "BattleAbilityMenu 900 1600\n0 218 807 ~Omnibus Omega +LB\n1 581 856 Graviton Gun +pick1 50 +pick2\n");
+        assert_eq!(out, "BattleAbilityMenu 900 1600\n0 218 807 ~Omnibus Omega +LB\n1 581 856 Graviton Gun +pick1 +pick2 5\n");
     }
 
     #[test]

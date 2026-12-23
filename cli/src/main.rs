@@ -230,15 +230,14 @@ impl Dev {
         })
     }
 
-    /// Launch the game, or wake it when it already runs; one that hangs is relaunched. It gets a
-    /// window of its own size: on BlueStacks Desktop a change of the size, also to the full
-    /// screen, makes Android build the game's screen anew, which can hang it.
+    /// Wake a running game or launch it through its data checker. The game measures its
+    /// surface once, so configure fullscreen on the emulator before launch.
     fn start(&self) {
         let p = &self.pkg;
         if self.running() && !self.hung() && (self.agent("v").trim() == AGENT_VER || self.attach()) && (!self.frozen(SLEEPS) || self.wake()) && !self.agent("d").starts_with('!') {
             return;
         }
-        self.sh(&format!("am force-stop {p}; am start --windowingMode 5 -n $(cmd package resolve-activity --brief {p} | tail -1)"));
+        self.sh(&format!("am force-stop {p}; am start --windowingMode 1 -n $(cmd package resolve-activity --brief {p} | tail -1)"));
         if !self.attach() {
             die("agent did not start (is the game debuggable?)");
         }
