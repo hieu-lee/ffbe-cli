@@ -153,6 +153,51 @@ pub fn giving(db: &Db, units: &[String], item: &str) -> Vec<String> {
     index(db).iter().filter(of).take(8).filter(gives).map(describe).collect()
 }
 
+/// The exchange pages that are always open and take one of these things ("kind:id") or sell it:
+/// (page, what it sells for them) and the offers for them.
+pub fn permanent(db: &Db, wanted: &[String]) -> (Vec<(String, Vec<String>)>, Vec<String>) {
+    let text = rule_text(db, "content/permanent_shops.json");
+    let (mut buys, mut from) = (Vec::new(), Vec::new());
+    for shop in elements(&text, "shops") {
+        let currency = members(part(shop, "currency")).iter().map(|c| c.trim_matches('"')).collect::<Vec<_>>().join(":");
+        let name = top(shop, "name").unwrap_or_default();
+        let reset = match top(shop, "reset_months").as_deref() {
+            None => String::new(),
+            Some("1") => " a month".into(),
+            Some(n) => format!(" in {n} months"),
+        };
+        let mut offers = Vec::new();
+        for product in elements(shop, "products") {
+            let (reward, price) = (top(product, "reward").unwrap_or_default(), top(product, "price").unwrap_or_default());
+            // Limits nobody reaches are none.
+            let max = top(product, "limit").filter(|l| l.len() < 6).map_or(String::new(), |l| format!(" (max {l}{each})", each = if part(product, "reset_daily") == "true" { " a day" } else { &reset }));
+            if wanted.contains(&currency) {
+                // A recipe is often named like the thing it makes.
+                let goods: Vec<String> = reward.split(',').map(|g| format!("{}{}", if g.starts_with("60:") { "recipe " } else { "" }, db.goods(g))).collect();
+                offers.push(format!("{} {price}{max}", goods.join(" + ")));
+            }
+            let set = match reward.split(',').count() {
+                1 => String::new(),
+                n => format!(" in a set of {n}"),
+            };
+            for v in reward.split(',').map(|g| g.split(':').collect::<Vec<_>>()).filter(|v| v.len() > 2 && wanted.contains(&format!("{}:{}", v[0], v[1]))) {
+                let n = if v[2] == "1" { String::new() } else { format!("x{} ", v[2]) };
+                let pays = db.goods(&currency);
+                // Several pages take lapis; any other currency has one page, which shows its name.
+                let page = if currency.starts_with("50:") { format!(" at {name}") } else { String::new() };
+                let offer = format!("{n}for {price} {pays}{max}{page}{set}");
+                if !from.contains(&offer) {
+                    from.push(offer);
+                }
+            }
+        }
+        if !offers.is_empty() {
+            buys.push((name, offers));
+        }
+    }
+    (buys, from)
+}
+
 /// Ids in all bonus lists of a banner file.
 fn bonuses(text: &str) -> Vec<String> {
     let lists = text.match_indices("\"bonus_rewards\"").map(|(i, _)| elements(&text[i..], "bonus_rewards"));

@@ -187,7 +187,8 @@ ellesperis`, `ffbe i life orb /drop`.
   (`EX2`). `+` lines are skills that other skills unlock; `enhanced` is the last tier of an
   ability enhancement.
 - `from` lines tell how to get something: featured banner with price (`500 lapis`, or one
-  `price/summons` for each step), exchange, quest objective, or drop. Follow the ids: to get
+  `price/summons` for each step), exchange (`permanent` = on a page that never closes), quest
+  objective, or drop. `buys at PAGE:` under a currency lists what it pays for. Follow the ids: to get
   "Blood Dancer Ellesperis", look up the unit, then `i banner 9500129` for the rates and
   `i item B.D.Ellesperis` for the ticket that its exchange takes.
 - `fought in` names the quests with a monster, the story first. For an esper it names only the

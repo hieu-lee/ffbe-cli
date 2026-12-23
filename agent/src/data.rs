@@ -179,7 +179,7 @@ const KINDS: &[Kind] = &[
     ] },
     Kind { tag: "recipe", num: "60", name: ("RECIPE_BOOK_NAME", "MST_RECIPE"), mst: ("RECIPE", "MpNE6gB5"), fields: &[
         V("makes {}", "Qy5EvcK1"), Made("gak9Gb3N", "6uIYE15X"), Goods("from {}", "HS7V6Ww1"), GIL,
-        Text("({})", "MpNE6gB5", "RECIPE_EXPLAIN_LONG", "MST_RECIPE_EXPLAINLONG_"),
+        Text("({})", "MpNE6gB5", "RECIPE_EXPLAIN_LONG", "MST_RECIPE_EXPLAINLONG_"), From,
     ] },
     Kind { tag: "quest", num: "", name: ("DUNGEON_NAME", "MST_DUNGEONS_NAME_"), mst: ("DUNGEON", "U9iHsau3"), fields: &[
         rows("MISSION", "qo3PECw6", "U9iHsau3", "", &[
@@ -536,7 +536,7 @@ impl Db {
     }
 
     /// Goods list "kind:id:count,..." as "Name x3, ...".
-    fn goods(&self, csv: &str) -> String {
+    pub fn goods(&self, csv: &str) -> String {
         let one = |g: &str| {
             let v: Vec<&str> = g.trim().split(':').collect();
             let n = self.goods_name(v[0], v.get(1)?);
@@ -831,12 +831,28 @@ impl Show<'_> {
         if !banners.is_empty() {
             self.lines.push(format!("from banner {}", banners.join(", ")));
         }
+        // Not under "/drop": the Obnixus Drop pages have it in their names.
+        let (pages, mut sold) = if self.drops { Default::default() } else { summon::permanent(self.db, &ids.iter().map(|id| format!("{}:{id}", self.num)).collect::<Vec<_>>()) };
+        for (page, mut list) in pages {
+            self.cut(&mut list, false);
+            self.lines.push(format!("buys at {page}: {}", list.join(", ")));
+        }
         let before = self.lines.len();
         for id in &ids {
             self.row(id, "", SOURCES, false);
         }
-        // The drop tables are slow to read: only on request, or when nothing else gives it.
-        if self.num != "10" && (self.drops || (banners.is_empty() && self.lines.len() == before)) {
+        if !sold.is_empty() {
+            // The pages of one kind sell the same for nearly the same: a few of them will do.
+            if self.filter.is_empty() && sold.len() > 6 {
+                let more = sold.split_off(6).len();
+                sold.push(format!("+{more} more"));
+            }
+            self.cut(&mut sold, false);
+            self.lines.push(format!("from permanent exchange {}", sold.join(", ")));
+        }
+        // The drop tables are slow to read: only on request, or when nothing else gives it (a
+        // recipe says itself where it comes from).
+        if self.num != "10" && (self.drops || (self.num != "60" && banners.is_empty() && self.lines.len() == before)) {
             let d = monster::drops(self.db, &format!("{}:{id}:", self.num), !self.filter.is_empty());
             if !d.is_empty() {
                 self.lines.push(format!("from drop {}", d.join(", ")));
@@ -1601,6 +1617,28 @@ pub mod tests {
         write("data/static/mst_decoded/F_GACHA_STORE_MST.ndjson", "{\"X1IuZnj2\":\"1\",\"Z20mNDvL\":\"70\"}\n");
         assert_eq!(info_in(&g, "100000202 /from"), "100000202 unit Lasswell 2*\nfrom banner 77 Lasswell Featured Summon (500 lapis)\nfrom exchange for 10 Decoy (max 1) at shop 70\n");
         assert_eq!(info_in(&g, "item decoy"), "20200010 item Decoy\nbuys Lasswell 10 (max 1)\nfrom banner 77 Lasswell Featured Summon (500 lapis)\n");
+        write("rules/content/permanent_shops.json", r#"{"shops": [{"name": "Decoy Shop", "currency": [20, "20200010"], "products": [{"price": 7, "limit": 2, "reward": "10:100000202:1"}, {"price": 3, "limit": 2147483647, "reward": "20:20200010:5:100:1"}, {"price": 9, "limit": 1, "reward": "20:20200010:1,10:100000202:1"}]},
+            {"name": "Decoy Exchange", "currency": [20, "20200010"], "reset_months": 2, "products": [{"price": 8, "limit": 1, "reward": "10:100000202:1"}, {"price": 8, "limit": 1, "reward": "10:100000202:1"}]},
+            {"name": "Lapis Shop", "currency": [50, "1"], "products": [{"price": 100, "limit": 5, "reset_daily": true, "reward": "20:20200010:1"}]}]}"#);
+        assert_eq!(info_in(&g, "100000202 /permanent"), "100000202 unit Lasswell 2*\nfrom permanent exchange for 7 Decoy (max 2), for 9 Decoy (max 1) in a set of 2, for 8 Decoy (max 1 in 2 months)\n");
+        assert!(!info_in(&g, "item decoy /drop").contains("Shop"));
+        assert_eq!(info_in(&g, "item decoy /shop"), "20200010 item Decoy\nbuys at Decoy Shop: Lasswell 7 (max 2), Decoy x5 3, Decoy + Lasswell 9 (max 1)\nfrom permanent exchange x5 for 3 Decoy, for 9 Decoy (max 1) in a set of 2, for 100 lapis (max 5 a day) at Lapis Shop\n");
+        // What a page takes for its goods says nothing about where that comes from: drops are looked up.
+        write("data/static/text_decoded/F_TEXT_RECIPE_BOOK_NAME.ndjson", "{\"key\":\"MST_RECIPE_9\",\"v\":[\"Broadsword Recipe\"]}\n");
+        write("data/static/text_decoded/F_TEXT_MISSION.ndjson", "{\"key\":\"MST_MISSION_NAME_50\",\"v\":[\"Entrance\"]}\n");
+        write("rules/event_encounters.json", r#"{"missions":{"1":{"group":[{"qo3PECw6":"50","xqartN26":"7","9BetM2Ds":"20:202000100:1:30,60:9:1:30"}]}}}"#);
+        write("rules/content/permanent_shops.json", r#"{"shops": [{"name": "Orb Shop", "currency": [20, "202000100"], "products": [{"price": 4, "limit": 1, "reward": "60:9:1"}]}]}"#);
+        assert_eq!(info_in(&g, "item life orb /shop"), "202000100 item Life Orb\nbuys at Orb Shop: recipe Broadsword Recipe 4 (max 1)\n");
+        assert_eq!(info_in(&g, "item life orb /from"), "202000100 item Life Orb\nfrom drop Entrance\n");
+        assert_eq!(info_in(&g, "recipe broadsword"), "9 recipe Broadsword Recipe makes 1 Broadsword from Life Orb x3 50 gil\nfrom permanent exchange for 4 Life Orb (max 1)\n");
+        write("rules/content/permanent_shops.json", "{}");
+        assert!(!info_in(&g, "recipe broadsword").contains("drop"), "a recipe is searched for only on request");
+        assert!(info_in(&g, "recipe broadsword /drop").ends_with("\nfrom drop Entrance\n"));
+        let pages: Vec<String> = (1..=30).map(|n| format!(r#"{{"name": "Page {n}", "currency": [50, "1"], "products": [{{"price": {n}, "limit": 1, "reward": "20:20200010:1"}}]}}"#)).collect();
+        write("rules/content/permanent_shops.json", &format!(r#"{{"shops": [{}]}}"#, pages.join(",")));
+        assert!(info_in(&g, "item decoy").ends_with("for 6 lapis (max 1) at Page 6, +24 more\n"));
+        assert!(info_in(&g, "item decoy /permanent").ends_with(", for 30 lapis (max 1) at Page 30\n"), "complete with a filter");
+        assert!(info_in(&g, "item decoy /page 17").ends_with("\nfrom permanent exchange for 17 lapis (max 1) at Page 17\n"));
         assert_eq!(info_in(&g, "banner lasswell"), "77 banner Lasswell Featured Summon\n1 for 500 lapis + Decoy x2; rates A: 5* 5% (Lasswell 1%, Lasswell 4%)\nopen\n");
     }
 

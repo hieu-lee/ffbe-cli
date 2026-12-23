@@ -1748,10 +1748,11 @@ fn slider(els: &[El]) -> Option<Slider> {
         let digits: String = e.s.chars().filter(char::is_ascii_digit).collect();
         digits.parse().ok()
     };
-    // Above it stand the lowest number, the present one, and the highest ("1Times .. 7 .. 100Times").
+    // Above it stand the lowest number, the present one, and the highest ("1Times .. 7 .. 100Times"),
+    // each in one word; the sentences are of the page behind the slider's.
     let above = |x: f32| {
         els.iter()
-            .filter(|e| e.k == Kind::Text && (10.0..150.0).contains(&(at.1 - center(&e.r).1)))
+            .filter(|e| e.k == Kind::Text && !e.s.contains(' ') && (10.0..150.0).contains(&(at.1 - center(&e.r).1)))
             .map(|e| ((center(&e.r).0 - x).abs(), e))
             .filter(|(d, _)| *d < 0.17 * (more.0 - less.0))
             .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -2264,6 +2265,7 @@ mod tests {
             el(Kind::Pic, [749.0, 642.0, 800.0, 730.0], "arrow_large_r"),
             el(Kind::Text, [97.0, 923.0, 548.0, 952.0], "Set the number of times"),
             el(Kind::Text, [410.0, 987.0, 427.0, 1028.0], "7"),
+            el(Kind::Text, [184.0, 1004.0, 672.0, 1029.0], "[STM (ALL) 50%] Fuse to increase a unit's super trust mastery"),
             el(Kind::Text, [109.0, 999.0, 179.0, 1028.0], "1Times"),
             el(Kind::Text, [665.0, 999.0, 757.0, 1028.0], "100Times"),
         ];

@@ -360,6 +360,9 @@ Azure Pearls (awakening to NV+). EX units in the party add points; the first cle
 Let the game repeat it by itself: on the start page `t repeatsetting t ON num max t OK t departure` (the far end of
 the slider means no limit). In a battle `t repeatswitch` ends it, `t auto` finishes the run.
 `Gil Snapper Tower` from these shops is an item that sells for 500,000 gil (`to item t Items t sell`).
+Point rewards also pay Obnixus Drops and Xenostone Shards. Their pages, always open, sell killer and evasion
+materia, units and moogles: `to shop t "Clash of Wills Exchange Shops"`, then `t arrow_large_r` until your currency
+shows. `i item "Xenostone Shard" /mystic` finds a product by its name (`buys at ..`) without going there.
 
 1. **Story quests**: 20 for completing each, 10 for each objective. They also open the maps,
    espers, and features (arena, expeditions). `NEW` rows and rows below `★3/3` are your list.

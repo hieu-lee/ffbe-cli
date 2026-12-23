@@ -546,7 +546,8 @@ impl Session {
             if !sure && !seen {
                 break;
             }
-            for _ in 0..30 {
+            // Ends when a page brings nothing new; a full box of units has over a hundred pages.
+            for _ in 0..400 {
                 let items = parse_screen(&self.screen);
                 if let Some(p) = find_label(&items, t, sure) {
                     return Some(p);
