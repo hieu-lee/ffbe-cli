@@ -363,6 +363,9 @@ the slider means no limit). In a battle `t repeatswitch` ends it, `t auto` finis
 Point rewards also pay Obnixus Drops and Xenostone Shards. Their pages, always open, sell killer and evasion
 materia, units and moogles: `to shop t "Clash of Wills Exchange Shops"`, then `t arrow_large_r` until your currency
 shows. `i item "Xenostone Shard" /mystic` finds a product by its name (`buys at ..`) without going there.
+Most other exchange shops: `to shop t "Exchange Shop"`; a row is the shop's number (`at shop ..` of `i NAME`) and
+what it takes. `t "Elena/Morgana"` scrolls to the shop that takes it and opens it. When a currency has two shops,
+add the number: `t "900157 Dark Matter"` (`t` with only a number picks a row of the last screen).
 
 1. **Story quests**: 20 for completing each, 10 for each objective. They also open the maps,
    espers, and features (arena, expeditions). `NEW` rows and rows below `★3/3` are your list.

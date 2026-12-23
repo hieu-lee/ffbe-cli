@@ -1401,8 +1401,8 @@ static NAMES: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mut
 /// Names of the monsters in the event battles, by id.
 static FOES: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
 
-/// Names of the things that item, gear, materia and chain family icons show, by picture file ("" = several
-/// things share the picture), cached after the first load.
+/// Names of the things that item, gear, materia and chain family icons show ("" = several things share
+/// the picture), and of exchange shops by their banners; by picture file, cached after the first load.
 static ICONS: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
 
 /// Name of what a picture file (without its extension) shows.
@@ -1430,6 +1430,15 @@ fn icon_names(db: &Db) -> HashMap<String, String> {
     db.mst("CHAIN_FAMILY", "wNqUFdyn").each(|l| {
         let family = field(l, "wNqUFdyn").map(|id| format!("chain {}", db.text("CHAIN_FAMILY_NAME", "MST_CHAIN_FAMILY_NAME_", &id)));
         names.extend(file(l).zip(family));
+    });
+    // The banner of an exchange shop (one is shared by two): its number and what it takes, which is
+    // the same for all of its products. Up to the first dot, like the picture on the screen ("ffbeM.Edel.png").
+    db.mst("GACHA_STORE", "Z20mNDvL").each(|l| {
+        let Some((shop, banner)) = field(l, "Z20mNDvL").zip(field(l, "4yT7FUqj")) else { return };
+        let product = field(&db.mst("STORE_ITEM", "Z20mNDvL").get(&shop), "6uIYE15X").unwrap_or_default();
+        let Some(currency) = field(&db.mst("MEDAL_EXCHANGE", "S21FT3L8").get(&product), "ak2dhKm3") else { return };
+        let name = format!("{shop} {}", db.goods_name("20", &currency));
+        names.entry(banner.split('.').next().unwrap_or_default().to_string()).and_modify(|n: &mut String| if *n != name { *n = format!("{shop}/{n}") }).or_insert(name);
     });
     for k in KINDS.iter().filter(|k| ["item", "key", "gear", "materia"].contains(&k.tag)) {
         let mut shown: HashMap<String, &String> = HashMap::new();
@@ -1650,9 +1659,14 @@ pub mod tests {
         write("mst_decoded/F_ICON_MST", "{\"0HUPxDf1\":\"5\",\"qtkvrS60\":\"item_1.png\"}\n{\"0HUPxDf1\":\"6\",\"qtkvrS60\":\"item_2.png\"}\n");
         write("mst_decoded/F_ITEM_MST", "{\"tL6G9egd\":\"11\",\"0HUPxDf1\":\"5\"}\n{\"tL6G9egd\":\"12\",\"0HUPxDf1\":\"6\"}\n{\"tL6G9egd\":\"13\",\"0HUPxDf1\":\"6\"}\n");
         write("text_decoded/F_TEXT_ITEM_NAME", "{\"key\":\"MST_ITEM_NAME_11\",\"v\":[\"Potion\"]}\n{\"key\":\"MST_ITEM_NAME_12\",\"v\":[\"Recipe A\"]}\n{\"key\":\"MST_ITEM_NAME_13\",\"v\":[\"Recipe B\"]}\n");
+        write("mst_decoded/F_GACHA_STORE_MST", "{\"Z20mNDvL\":\"70\",\"4yT7FUqj\":\"coin_top_M.Edel.png\"}\n{\"Z20mNDvL\":\"70\",\"4yT7FUqj\":\"coin_top_M.Edel.png\"}\n{\"Z20mNDvL\":\"70\",\"4yT7FUqj\":\"coin_top_b.png\"}\n{\"Z20mNDvL\":\"71\",\"4yT7FUqj\":\"coin_top_b.png\"}\n{\"Z20mNDvL\":\"72\",\"4yT7FUqj\":\"coin_top_c.png\"}\n");
+        write("mst_decoded/F_STORE_ITEM_MST", "{\"Z20mNDvL\":\"70\",\"YWF08vZS\":\"50\",\"6uIYE15X\":\"5\"}\n{\"Z20mNDvL\":\"71\",\"YWF08vZS\":\"50\",\"6uIYE15X\":\"5\"}\n");
+        write("mst_decoded/F_MEDAL_EXCHANGE_MST", "{\"S21FT3L8\":\"5\",\"ak2dhKm3\":\"11\"}\n");
         let names = icon_names(&Db::new(g.to_string()));
         assert_eq!((names["item_1"].as_str(), names["item_2"].as_str()), ("Potion", ""), "a shared picture names nothing");
         assert_eq!(names["chain_ability_4"], "chain Quick Hit");
+        assert_eq!((names["coin_top_M"].as_str(), names["coin_top_b"].as_str()), ("70 Potion", "71/70 Potion"), "exchange shops by what they take");
+        assert_eq!(names.get("coin_top_c"), None, "a shop without products");
         assert_eq!(["ability_77", "global_ability_7", "limit_3"].map(picture_name), [None, None, None], "skills share pictures");
     }
 
