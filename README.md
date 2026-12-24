@@ -39,7 +39,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
               summon up to the list of its results; from that list, closes it; from the results
-              of a quest or a lost battle, taps through all their pages (never answers a question);
+              of a quest, a lost battle, or a fight on a map, taps through all their pages (never
+              answers a question);
               ends the show of an awakening
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
               world, or vortex event by name or id; stops where its quests are listed (a quest: at
@@ -69,7 +70,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  mv u3 r5 ..  walk tiles on a map: up/down/left/right N (stops early at walls)
  go X,Y|NAME  walk to a map tile, or to the nearest thing named so (item shop, chest, harvest, goal, npc); a blocked target (NPC, object):
               stop next to it (else within 2 tiles) and tap it to talk/open; avoids
-              exits/goals/spots that are not the target (use mv to cross one)
+              exits/goals/spots that are not the target (use mv to cross one); goes on after a
+              fight that ends without a command
  start        launch the game; wake it when it sleeps, relaunch it when it hangs
  raw          debug node dump
  pull DEV LOCAL  copy a file from the game's /data/data/ directory out (to refresh tables)
@@ -90,7 +92,7 @@ How to read the output:
 
 - The first line is the scene, for example `Home`, `WaveBattle`, or `BattleAbilityMenu`.
 - `~` marks a disabled item and `»` marks dialog. Use `n` to skip all dialog, and to tap through
-  the results of a quest or of a lost battle up to the next question or place.
+  the results of a quest, a lost battle, or a fight on a map up to the next question or place.
 - `?x,y` is a button with no label. `[name]` is a picture or sprite, for example
   `[tuto25000_1]` (a tutorial page).
 - `+clear` and other `+word` suffixes are states taken from the panel's art. `★1/3` counts

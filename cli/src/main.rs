@@ -22,7 +22,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
               summon up to the list of its results; from that list, closes it; from the results
-              of a quest or a lost battle, taps through all their pages (never answers a question);
+              of a quest, a lost battle, or a fight on a map, taps through all their pages (never
+              answers a question);
               ends the show of an awakening
  start        launch the game; wake it when it sleeps, relaunch it when it hangs
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
@@ -53,7 +54,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  mv u3 r5 .. walk tiles on a map: up/down/left/right N (stops early at walls)
  go X,Y|NAME  walk to a map tile, or to the nearest thing named so (item shop, chest, harvest, goal, npc); a blocked target (NPC, object):
               stop next to it (else within 2 tiles) and tap it to talk/open; avoids
-              exits/goals/spots that are not the target (use mv to cross one)
+              exits/goals/spots that are not the target (use mv to cross one); goes on after a
+              fight that ends without a command
  raw          debug node dump         pull DEV LOCAL  copy a game data file out
 T = id from the last printed screen | x,y | label text (case-insensitive; exact, then
     prefix, then substring), looked up on the live screen after earlier steps settle;
@@ -137,7 +139,7 @@ impl Dev {
                 ("t", 4) | ("s", 6) => v.last()?.parse::<f32>().ok(),
                 ("x", _) => Some(v.iter().skip(3).step_by(3).filter_map(|f| f.parse().ok()).fold(0.0, f32::max) * 50.0 + 20000.0), // may stand still for a cut-in
                 ("g" | "to", _) => Some(120000.0), // a long walk, many screens
-                ("num", _) => Some(60000.0),
+                ("num" | "pan", _) => Some(60000.0), // a pan drags across up to 40 screens
                 ("mv", n) => Some(30000.0 * (n - 1) as f32),
                 _ => None,
             }
@@ -332,9 +334,19 @@ fn only(items: &Items, label: &str) -> Option<(f32, f32)> {
     same.first().filter(|a| same.get(1).is_none_or(|b| a.0 < b.0)).map(|(_, i)| (i.1, i.2))
 }
 
-/// Whether a page of the results of a quest, or of a lost battle, is open.
+/// Whether a page of the results of a quest, a lost battle, or a fight on a map is open.
 fn results(screen: &str) -> bool {
-    ["Result", "WaveResult", "MissionResult", "RaidResult", "BattleGameOver"].iter().any(|s| screen.starts_with(s))
+    ["Result", "WaveResult", "MissionResult", "RaidResult", "BattleGameOver"].iter().any(|s| screen.starts_with(s)) || fight_over(screen)
+}
+
+/// Whether the result of a fight on a map shows; the map comes back after a tap.
+fn fight_over(screen: &str) -> bool {
+    screen.starts_with("EncountBattle") && parse_screen(screen).iter().any(|i| i.3 == "battle_result")
+}
+
+/// Whether the map is there to walk on: no talk or question covers it.
+fn on_map(screen: &str) -> bool {
+    screen.starts_with("MapScene") && !parse_screen(screen).iter().any(|i| i.3.starts_with('»'))
 }
 
 /// Where to tap to go on from such a page: many have no button. None at a question, like the one
@@ -722,6 +734,18 @@ fn main() {
                     None => name(cmd, &mut a),
                 };
                 s.push(Step::Agent(format!("g {to}")));
+                s.flush();
+                // A fight on the way can end without a command (some units attack as it starts):
+                // take the walk up again from its result.
+                for _ in 0..20 {
+                    let Some((x, y)) = past_results(&s.screen).filter(|_| fight_over(&s.screen)) else { break };
+                    s.push(Step::Agent(format!("t {x} {y}")));
+                    s.flush();
+                    if on_map(&s.screen) {
+                        s.push(Step::Agent("g".into()));
+                        s.flush();
+                    }
+                }
             }
             "to" => {
                 let place = name(cmd, &mut a);
@@ -910,6 +934,15 @@ mod tests {
         assert_eq!(at("RaidResultPointScene 900 1600\n0 700 1400 (New Companion) Repeat\n1 450 1500 Next\n"), Some((450.0, 1500.0)), "never again by itself");
         assert_eq!(at("BattleGameOverScene 900 1600\n0 450 300 Continue?\n1 250 900 no\n2 650 900 yes\n"), None);
         assert_eq!(at("GateMissionScene 900 1600\n0 90 270 return\n"), None);
+        assert_eq!(at("EncountBattleScene 900 1600\n0 450 200 battle_result\n1 450 500 Potion x 1\n"), Some((450.0, 1280.0)));
+        assert_eq!(at("EncountBattleScene 900 1600\n0 700 1540 menu\n"), None, "the fight goes on");
+    }
+
+    #[test]
+    fn a_walk_goes_on_when_nothing_covers_the_map() {
+        assert!(on_map("MapScene 900 1600\n0 90 270 minimap\n"));
+        assert!(!on_map("MapScene 900 1600\n0 450 1200 »Do you wish to proceed?\n1 300 1400 Yes\n"));
+        assert!(!on_map("MapMenuScene 900 1600\n0 90 270 return\n") && !on_map("EncountBattleScene 900 1600\n"));
     }
 
     #[test]
@@ -986,6 +1019,7 @@ mod tests {
         assert!(Dev::nc("mv u3 r5").contains("timeout 90 "));
         assert!(Dev::nc("x 1 2 400 3 4 0").contains("timeout 70 "));
         assert!(Dev::nc("num 300").contains("timeout 90 "));
+        assert!(Dev::nc("m;pan 450 9000;d 200 3000 400").contains("timeout 90 "));
         assert!(Dev::nc("g 3 4").contains("timeout 150 "));
     }
 

@@ -628,18 +628,18 @@ fn walk(jni: &mut Option<touch::Jni>, d: char, n: i32) -> Result<(), String> {
     let to = (from.0 + dx as f32 * 150.0, from.1 + dy as f32 * 150.0);
     let start = m.player;
     let target = (start.0 + dx * n, start.1 + dy * n);
-    let (mut last, mut since) = (start, Instant::now());
+    let (mut last, mut since) = (start, Span::new());
     let t0 = Instant::now();
     with_jni(jni, |j| {
         j.drag_while(from, to, || {
             let Some(m) = map::read(false) else { return false };
             if m.player != last {
-                (last, since) = (m.player, Instant::now());
+                (last, since) = (m.player, Span::new());
             }
             // The tile updates on arrival and a held pad starts the next step at once, so
             // release on reaching the tile before the target: the last step completes.
             let done = (m.player.0 - target.0) * dx + (m.player.1 - target.1) * dy >= -1;
-            !done && since.elapsed() < Duration::from_millis(700) && t0.elapsed() < Duration::from_secs(30)
+            !done && !since.over(Duration::from_millis(700), 20) && t0.elapsed() < Duration::from_secs(30)
         })
     })?;
     // Let the last step finish.
@@ -676,8 +676,8 @@ fn drag(jni: &mut Option<touch::Jni>, at: [f32; 4], (mut dx, mut dy): (f32, f32)
         // Lists are at most some 40 screens long.
         for _ in 0..60 {
             let (x, y) = (dx.clamp(-0.6 * w, 0.6 * w), dy.clamp(-0.8 * h, 0.8 * h));
-            let t0 = Instant::now();
-            j.drag_while((mid.0 - x / 2.0, mid.1 - y / 2.0), (mid.0 + x / 2.0, mid.1 + y / 2.0), || t0.elapsed() < Duration::from_millis(250))?;
+            let t0 = Span::new();
+            j.drag_while((mid.0 - x / 2.0, mid.1 - y / 2.0), (mid.0 + x / 2.0, mid.1 + y / 2.0), || !t0.over(Duration::from_millis(250), 3))?;
             (dx, dy) = (dx - x, dy - y);
             // A drag of a few points would be a tap; `pan` aims at the middle.
             if dx.abs() < 0.1 * w && dy.abs() < 0.1 * h {
@@ -701,13 +701,20 @@ fn moves(jni: &mut Option<touch::Jni>, seq: &[&str]) -> String {
     String::new()
 }
 
+/// Where the last walk leads until it ends by itself: after a fight, `g` alone takes it up again.
+static WALK: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
+
 /// Walk to a map tile along the shortest path (as runs of moves); at a blocked target (an
 /// NPC, an object) end next to it and tap it. Leaving the map (an exit) ends the walk.
 fn go(jni: &mut Option<touch::Jni>, to: (i32, i32)) -> String {
+    let keep = |to| *WALK.lock().unwrap_or_else(|e| e.into_inner()) = to;
+    keep(Some(to));
+    let mut stood = None;
     for _ in 0..8 {
         let Some(m) = map::read(true) else { return String::new() };
         let Some(path) = m.path(to) else { return format!("!no path from {},{} to {},{}\n", m.player.0, m.player.1, to.0, to.1) };
         if path.is_empty() {
+            keep(None);
             // A tap opens a chest only from its front, a bump from any side.
             let (dx, dy) = (to.0 - m.player.0, to.1 - m.player.1);
             if m.chest(to) && dx.abs() + dy.abs() == 1 {
@@ -743,12 +750,16 @@ fn go(jni: &mut Option<touch::Jni>, to: (i32, i32)) -> String {
         };
         match now {
             None => return String::new(),
-            // A talk or page that opens by itself also ends the walk.
-            Some(_) if dialog(&snapshot(View::Screen)) || !class(scene()).ends_with("8MapScene") => return String::new(),
-            // Bumping into a chest or door opens it.
-            Some(n) if n.player == m.player && (n.player.0 - to.0).abs() + (n.player.1 - to.1).abs() == 1 => return String::new(),
-            Some(n) if n.id != m.id => return String::new(), // through an exit
-            Some(n) if n.player == m.player => return if r.starts_with('!') { r } else { format!("!stuck at {},{}\n", n.player.0, n.player.1) },
+            Some(_) if !class(scene()).ends_with("8MapScene") => return String::new(), // a fight, or a page that opens by itself
+            // A talk also ends the walk, and so does an exit. Bumping into a chest or door opens it.
+            Some(n) if dialog(&snapshot(View::Screen)) || n.id != m.id || n.player == m.player && (n.player.0 - to.0).abs() + (n.player.1 - to.1).abs() == 1 => {
+                keep(None);
+                return String::new();
+            }
+            Some(_) if r.starts_with('!') => return r,
+            // The first step after a scene or on a slow device can come to nothing: try once more.
+            Some(n) if n.player == m.player && stood == Some(n.player) => return format!("!stuck at {},{}\n", n.player.0, n.player.1),
+            Some(n) if n.player == m.player => stood = Some(n.player),
             Some(_) => {}
         }
     }
@@ -1053,6 +1064,26 @@ fn undrawn() -> Duration {
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
     let now = now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64;
     if last == 0 { Duration::ZERO } else { Duration::from_nanos(now.saturating_sub(last)) }
+}
+
+/// How many frames the game has drawn since it started (`Director::_totalFrames`).
+fn frames_drawn() -> u32 {
+    game_base().and_then(|b| rd(p(b + DIRECTOR) + 0x154)).unwrap_or(0)
+}
+
+/// A span of time that is also at least `frames` long: with other programs busy the game may
+/// draw only four frames a second, and it takes input and moves things frame by frame. A game
+/// that draws nothing (Android paused it) holds it up for a few seconds at most.
+struct Span(Instant, u32);
+impl Span {
+    const LONGEST: Duration = Duration::from_secs(3);
+    fn new() -> Span {
+        Span(Instant::now(), frames_drawn())
+    }
+    fn over(&self, time: Duration, frames: u32) -> bool {
+        let t = self.0.elapsed();
+        t >= time && (t >= Self::LONGEST || frames_drawn().wrapping_sub(self.1) >= frames)
+    }
 }
 
 /// The game hangs, sleeps (Android paused it and never resumed it), or is not on the screen.
@@ -1560,9 +1591,10 @@ fn accepts_input() -> bool {
 }
 
 /// Whether the screen `s` waits for the player: it is drawn, and in battle a unit waits for
-/// its command while none is acting, or somebody talks.
+/// its command while none is acting, or somebody talks. The result of a fight on a map shows in
+/// its battle scene, where nobody gets a command any more.
 fn my_move(s: &str) -> bool {
-    if !s.split(' ').next().is_some_and(|c| c.ends_with("BattleScene")) {
+    if !s.split(' ').next().is_some_and(|c| c.ends_with("BattleScene")) || s.lines().any(|l| l.ends_with(" battle_result")) {
         return !loading(s, 0);
     }
     let units = waiting(&unit_states());
@@ -1610,12 +1642,13 @@ fn plays() -> bool {
 }
 
 /// Wait up to `react` ms for the marked screen to react (it changes, or the game stops taking
-/// input), then until the game takes input and the screen is unchanged for `settle` ms; at
-/// most `max` ms, or 15 s more while the game is busy after an input. Returns the screen.
+/// input), then until the game takes input and the screen is unchanged for `settle` ms, both
+/// for a few drawn frames at least; at most `max` ms, or 15 s more while the game is busy after
+/// an input. Returns the screen.
 fn stable(settle: u64, max: u64, react: u64) -> String {
     let ms = Duration::from_millis;
     let mark = std::mem::take(&mut *MARK.lock().unwrap_or_else(|e| e.into_inner()));
-    let (t0, mut since, mut first, mut last, mut reacted) = (Instant::now(), Instant::now(), String::new(), String::new(), mark.is_empty());
+    let (t0, mut since, mut first, mut last, mut reacted) = (Span::new(), Span::new(), String::new(), String::new(), mark.is_empty());
     let mut opened = false;
     loop {
         let t = Instant::now();
@@ -1631,7 +1664,7 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
             // Compared with the first screen of a still time, so that slow movement adds up; the
             // newest one with all its numbers is returned.
             if !still(&s, &first) {
-                (first, last, since) = (s.clone(), s, Instant::now());
+                (first, last, since) = (s.clone(), s, Span::new());
             } else if s.len() >= last.len() {
                 last = s;
             }
@@ -1639,13 +1672,13 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
             reacted = true;
         }
         if !idle {
-            since = Instant::now();
+            since = Span::new();
         }
         // A window that just opened may still be filling; a tab of the summon screen lists its
         // banners a while after it opens.
         let empty = last.starts_with("GachaTopScene") && !last.lines().any(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit()) && t.contains(' ')));
-        let settling = if reacted { since.elapsed() < ms(if empty { settle * 6 } else if opened { settle * 2 } else { settle }) } else { t0.elapsed() < ms(react) };
-        if !settling || t0.elapsed() >= ms(if idle || react == 0 { max } else { max + 15_000 }) {
+        let settling = if reacted { !since.over(ms(if empty { settle * 6 } else if opened { settle * 2 } else { settle }), 4) } else { !t0.over(ms(react), 6) };
+        if !settling || t0.0.elapsed() >= ms(if idle || react == 0 { max } else { max + 15_000 }) {
             // `last` may be older than the busy phase.
             return if idle && !last.is_empty() { last } else { snapshot(View::Screen) };
         }
@@ -1852,6 +1885,10 @@ fn handle(cmd: &str, jni: &mut Option<touch::Jni>) -> String {
         ("to", _) => route::to(jni, cmd[2..].trim()),
         ("map", n) => map::read(true).map_or("!no map\n".into(), |m| m.ascii(n.first().map_or(10, |r| (*r as i32).clamp(2, 40)))),
         ("g", [x, y]) => go(jni, (*x as i32, *y as i32)),
+        ("g", _) if cmd.trim() == "g" => {
+            let to = WALK.lock().unwrap_or_else(|e| e.into_inner()).take();
+            to.map_or(String::new(), |to| go(jni, to))
+        }
         ("g", _) => {
             let name = cmd[1..].trim().to_lowercase();
             match map::read(true).map(|m| m.find(&name)) {
@@ -1994,7 +2031,7 @@ fn serve(port: u16) {
             let failed = r.starts_with('!');
             out += &r;
             if failed {
-                if ["t ", "s ", "x ", "mv ", "g ", "to ", "num "].iter().any(|c| cmd.starts_with(c)) {
+                if cmd.split(' ').next().is_some_and(|c| ["t", "s", "x", "mv", "g", "to", "num"].contains(&c)) {
                     out += &with_info(snapshot(View::Screen));
                 }
                 break;
@@ -2157,6 +2194,22 @@ mod tests {
         assert!(still(&skill(169, "Boost ATK and MAG by 2000% for units"), &skill(90, "Boost ATK and MAG by 2000% for units")));
         assert!(!still(&skill(169, "Rain"), &skill(90, "Rain")));
         assert!(still(&skill(623, "coin 627 dia 3,170"), &skill(568, "coin 627 dia")));
+    }
+
+    #[test]
+    fn a_span_ends_with_time_and_frames_or_late() {
+        let ago = |ms| Span(Instant::now() - Duration::from_millis(ms), 0); // no game, so no frame is drawn
+        let ms = Duration::from_millis;
+        assert!(!ago(100).over(ms(200), 0), "too early");
+        assert!(ago(300).over(ms(200), 0));
+        assert!(!ago(300).over(ms(200), 4), "too few frames");
+        assert!(ago(3100).over(ms(200), 4), "the game is paused");
+    }
+
+    #[test]
+    fn the_result_of_a_fight_on_a_map_waits_for_the_player() {
+        assert!(my_move("EncountBattleScene 900 1600\n0 450 200 battle_result\n1 450 500 Potion x 1\n"));
+        assert!(!my_move("EncountBattleScene 900 1600\n0 700 1540 menu\n"), "nobody has a command");
     }
 
     #[test]

@@ -390,7 +390,8 @@ The last line of a map screen lists the places with their tiles. `ffbe go chest`
 
 - Order: all chests, then harvest points, then the boss, then `goal`. The goal ends the visit;
   the question "end your exploration" gets `yes` only when you are done.
-- Fights come up on the way: win them and send the same `go` again. Save MP for the boss, heal
+- Fights come up on the way: win them and send the same `go` again. A fight that ends without a
+  command (some units attack as it starts) does not stop the walk. Save MP for the boss, heal
   between fights from the unit menu or with items.
 - `locked chest` needs a key; leave it when you have none.
 - `!no path` or `!no way to 'chest'` although the screen lists one: something lies across the way
