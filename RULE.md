@@ -403,8 +403,20 @@ The last line of a map screen lists the places with their tiles. `ffbe go chest`
 ## 9. Espers
 
 `ffbe i esper NAME /fought` tells the story quest where an esper is won, `ffbe own esper` what you
-have. The quest must be open: play the story up to it. Ifrit, Golem, Shiva, and Ramuh are in hidden
-dungeons that no story quest opens; the same line, and `ffbe to` that dungeon, tell the steps that open them.
+have. All but Siren are in hidden dungeons that no story quest opens: the same line, and `ffbe to`
+that dungeon, tell the steps that open them, mostly a person to talk to. Doors are
+named in order from the entrance of the town, each on the map behind the one before: `ffbe go X,Y`
+one by one. The story must have reached that town. In the order of the story:
+
+| Where | Espers |
+|---|---|
+| Lapis: Grandshelt | Siren, Ifrit, Golem, Shiva, Ramuh |
+| Dirnado, Olderion, Zoldaad | Diabolos; Carbuncle; Odin |
+| Mysidia, Gronoa, Pharm, Land of the Crystals | Titan; Lakshmi; Kokuryu; Tetra Sylphid |
+| Realm of the Dragon King | Bahamut |
+| Paladia (after The Abyss): Georl, Gungan, Crystallis | Fenrir; Leviathan; Phoenix |
+| Visectrum, Rubiena | Alexander, Anima; Asura |
+| Levonia, Season 5 (after the finale of Season 3) | Garuda; Bismarck |
 
 1. Before the fight: `ffbe i esper NAME` and `ffbe i MONSTER` for its element, weakness, and
    attacks. Use the weakness, resist its element, and never attack with its own element.

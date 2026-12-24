@@ -20,17 +20,37 @@ const PLACES: [(&str, &str, &str, &str, &str); 6] = [
 /// The world whose areas are the vortex's event tiles: many copies of story places.
 const VORTEX: &str = "2";
 
-/// Dungeons that no story quest opens, and what does (the game's texts do not tell).
-const HIDDEN: [(&str, &str); 4] = [
+/// Dungeons that no story quest opens, and what does (the game's texts do not tell). Several names
+/// of one place are split by `|`. The steps and tiles are those of the game's own map scripts: the
+/// event that sets the switch of the dungeon (`juA0Z4m7` in F_DUNGEON_MST). Doors are named in order
+/// from the entrance of the town: each lies on the map behind the one before.
+const HIDDEN: [(&str, &str); 20] = [
     ("Inferno Hollow", "in Port City Lodin talk to the street seller (38,57), then to the crewman at the pier (8,68) and take his free ferry; in Ordol Port talk to the boy below the item shop (31,47)"),
     ("Zadehl Southersands", "in Zadehl Westersands - Exploration talk to the young boy who lies in the sand (67,99), scoop up water at the oasis (43,60), and give it to him"),
     ("Lanzelt Mountains", "in Wolfsfang Peak - Exploration beat the Frost Dragon in the western cave, which makes a tree fall over the gap in the east; cross it, go on through the caves behind it, and end the exploration at the goal there, not at the western one"),
-    ("Thunder Summit", "in Felicitas Town talk to the woman at the ability shop, the one at the item shop, and the old man at the chocobo ranch, then give him a Turbo Ether (item shop)"),
+    ("Thunder Summit", "in Felicitas Town talk to the woman at the ability shop (32,57), the one at the item shop (56,38), and the old man in the chocobo ranch (door (15,38), he stands at (20,19)), then give him a Turbo Ether (item shop)"),
+    ("Wicked Peaks", "in Industrial City Dilmagia take the door (18,0) and talk to the man (25,7); then the doors (26,4), (49,2) and the woman at the airship landing site (13,19); it takes both"),
+    ("Carbuncle Grove", "clear Water Shrine - Will of the Ferocious; in Town of Amore talk to the villager (23,32) about the food cave, win the fight in that cave (doors (41,8), (12,13)), and talk to the villager again"),
+    ("Eroded Castle", "in Downtown Zoldaad take the doors (20,1), (22,1) and talk to the man (24,26) or the gentleman (26,26) about the old castle"),
+    ("Cave of the Titan", "enter Mysidia Tower Top once; in Sorcerer's Hideaway take the doors (33,50), (29,22) and talk to the mage (14,12)"),
+    ("Lordless Castle Interior|The Isolated Goddess", "in Duggle Village talk to the man (22,31); then in Underworld Gaberada take the door (28,31) of the tavern and talk to the man (21,12)"),
+    ("Raven Falls Basin", "in Town of Sian talk to the sake brewer's guest (8,25), who tells of the great falls"),
+    ("Sylph's Cavern", "in City of Illusion watch the talk about the Tetra Sylphid (15,14), then play Clouds of Lasting Light - Exploration and end it at its goal (26,17)"),
+    ("Realm of the Dragon King|Eternal Summit", "in Downtown Zoldaad take the doors (20,1), (22,1), (14,12) and talk to Evan (13,22); its regions open one after the other, the Eternal Summit last: walk through them from its exploration (a tent at the camp of a region opens its Base, a shorter start)"),
+    ("Howling Mountains", "clear Inside Labor Camp - Galas of the Omicron Star; in Dragon's Village take the doors (10,5), (11,5), (20,9) and talk to the priest Olif (13,6)"),
+    ("Ruins of the Water God", "in Nature Capital Naturia take the doors (11,5), (8,2), (20,11), (5,24), (20,8), (22,16), (15,11) and talk to the villager (14,11)"),
+    ("Cave of Rebirth", "in Kappa Village talk to the kappa (16,11) about Phoenix"),
+    ("Sacred Valley", "in City of Trials Dendalio take the doors (28,14), (26,16) and talk to the teller of scary stories (29,17)"),
+    ("Pit of Chains", "in Town of Desolation Visectrum take the doors (15,6), (23,2), (11,18), (14,6), (14,8) and talk to the person (12,10) about the cursed cave"),
+    ("Asura's Palace", "in The Six Realms win the fight at the shrine gate of each realm: Deva door (61,41), gate (87,16); Asura door (34,22), gate (10,5); Manusya doors (6,3), (7,8), gate (31,7); Preta door (31,39), gate (16,38); Tiryagyoni door (6,27), gate (8,15); Naraka doors (34,30), (34,20), gate (32,11); with all six lanterns alight go through the gate and step on the blue glyph in the Garden of Lanterns (5,11)"),
+    ("The Raptor's Skydais", "clear Road to the Base 2 in Levonia, which opens after the finale of Season 3; in Special Forces Training Grounds talk to the envoy (6,21), do his first task in The Sealed Tower, report to him, and take his second task"),
+    ("Underwater Pavilion", "nobody has to be asked; its world, Lapis - Season 5, opens together with Levonia after the finale of Season 3"),
 ];
 
 /// What to add to a line that names a hidden dungeon: how to open it.
 pub fn hidden(line: &str) -> String {
-    HIDDEN.iter().find(|h| line.contains(h.0)).map_or(String::new(), |(place, how)| format!("; {place} is hidden, to open it: {how}"))
+    let found = HIDDEN.iter().find(|h| h.0.split('|').any(|name| line.contains(name)));
+    found.map_or(String::new(), |(names, how)| format!("; {} is hidden, to open it: {how}", names.split('|').next().unwrap_or(names)))
 }
 
 /// The vortex's tabs.
@@ -631,7 +651,9 @@ mod tests {
         let told = hidden("fought in Lanzelt Mountains - Demon's Den, Trial of the Ice Demon");
         assert!(told.starts_with("; Lanzelt Mountains is hidden, to open it: in Wolfsfang Peak"), "{told}");
         assert!(!HIDDEN.iter().any(|h| h.1.contains('\n')), "one line, the next would count as the screen");
-        assert_eq!(hidden("fought in Carbuncle Grove - The Sparkling Ruby"), "");
+        let goddess = hidden("fought in The Isolated Goddess, Trial of the Goddess");
+        assert!(goddess.starts_with("; Lordless Castle Interior is hidden, to open it: in Duggle Village"), "{goddess}");
+        assert_eq!(hidden("fought in Siren's Tower - Top Floor, Bewitcher's Trial"), "");
     }
 
     #[test]
