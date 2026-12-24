@@ -215,7 +215,8 @@ the `goal` ends the exploration. `ffbe map` draws the area as ASCII,
 with `@` for you, `#` blocked, `.` walkable (also hidden paths), and a letter for each event (its first line explains
 them).
 Plan a route, then send it in one call: `ffbe mv u3 r5 d2`, or `ffbe go 5,22` or
-`ffbe go item shop` for the shortest path. Walking into an exit
+`ffbe go item shop` for the quickest way: it knows the game's slanted steps, stairs and
+ladders, and finds a new way when something is in it. Walking into an exit
 changes the map. Events on screen are also items (`7 npc 4,23`): when standing next to
 one, tap it to talk or open it; from farther away `go` to it, which walks next to it
 (or within 2 tiles if nothing nearer is reachable) and taps it. Conversations then show as

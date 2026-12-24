@@ -394,6 +394,8 @@ The last line of a map screen lists the places with their tiles. `ffbe go chest`
   command (some units attack as it starts) does not stop the walk. Save MP for the boss, heal
   between fights from the unit menu or with items.
 - `locked chest` needs a key; leave it when you have none.
+- `!still on the way`: on a slow device a walk across a big map takes longer than 5 minutes. Send the
+  same `go` again.
 - `!no path` or `!no way to 'chest'` although the screen lists one: something lies across the way
   (`#` on `map`), or the way leads through another exit. Go through the exits that you can reach
   (`go X,Y`) first; a boss, a person, or a switch often clears it.

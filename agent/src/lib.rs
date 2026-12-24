@@ -612,8 +612,35 @@ fn with_jni<T>(jni: &mut Option<touch::Jni>, f: impl FnOnce(&touch::Jni) -> Resu
     r
 }
 
-/// Walk `n` tiles in direction `d` (u/d/l/r) by holding a virtual-pad drag until the
-/// player's tile has advanced that far, stops advancing (a wall), or the map is left.
+/// Walk by one drag of the virtual pad, held from start to end. `way` tells which tile comes after
+/// a tile. The game reads the stick when a step ends, so while one is under way the stick already
+/// points from its end to the tile after that. The pad is let go when `way` returns None, a scene
+/// starts, the map is left, or the player stands still (a wall).
+fn steer(jni: &mut Option<touch::Jni>, mut way: impl FnMut((i32, i32)) -> Option<(i32, i32)>) -> Result<(), String> {
+    let start = map::read(false).ok_or("no map")?;
+    let [fw, fh] = frame_size().ok_or("no screen")?;
+    let mid = (fw / 2.0, fh / 2.0);
+    let (mut last, mut since) = ((start.player, start.next), Span::new());
+    with_jni(jni, |j| {
+        j.stick(mid, || {
+            let m = map::read(false).filter(|m| m.id == start.id && !m.scripted)?;
+            if (m.player, m.next) != last {
+                (last, since) = ((m.player, m.next), Span::new());
+            }
+            let at = m.next.unwrap_or(m.player);
+            let to = way(at).filter(|_| !since.over(Duration::from_millis(700), 20))?;
+            Some((mid.0 + (to.0 - at.0) as f32 * 150.0, mid.1 + (to.1 - at.1) as f32 * 150.0))
+        })
+    })?;
+    // Let the last step finish.
+    let end = Span::new();
+    while map::read(false).is_some_and(|m| m.next.is_some()) && !end.over(Duration::from_secs(1), 15) {
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    Ok(())
+}
+
+/// Walk `n` tiles in direction `d` (u/d/l/r), less when a wall or a scene stops the player.
 fn walk(jni: &mut Option<touch::Jni>, d: char, n: i32) -> Result<(), String> {
     let (dx, dy) = match d {
         'u' => (0, -1),
@@ -622,32 +649,11 @@ fn walk(jni: &mut Option<touch::Jni>, d: char, n: i32) -> Result<(), String> {
         'r' => (1, 0),
         _ => return Err(format!("bad direction {d}")),
     };
-    let m = map::read(false).ok_or("no map")?;
-    let [fw, fh] = frame_size().ok_or("no screen")?;
-    let from = (fw / 2.0, fh / 2.0);
-    let to = (from.0 + dx as f32 * 150.0, from.1 + dy as f32 * 150.0);
-    let start = m.player;
-    let target = (start.0 + dx * n, start.1 + dy * n);
-    let (mut last, mut since) = (start, Span::new());
-    let t0 = Instant::now();
-    with_jni(jni, |j| {
-        j.drag_while(from, to, || {
-            let Some(m) = map::read(false) else { return false };
-            if m.player != last {
-                (last, since) = (m.player, Span::new());
-            }
-            // The tile updates on arrival and a held pad starts the next step at once, so
-            // release on reaching the tile before the target: the last step completes.
-            let done = (m.player.0 - target.0) * dx + (m.player.1 - target.1) * dy >= -1;
-            !done && !since.over(Duration::from_millis(700), 20) && t0.elapsed() < Duration::from_secs(30)
-        })
-    })?;
-    // Let the last step finish.
-    let t1 = Instant::now();
-    while map::read(false).is_some_and(|m| m.moving) && t1.elapsed() < Duration::from_secs(2) {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    Ok(())
+    let (start, t0) = (map::read(false).ok_or("no map")?.player, Instant::now());
+    steer(jni, |at| {
+        let done = (at.0 - start.0) * dx + (at.1 - start.1) * dy;
+        (done < n && t0.elapsed() < Duration::from_secs(30)).then_some((at.0 + dx, at.1 + dy))
+    })
 }
 
 /// Drag the biggest list (else the map under the middle of the screen) until point `to`, which
@@ -704,26 +710,34 @@ fn moves(jni: &mut Option<touch::Jni>, seq: &[&str]) -> String {
 /// Where the last walk leads until it ends by itself: after a fight, `g` alone takes it up again.
 static WALK: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
 
-/// Walk to a map tile along the shortest path (as runs of moves); at a blocked target (an
-/// NPC, an object) end next to it and tap it. Leaving the map (an exit) ends the walk.
+/// Walk to a map tile along the quickest path; at a blocked target (an NPC, an object) end next to
+/// it and tap it. Leaving the map (an exit) ends the walk.
 fn go(jni: &mut Option<touch::Jni>, to: (i32, i32)) -> String {
+    // The CLI waits a bit longer than this.
+    const LONGEST: Duration = Duration::from_secs(300);
+    let t0 = Instant::now();
     let keep = |to| *WALK.lock().unwrap_or_else(|e| e.into_inner()) = to;
     keep(Some(to));
-    let mut stood = None;
-    for _ in 0..8 {
-        let Some(m) = map::read(true) else { return String::new() };
-        let Some(path) = m.path(to) else { return format!("!no path from {},{} to {},{}\n", m.player.0, m.player.1, to.0, to.1) };
+    // Tiles where the player got no further, and those that no try led into.
+    let (mut stood, mut walls) = (None, Vec::new());
+    loop {
+        let Some(mut m) = map::read(true) else { return String::new() };
+        let at = m.player;
+        walls.iter().for_each(|w| m.block(*w));
+        let Some(path) = m.path(to) else {
+            return if walls.is_empty() { format!("!no path from {},{} to {},{}\n", at.0, at.1, to.0, to.1) } else { format!("!stuck at {},{}\n", at.0, at.1) };
+        };
         if path.is_empty() {
             keep(None);
             // A tap opens a chest only from its front, a bump from any side.
-            let (dx, dy) = (to.0 - m.player.0, to.1 - m.player.1);
+            let (dx, dy) = (to.0 - at.0, to.1 - at.1);
             if m.chest(to) && dx.abs() + dy.abs() == 1 {
                 let d = ["l1", "r1", "u1", "d1"][if dy == 0 { usize::from(dx > 0) } else { 2 + usize::from(dy > 0) }];
                 moves(jni, &[d]);
                 return String::new();
             }
             // Next to an NPC or object: tap it to talk / open it, unless walking up to it did.
-            if m.player != to && !dialog(&snapshot(View::Screen)) {
+            if at != to && !dialog(&snapshot(View::Screen)) {
                 let Some(p) = tile_points(&m, &[to])[0] else {
                     // The window of a talk that just begins covers the tile before its text shows.
                     let talks = (0..20).any(|_| {
@@ -736,15 +750,40 @@ fn go(jni: &mut Option<touch::Jni>, to: (i32, i32)) -> String {
             }
             return String::new();
         }
-        let runs = map::runs(m.player, &path);
-        let r = moves(jni, &runs.iter().map(String::as_str).collect::<Vec<_>>());
-        // A door takes a moment to open and to load what is behind it.
-        let (t0, start) = (Instant::now(), (m.id, m.player));
+        if t0.elapsed() > LONGEST {
+            return format!("!still on the way at {},{}: go on with the same go\n", at.0, at.1);
+        }
+        let mut route = map::Route::new(at, path);
+        let r = steer(jni, |at| {
+            if at == route.end() || t0.elapsed() > LONGEST {
+                return None;
+            }
+            route.after(at).or_else(|| {
+                // Off the way: a new one from there.
+                m.player = at;
+                route = map::Route::new(at, m.path(to)?);
+                route.after(at)
+            })
+        });
+        // A door takes a moment to open and to load what is behind it. Walking up to a chest or a
+        // person can open it or start the talk.
+        let (t1, start, mut met) = (Span::new(), (m.id, at), false);
+        let next_to = |n: &map::Map| (n.player.0 - to.0).abs() + (n.player.1 - to.1).abs() == 1;
         let now = loop {
-            let now = map::read(false).map(|n| (n.id, n.player));
-            let done = now.map_or(!class(scene()).ends_with("8MapScene"), |n| n != start) && accepts_input();
-            if done || t0.elapsed() > Duration::from_secs(if now == Some(start) { 2 } else { 6 }) {
-                break map::read(false);
+            let now = map::read(false);
+            let (stands, scripted) = now.as_ref().map_or((false, false), |n| ((n.id, n.player) == start, n.scripted));
+            let beside = route.end() != to && now.as_ref().is_some_and(next_to);
+            met |= beside && scripted;
+            let done = if beside && !met {
+                !stands && t1.over(Duration::from_millis(200), 6)
+            } else if scripted {
+                // Without words, like a door that opens, it goes by.
+                dialog(&snapshot(View::Screen))
+            } else {
+                !stands && (now.is_some() || !class(scene()).ends_with("8MapScene"))
+            };
+            if done && accepts_input() || t1.0.elapsed() > Duration::from_secs(if stands && !scripted { 2 } else { 6 }) {
+                break now;
             }
             std::thread::sleep(Duration::from_millis(50));
         };
@@ -752,18 +791,23 @@ fn go(jni: &mut Option<touch::Jni>, to: (i32, i32)) -> String {
             None => return String::new(),
             Some(_) if !class(scene()).ends_with("8MapScene") => return String::new(), // a fight, or a page that opens by itself
             // A talk also ends the walk, and so does an exit. Bumping into a chest or door opens it.
-            Some(n) if dialog(&snapshot(View::Screen)) || n.id != m.id || n.player == m.player && (n.player.0 - to.0).abs() + (n.player.1 - to.1).abs() == 1 => {
+            Some(n) if n.scripted || dialog(&snapshot(View::Screen)) || n.id != m.id || met && !n.chest(to) || n.player == at && next_to(&n) => {
                 keep(None);
                 return String::new();
             }
-            Some(_) if r.starts_with('!') => return r,
-            // The first step after a scene or on a slow device can come to nothing: try once more.
-            Some(n) if n.player == m.player && stood == Some(n.player) => return format!("!stuck at {},{}\n", n.player.0, n.player.1),
-            Some(n) if n.player == m.player => stood = Some(n.player),
-            Some(_) => {}
+            Some(n) => {
+                if let Err(e) = r {
+                    return format!("!{e}\n");
+                }
+                // The first step after a scene can come to nothing: only the second time there
+                // is a wall that the map does not show.
+                if n.player == at {
+                    walls.extend(route.after(at).filter(|_| stood == Some(at)));
+                    stood = Some(at);
+                }
+            }
         }
     }
-    String::new()
 }
 
 /// A battle stat stored XOR-ciphered as three words (see BattleUnit::getHp).

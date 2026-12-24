@@ -93,7 +93,7 @@ impl Jni {
         r.and(j.check())
     }
 
-    /// Hold a drag from `from` to `to` (like a virtual pad) while `hold` returns true (it is
+    /// Hold a drag from `from` to `to` while `hold` returns true (it is
     /// polled every 50ms), then release.
     pub fn drag_while(&self, from: (f32, f32), to: (f32, f32), mut hold: impl FnMut() -> bool) -> Result<(), String> {
         self.with_view(|s, view| {
@@ -109,6 +109,22 @@ impl Jni {
                 s.send(view, down, 2, to.0, to.1)?;
             }
             s.send(view, down, 1, to.0, to.1)
+        })
+    }
+
+    /// Hold the virtual pad: press at `mid`, then follow `to` (polled every 16 ms, about a frame)
+    /// until it returns None, and release. No touch at all (it would be a tap) when it does at once.
+    pub fn stick(&self, mid: (f32, f32), mut to: impl FnMut() -> Option<(f32, f32)>) -> Result<(), String> {
+        self.with_view(|s, view| {
+            let Some(mut at) = to() else { return Ok(()) };
+            let down = s.now();
+            s.send(view, down, 0, mid.0, mid.1)?;
+            loop {
+                s.send(view, down, 2, at.0, at.1)?;
+                std::thread::sleep(Duration::from_millis(16));
+                let Some(next) = to() else { return s.send(view, down, 1, at.0, at.1) };
+                at = next;
+            }
         })
     }
 

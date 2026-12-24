@@ -138,7 +138,8 @@ impl Dev {
             match (v[0], v.len()) {
                 ("t", 4) | ("s", 6) => v.last()?.parse::<f32>().ok(),
                 ("x", _) => Some(v.iter().skip(3).step_by(3).filter_map(|f| f.parse().ok()).fold(0.0, f32::max) * 50.0 + 20000.0), // may stand still for a cut-in
-                ("g" | "to", _) => Some(120000.0), // a long walk, many screens
+                ("g", _) => Some(300000.0), // a walk across a big map, on a slow device
+                ("to", _) => Some(120000.0), // many screens
                 ("num" | "pan", _) => Some(60000.0), // a pan drags across up to 40 screens
                 ("mv", n) => Some(30000.0 * (n - 1) as f32),
                 _ => None,
@@ -1020,7 +1021,7 @@ mod tests {
         assert!(Dev::nc("x 1 2 400 3 4 0").contains("timeout 70 "));
         assert!(Dev::nc("num 300").contains("timeout 90 "));
         assert!(Dev::nc("m;pan 450 9000;d 200 3000 400").contains("timeout 90 "));
-        assert!(Dev::nc("g 3 4").contains("timeout 150 "));
+        assert!(Dev::nc("g 3 4").contains("timeout 330 "));
     }
 
     #[test]
