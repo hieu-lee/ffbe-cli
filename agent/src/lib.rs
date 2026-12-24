@@ -1570,11 +1570,17 @@ fn format(scene: &str, w: f32, h: f32, mut els: Vec<El>, all: bool) -> String {
     let key = |r: &[f32; 4]| ((center(r).1 / 24.0) as i32, center(r).0 as i32);
     buttons.sort_by_key(|b| key(&b.r));
     let mut o = format!("{} {w} {h}\n", scene.trim_start_matches(|c: char| c.is_ascii_digit()));
+    // The return button of a battle menu lies over the last row of its list: tap that beside it.
+    let back = vis.iter().find(|e| e.s == "list_return").map(|e| e.r);
+    let clear = |b: &Item, (x, y): (f32, f32)| match back {
+        Some(o) if contains(&o, (x, y)) && !b.labels.iter().any(|l| l.s == "list_return") => if b.r[1] < o[1] - 10.0 { (x, o[1] - 10.0) } else { (x.min(o[0] - 10.0).max(b.r[0]), y) },
+        _ => (x, y),
+    };
     // Same text twice on a row at nearly the same spot is one item drawn twice.
     let (mut prev, mut i) = ((String::new(), -1, f32::MIN), 0);
     for b in &buttons {
         let t = if b.labels.is_empty() { "?".to_string() } else { b.text() };
-        let (row, (x, y)) = (key(&b.r).0, b.tap.unwrap_or(center(&b.r)));
+        let (row, (x, y)) = (key(&b.r).0, clear(b, b.tap.unwrap_or(center(&b.r))));
         if matches!(t.trim(), "" | "-") || (prev.0 == t && prev.1 == row && (prev.2 - x).abs() < 40.0) {
             continue;
         }
@@ -2158,6 +2164,21 @@ mod tests {
         ];
         battle(&mut menu, foes(), false, 450.0);
         assert_eq!(format("1BattleAbilityMenuScene", 900.0, 1600.0, menu, false), "BattleAbilityMenuScene 900 1600\n0 198 72 Ochu 340/850 sleep 2t\n1 553 73 Ochu\n2 194 264 res Ice -50%\n3 480 414 Boosts ATK. 250%\n4 788 738 mp 240\n5 206 953 Crush Resistance LB, abilities, and magic for ... mp 40\n6 781 1421 list_return\n");
+    }
+
+    #[test]
+    fn a_skill_under_the_return_button_is_tapped_beside_it() {
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let tap = |top: f32| {
+            let els = vec![
+                el(Kind::Img, [444.0, top, 874.0, top + 152.0], "button_item1"),
+                el(Kind::Text, [587.0, top + 20.0, 634.0, top + 45.0], "Enfira"),
+                el(Kind::Text, [587.0, top + 55.0, 814.0, top + 80.0], "Add fire element"),
+                el(Kind::Pic, [663.0, 1363.0, 914.0, 1574.0], "list_return"),
+            ];
+            format("22BattleAbilityMenuScene", 900.0, 1600.0, els, false).lines().find_map(|l| l.strip_suffix(" Enfira Add fire element")).map(String::from)
+        };
+        assert_eq!([1246.0, 1317.0, 1360.0].map(tap), ["0 700 1296", "0 700 1353", "0 653 1410"].map(|t| Some(t.to_string())), "clear of it, above it, left of it");
     }
 
     #[test]
