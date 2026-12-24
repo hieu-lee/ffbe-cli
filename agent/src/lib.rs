@@ -1174,6 +1174,7 @@ fn snapshot(view: View) -> String {
     };
     if view == View::Raw { return cx.out.iter().map(|e| format!("{} {:?} {:x} {}\n", e.k as u8, e.r.map(|v| v as i32), p(e.node + N_PARENT), e.s)).collect(); }
     route::caption(&mut cx.out);
+    show_sliders(&mut cx.out);
     count_things(&mut cx.out);
     if scene.contains("Battle") {
         // A big foe reaches over the edge: tap it on its visible part.
@@ -1809,6 +1810,24 @@ fn slider(els: &[El]) -> Option<Slider> {
     Some(Slider { at, less, more, now: above((less.0 + more.0) / 2.0), max: above(more.0 - 0.08 * (more.0 - less.0)) })
 }
 
+/// A slider without arrows (the volumes in the options) shows no number: all its parts say how far
+/// its handle is along the bar, "slider 87%".
+fn show_sliders(els: &mut [El]) {
+    let named = |els: &[El], n: &str| els.iter().filter(|e| e.s == n).map(|e| e.r).collect::<Vec<_>>();
+    let arrows = named(els, "arrow_large_l");
+    let frames = named(els, "num_slider_frame");
+    for at in named(els, "num_slider_handle").iter().map(center) {
+        let level = |r: &[f32; 4]| (center(r).1 - at.1).abs() < 40.0;
+        let Some(f) = frames.iter().find(|f| level(f)).filter(|_| !arrows.iter().any(level)) else { continue };
+        // The bar in the picture of the frame, which has a shadow on the right.
+        let (from, to) = (f[0] + 0.005 * (f[2] - f[0]), f[0] + 0.974 * (f[2] - f[0]));
+        let percent = ((at.0 - from) / (to - from) * 100.0).round().clamp(0.0, 100.0);
+        for e in els.iter_mut().filter(|e| e.s.starts_with("num_slider_") && level(&e.r)) {
+            e.s = format!("slider {}%", percent as u32);
+        }
+    }
+}
+
 /// Where the handle of a slider has been, as (x, number): the nearest points below and above the goal.
 struct Search { lo: (f32, f32), hi: (f32, f32), drags: u32 }
 
@@ -2261,6 +2280,30 @@ mod tests {
         ];
         let out = format("20MissionRepeatSetting", 900.0, 1600.0, els, false);
         assert_eq!(out, "MissionRepeatSetting 900 1600\n0 308 422 OFF\n1 597 422 ON +unselected\n2 221 710 (on) on Repeat\n3 211 770 (off) on Auto\n");
+    }
+
+    #[test]
+    fn a_volume_slider_says_how_far_it_is() {
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let mut els = vec![
+            el(Kind::Touch, [32.0, 988.0, 745.0, 1081.0], ""),
+            el(Kind::Text, [120.0, 963.0, 241.0, 993.0], "BGM Volume"),
+            el(Kind::Img, [92.0, 1025.0, 109.0, 1044.0], "num_slider_gauge"),
+            el(Kind::Img, [98.0, 1015.0, 745.0, 1060.0], "num_slider_frame"),
+            el(Kind::Img, [109.0, 1150.0, 654.0, 1169.0], "num_slider_gauge"),
+            el(Kind::Img, [98.0, 1140.0, 745.0, 1185.0], "num_slider_frame"),
+            el(Kind::Img, [46.0, 964.0, 156.0, 1105.0], "num_slider_handle"),
+            el(Kind::Img, [591.0, 1089.0, 700.0, 1230.0], "num_slider_handle"),
+            el(Kind::Touch, [32.0, 1113.0, 745.0, 1206.0], ""),
+            el(Kind::Text, [120.0, 1093.0, 234.0, 1122.0], "SFX Volume"),
+        ];
+        show_sliders(&mut els);
+        assert_eq!(format("16MenuSettingScene", 900.0, 1600.0, els, false), "MenuSettingScene 900 1600\n0 180 978 BGM Volume\n1 388 1034 slider 0%\n2 177 1107 SFX Volume\n3 388 1159 slider 87%\n");
+
+        let part = |r, s| el(Kind::Img, r, s);
+        let mut counted = vec![part([91.0, 1042.0, 142.0, 1130.0], "arrow_large_l"), part([150.0, 1070.0, 740.0, 1100.0], "num_slider_frame"), part([130.0, 1031.0, 218.0, 1144.0], "num_slider_handle")];
+        show_sliders(&mut counted);
+        assert_eq!(counted[2].s, "num_slider_handle", "one with arrows shows its number");
     }
 
     #[test]

@@ -121,7 +121,8 @@ Steps run in order:
 
 Shops: each product is one line, `Potion Held 0 coin 100 ..`; tapping it opens the page to buy it:
 `ffbe t Potion t buy_town t yes t ok`. A slider chooses how many: `num 300` sets it, `num max` moves
-it to its far end.
+it to its far end. A slider without arrows, as for the volumes in the options, says `slider 87%`: swipe from it
+to where the handle shall stand, or past the end: `sw "slider 87%" l300` turns the sound off (0%).
 
 Options: `(on)` and `(off)` before a line are marks to tap, and `+unselected` is a choice not taken.
 On the start page of a quest, `ffbe t repeatsetting t ON num max t OK t departure` lets the game repeat
