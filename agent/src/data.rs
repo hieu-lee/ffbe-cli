@@ -1,13 +1,13 @@
 //! Lookup (`i`) and inventory (`own`) from the game's decoded tables (NDJSON with obfuscated
 //! keys) and the offline server's save. Tables are streamed: a query keeps only row offsets.
 
+use crate::host::package_dir;
 use crate::fx::{names, percents, skill, strip};
 use crate::{monster, summon};
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
 
 pub const ELEM: [&str; 8] = ["fire", "ice", "lightning", "water", "wind", "earth", "light", "dark"];
 /// Ailments in the order of the game's lists of 8, then the others.
@@ -223,12 +223,6 @@ pub const ROLE: &[(&str, &str)] = &[
     ("1", "phys attacker"), ("2", "mag attacker"), ("3", "phys tank"), ("4", "mag tank"), ("5", "healer"), ("6", "support"),
     ("7", "debuffer"), ("8", "versatile"),
 ];
-
-pub fn package_dir() -> String {
-    let cmd = std::fs::read("/proc/self/cmdline").unwrap_or_default();
-    let pkg = String::from_utf8_lossy(cmd.split(|&b| b == 0).next().unwrap_or_default()).into_owned();
-    format!("/data/data/{pkg}/files/exvius")
-}
 
 /// Value of the first JSON string or number field with this key (`"k":"v"`, `"k": ["v"`, `"k": 5`), unescaped.
 pub fn field(line: &str, key: &str) -> Option<String> {
@@ -446,8 +440,13 @@ impl Table {
         });
         let same = index[index.partition_point(|x| x.0 < id)..].iter().take_while(|x| x.0 == id);
         same.filter_map(|x| {
-            let mut line = vec![0; x.2 as usize];
-            file.read_exact_at(&mut line, x.1 as u64).ok()?;
+            // Back to where it was: `each` may be reading on.
+            let (mut file, mut line) = (file, vec![0; x.2 as usize]);
+            let back = file.stream_position().ok()?;
+            file.seek(SeekFrom::Start(x.1 as u64)).ok()?;
+            let read = file.read_exact(&mut line);
+            file.seek(SeekFrom::Start(back)).ok()?;
+            read.ok()?;
             String::from_utf8(line).ok()
         }).collect()
     }
@@ -476,11 +475,10 @@ pub fn holds(list: &str, what: &str) -> bool {
 }
 
 pub fn find(b: &[u8], what: &[u8]) -> Option<usize> {
-    let p = match what {
-        [c] => unsafe { libc::memchr(b.as_ptr() as *const _, *c as i32, b.len()) },
-        _ => unsafe { libc::memmem(b.as_ptr() as *const _, b.len(), what.as_ptr() as *const _, what.len()) },
-    };
-    (!p.is_null()).then(|| p as usize - b.as_ptr() as usize)
+    match what {
+        [c] => memchr::memchr(*c, b),
+        _ => memchr::memmem::find(b, what),
+    }
 }
 
 /// The tables opened by one query.

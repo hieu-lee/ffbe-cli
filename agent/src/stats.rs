@@ -1,7 +1,8 @@
 //! Effective stats of owned units: save + master tables, with the formulas and caps of the
 //! shipped libgame.so (`BattleUnitPassive`, `BattleUnit::getTotal*`, `RateUpLimitUtil`).
 
-use crate::data::{card_ids, deck, wear, field, members, package_dir, part, Db, BAD, ELEM, EQUIP, TRIBE};
+use crate::host::package_dir;
+use crate::data::{card_ids, deck, wear, field, members, part, Db, BAD, ELEM, EQUIP, TRIBE};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 

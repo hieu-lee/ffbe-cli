@@ -1,4 +1,5 @@
-//! Builds the Android agent (x86_64-linux-android cdylib) and exposes its path as FFBE_AGENT_SO.
+//! Builds the agents: the library for the Android app (path in FFBE_AGENT_SO) and the program for the
+//! PC (FFBE_AGENT_EXE).
 use std::{env, path::PathBuf, process::Command};
 
 fn ndk_clang() -> Option<PathBuf> {
@@ -10,6 +11,13 @@ fn ndk_clang() -> Option<PathBuf> {
     })?;
     let c = ndk.join("toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android30-clang");
     c.exists().then_some(c)
+}
+
+/// The compiler of mingw-w64; Debian names it after its kind of threads too.
+fn mingw_gcc() -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    let dirs = || env::split_paths(&path);
+    ["x86_64-w64-mingw32-gcc", "x86_64-w64-mingw32-gcc-posix"].iter().find_map(|n| dirs().map(|d| d.join(n)).find(|p| p.exists()))
 }
 
 fn main() {
@@ -34,14 +42,33 @@ fn main() {
     // Tests and lints do without the agent, which would take most of their build time.
     if env::var("PROFILE").as_deref() == Ok("debug") {
         println!("cargo:rustc-env=FFBE_AGENT_SO=/dev/null");
+        println!("cargo:rustc-env=FFBE_AGENT_EXE=/dev/null");
         return;
     }
-    let mut cmd = Command::new(env::var("CARGO").unwrap());
-    cmd.env("FFBE_AGENT_VER", &ver);
-    cmd.current_dir(&root).args(["build", "-p", "agent", "--release", "--target", "x86_64-linux-android", "--target-dir"]).arg(&out);
-    if let Some(c) = ndk_clang() {
-        cmd.env("CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER", c);
-    }
-    assert!(cmd.status().expect("cargo").success(), "agent build failed (install the Android NDK and `rustup target add x86_64-linux-android`)");
-    println!("cargo:rustc-env=FFBE_AGENT_SO={}", out.join("x86_64-linux-android/release/libffbe_agent.so").display());
+    let build = |target: &str, what: &[&str], linker: Option<PathBuf>| {
+        let mut cmd = Command::new(env::var("CARGO").unwrap());
+        cmd.env("FFBE_AGENT_VER", &ver);
+        cmd.current_dir(&root).args(["build", "-p", "agent", "--release", "--target", target, "--target-dir"]).arg(&out).args(what);
+        if let Some(l) = linker {
+            cmd.env(format!("CARGO_TARGET_{}_LINKER", target.to_uppercase().replace('-', "_")), l);
+        }
+        cmd.status().expect("cargo").success()
+    };
+    let android = "x86_64-linux-android";
+    assert!(build(android, &["--lib"], ndk_clang()), "agent build failed (install the Android NDK and `rustup target add {android}`)");
+    println!("cargo:rustc-env=FFBE_AGENT_SO={}", out.join(android).join("release/libffbe_agent.so").display());
+    println!("cargo:rerun-if-env-changed=PATH");
+    let windows = "x86_64-pc-windows-gnu";
+    let exe = match mingw_gcc() {
+        Some(c) => {
+            assert!(build(windows, &["--bin", "ffbe-agent"], Some(c)), "agent build for the PC failed (`rustup target add {windows}`)");
+            out.join(windows).join("release/ffbe-agent.exe")
+        }
+        None => {
+            println!("cargo:rerun-if-changed=mingw-w64 is missing"); // no such file: looks again at each build
+            println!("cargo:warning=without mingw-w64 the CLI cannot use the PC version of the game");
+            "/dev/null".into()
+        }
+    };
+    println!("cargo:rustc-env=FFBE_AGENT_EXE={}", exe.display());
 }

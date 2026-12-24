@@ -11,5 +11,9 @@ codegen-units = 16
 incremental = true
 strip = true
 
+# Searches the tables, up to 100 MB each.
+[profile.release.package.memchr]
+opt-level = 3
+
 [profile.dev]
 debug = "line-tables-only"

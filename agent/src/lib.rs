@@ -1,17 +1,26 @@
-//! In-process JVMTI agent for FFBE (cocos2d-x 3.16, libgame.so arm64 under native bridge).
-//! Reads the scene graph with fault-safe memory reads and serves a compact text view on
-//! 127.0.0.1 (port = agent option, default 47123). Offsets come from the exported getters
-//! of the shipped libgame.so.
+//! Agent for FFBE (cocos2d-x 3.16, libgame.so arm64): inside the Android app (`phone`), or beside
+//! the Windows port of the game (`pc`). Reads the scene graph with fault-safe memory reads and
+//! serves a compact text view on 127.0.0.1:47123. Offsets come from the exported getters of the
+//! shipped libgame.so.
 
 mod chain;
 mod data;
 mod fx;
 mod map;
 mod monster;
+#[cfg(windows)]
+pub mod pc;
+#[cfg(not(windows))]
+mod phone;
 mod route;
 mod stats;
 mod summon;
 mod touch;
+
+#[cfg(windows)]
+use pc as host;
+#[cfg(not(windows))]
+use phone as host;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -25,7 +34,7 @@ const DIRECTOR: u64 = 0x3efd320; // &Director::s_SharedDirector
 const BATTLE_STATE: u64 = 0x39f0868; // BattleState::shared() instance
 const USER_STATE: u64 = 0x3a26b80; // UserState::shared() instance
 const BATTLE_SPEED: u64 = 0x4710000; // 1-3, set by the speed button
-const THREAD: &str = "ffbe-agent";
+const PORT: u16 = 47123;
 const FRAMES_TABLE: &str = include_str!("../frames.txt");
 
 // cocos2d::Node
@@ -51,44 +60,9 @@ const BTN_BASE: u64 = 0x360; // SpriteButton base sprite
 const BTN_TOUCH: u64 = 0x380; // SpriteButton's own TouchObject
 const ID: [f32; 16] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
 
-/// Address ranges this agent never reads: the ART runtime's heaps. Its concurrent
-/// compacting GC protects them with userfaultfd, and touching a page mid-compaction can
-/// stall threads until ART aborts the process. Scene data lives in the native heap.
-fn forbidden(a: u64) -> bool {
-    // Heaps grow: refresh the list every couple of seconds.
-    type Ranges = Option<(Instant, Vec<(u64, u64)>)>;
-    static RANGES: std::sync::Mutex<Ranges> = std::sync::Mutex::new(None);
-    let mut g = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if g.as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(2)) {
-        let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
-        let mut v: Vec<(u64, u64)> = maps
-            .lines()
-            .filter(|l| l.contains("dalvik") || l.contains("[anon:art"))
-            .filter_map(|l| {
-                let (lo, hi) = l.split_whitespace().next()?.split_once('-')?;
-                Some((u64::from_str_radix(lo, 16).ok()?, u64::from_str_radix(hi, 16).ok()?))
-            })
-            .collect();
-        v.sort_unstable();
-        *g = Some((Instant::now(), v));
-    }
-    let r = &g.as_ref().expect("ranges").1;
-    let i = r.partition_point(|x| x.0 <= a);
-    i > 0 && a < r[i - 1].1
-}
-
 pub(crate) fn rd<T: Copy>(a: u64) -> Option<T> {
-    if a < 0x10000 || forbidden(a) {
-        return None;
-    }
     let mut v = std::mem::MaybeUninit::<T>::uninit();
-    let n = std::mem::size_of::<T>();
-    let l = libc::iovec { iov_base: v.as_mut_ptr().cast(), iov_len: n };
-    let r = libc::iovec { iov_base: a as *mut _, iov_len: n };
-    static PID: OnceLock<libc::pid_t> = OnceLock::new();
-    let pid = *PID.get_or_init(|| unsafe { libc::getpid() });
-    let got = unsafe { libc::process_vm_readv(pid, &l, 1, &r, 1, 0) };
-    (got == n as isize).then(|| unsafe { v.assume_init() })
+    (a >= 0x10000 && host::read(a, v.as_mut_ptr().cast(), std::mem::size_of::<T>())).then(|| unsafe { v.assume_init() })
 }
 pub(crate) fn p(a: u64) -> u64 {
     rd(a).unwrap_or(0)
@@ -601,13 +575,13 @@ impl Ctx {
     }
 }
 
-fn with_jni<T>(jni: &mut Option<touch::Jni>, f: impl FnOnce(&touch::Jni) -> Result<T, String>) -> Result<T, String> {
-    if jni.is_none() {
-        *jni = Some(touch::Jni::new()?);
+fn with_finger<T>(finger: &mut Option<host::Finger>, f: impl FnOnce(&host::Finger) -> Result<T, String>) -> Result<T, String> {
+    if finger.is_none() {
+        *finger = Some(host::Finger::new()?);
     }
-    let r = f(jni.as_ref().expect("jni"));
+    let r = f(finger.as_ref().expect("finger"));
     if r.is_err() {
-        *jni = None;
+        *finger = None;
     }
     r
 }
@@ -616,12 +590,12 @@ fn with_jni<T>(jni: &mut Option<touch::Jni>, f: impl FnOnce(&touch::Jni) -> Resu
 /// a tile. The game reads the stick when a step ends, so while one is under way the stick already
 /// points from its end to the tile after that. The pad is let go when `way` returns None, a scene
 /// starts, the map is left, or the player stands still (a wall).
-fn steer(jni: &mut Option<touch::Jni>, mut way: impl FnMut((i32, i32)) -> Option<(i32, i32)>) -> Result<(), String> {
+fn steer(finger: &mut Option<host::Finger>, mut way: impl FnMut((i32, i32)) -> Option<(i32, i32)>) -> Result<(), String> {
     let start = map::read(false).ok_or("no map")?;
     let [fw, fh] = frame_size().ok_or("no screen")?;
     let mid = (fw / 2.0, fh / 2.0);
     let (mut last, mut since) = ((start.player, start.next), Span::new());
-    with_jni(jni, |j| {
+    with_finger(finger, |j| {
         j.stick(mid, || {
             let m = map::read(false).filter(|m| m.id == start.id && !m.scripted)?;
             if (m.player, m.next) != last {
@@ -641,7 +615,7 @@ fn steer(jni: &mut Option<touch::Jni>, mut way: impl FnMut((i32, i32)) -> Option
 }
 
 /// Walk `n` tiles in direction `d` (u/d/l/r), less when a wall or a scene stops the player.
-fn walk(jni: &mut Option<touch::Jni>, d: char, n: i32) -> Result<(), String> {
+fn walk(finger: &mut Option<host::Finger>, d: char, n: i32) -> Result<(), String> {
     let (dx, dy) = match d {
         'u' => (0, -1),
         'd' => (0, 1),
@@ -650,7 +624,7 @@ fn walk(jni: &mut Option<touch::Jni>, d: char, n: i32) -> Result<(), String> {
         _ => return Err(format!("bad direction {d}")),
     };
     let (start, t0) = (map::read(false).ok_or("no map")?.player, Instant::now());
-    steer(jni, |at| {
+    steer(finger, |at| {
         let done = (at.0 - start.0) * dx + (at.1 - start.1) * dy;
         (done < n && t0.elapsed() < Duration::from_secs(30)).then_some((at.0 + dx, at.1 + dy))
     })
@@ -658,10 +632,10 @@ fn walk(jni: &mut Option<touch::Jni>, d: char, n: i32) -> Result<(), String> {
 
 /// Drag the biggest list (else the map under the middle of the screen) until point `to`, which
 /// may lie far outside, is well inside of it; false when it is there already.
-fn pan(jni: &mut Option<touch::Jni>, to: (f32, f32)) -> bool {
+fn pan(finger: &mut Option<host::Finger>, to: (f32, f32)) -> bool {
     let Some(at @ [x0, y0, x1, y1]) = scrolled() else { return false };
     let away = |v: f32, lo: f32, hi: f32, edge: f32| if (lo + edge * (hi - lo)..=hi - edge * (hi - lo)).contains(&v) { 0.0 } else { (lo + hi) / 2.0 - v };
-    drag(jni, at, (away(to.0, x0, x1, 0.15), away(to.1, y0, y1, 0.1)))
+    drag(finger, at, (away(to.0, x0, x1, 0.15), away(to.1, y0, y1, 0.1)))
 }
 
 /// Where the biggest list shows its rows, else the part of the screen clear of header and footer.
@@ -673,12 +647,12 @@ fn scrolled() -> Option<[f32; 4]> {
 
 /// Move the list or map shown in `at` by (dx, dy), in drags that stay inside of it. A hold at
 /// the end of each keeps it from gliding on.
-fn drag(jni: &mut Option<touch::Jni>, at: [f32; 4], (mut dx, mut dy): (f32, f32)) -> bool {
+fn drag(finger: &mut Option<host::Finger>, at: [f32; 4], (mut dx, mut dy): (f32, f32)) -> bool {
     if (dx, dy) == (0.0, 0.0) {
         return false;
     }
     let (mid, w, h) = (center(&at), at[2] - at[0], at[3] - at[1]);
-    with_jni(jni, |j| {
+    with_finger(finger, |j| {
         // Lists are at most some 40 screens long.
         for _ in 0..60 {
             let (x, y) = (dx.clamp(-0.6 * w, 0.6 * w), dy.clamp(-0.8 * h, 0.8 * h));
@@ -696,11 +670,11 @@ fn drag(jni: &mut Option<touch::Jni>, at: [f32; 4], (mut dx, mut dy): (f32, f32)
 }
 
 /// Moves like "u3 r5 d2" (the screen that follows shows where the player ended up).
-fn moves(jni: &mut Option<touch::Jni>, seq: &[&str]) -> String {
+fn moves(finger: &mut Option<host::Finger>, seq: &[&str]) -> String {
     for mv in seq {
         let mut c = mv.chars();
         let (Some(d), n) = (c.next(), c.as_str().parse::<i32>().unwrap_or(1).clamp(1, 100)) else { continue };
-        if let Err(e) = walk(jni, d, n) {
+        if let Err(e) = walk(finger, d, n) {
             return if map::read(false).is_none() { String::new() } else { format!("!{e}\n") };
         }
     }
@@ -712,7 +686,7 @@ static WALK: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
 
 /// Walk to a map tile along the quickest path; at a blocked target (an NPC, an object) end next to
 /// it and tap it. Leaving the map (an exit) ends the walk.
-fn go(jni: &mut Option<touch::Jni>, to: (i32, i32)) -> String {
+fn go(finger: &mut Option<host::Finger>, to: (i32, i32)) -> String {
     // The CLI waits a bit longer than this.
     const LONGEST: Duration = Duration::from_secs(300);
     let t0 = Instant::now();
@@ -733,7 +707,7 @@ fn go(jni: &mut Option<touch::Jni>, to: (i32, i32)) -> String {
             let (dx, dy) = (to.0 - at.0, to.1 - at.1);
             if m.chest(to) && dx.abs() + dy.abs() == 1 {
                 let d = ["l1", "r1", "u1", "d1"][if dy == 0 { usize::from(dx > 0) } else { 2 + usize::from(dy > 0) }];
-                moves(jni, &[d]);
+                moves(finger, &[d]);
                 return String::new();
             }
             // Next to an NPC or object: tap it to talk / open it, unless walking up to it did.
@@ -746,7 +720,7 @@ fn go(jni: &mut Option<touch::Jni>, to: (i32, i32)) -> String {
                     });
                     return if talks { String::new() } else { format!("!next to {},{} but it is not on screen to tap\n", to.0, to.1) };
                 };
-                return gesture(jni, p, p, 60);
+                return gesture(finger, p, p, 60);
             }
             return String::new();
         }
@@ -754,7 +728,7 @@ fn go(jni: &mut Option<touch::Jni>, to: (i32, i32)) -> String {
             return format!("!still on the way at {},{}: go on with the same go\n", at.0, at.1);
         }
         let mut route = map::Route::new(at, path);
-        let r = steer(jni, |at| {
+        let r = steer(finger, |at| {
             if at == route.end() || t0.elapsed() > LONGEST {
                 return None;
             }
@@ -819,7 +793,7 @@ fn cipher(a: u64) -> i64 {
 /// Tap points at exact game frames from now (x, y, frame), for chaining. In battle they follow
 /// the game's own frame counter, so neither slow rendering nor a limit burst's cut-in (which
 /// stops the counter) shifts them.
-fn timed_taps(jni: &mut Option<touch::Jni>, taps: &[(f32, f32, u32)]) -> Result<(), String> {
+fn timed_taps(finger: &mut Option<host::Finger>, taps: &[(f32, f32, u32)]) -> Result<(), String> {
     const STALL: Duration = Duration::from_secs(20);
     // The counter runs on the battle screen only; elsewhere the clock counts.
     let field = class(scene()).ends_with("BattleScene");
@@ -828,7 +802,7 @@ fn timed_taps(jni: &mut Option<touch::Jni>, taps: &[(f32, f32, u32)]) -> Result<
     let points: Vec<(f32, f32)> = taps.iter().map(|t| (t.0, t.1)).collect();
     let mut start = None;
     let mut watch = Watch { foes: foes_hp(), hits: Vec::new() };
-    let r = with_jni(jni, |j| {
+    let r = with_finger(finger, |j| {
         j.taps(&points, |i| {
             // Frame 0 is when the touch setup is done and the first tap is due.
             let (t0, c0) = *start.get_or_insert_with(|| (Instant::now(), counter()));
@@ -1080,8 +1054,7 @@ pub(crate) fn game_base() -> Option<u64> {
     if b != 0 {
         return Some(b);
     }
-    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
-    let b = maps.lines().find(|l| l.contains("libgame.so")).and_then(|l| u64::from_str_radix(l.split('-').next()?, 16).ok())?;
+    let b = host::library()?;
     BASE.store(b, std::sync::atomic::Ordering::Relaxed);
     Some(b)
 }
@@ -1104,10 +1077,7 @@ fn zoom() -> f32 {
 /// How long the game has not drawn a frame: it notes the time of each (`Director::_lastUpdate`).
 fn undrawn() -> Duration {
     let last = game_base().and_then(|b| rd::<u64>(p(b + DIRECTOR) + 0x1a8)).unwrap_or(0);
-    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
-    let now = now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64;
-    if last == 0 { Duration::ZERO } else { Duration::from_nanos(now.saturating_sub(last)) }
+    if last == 0 { Duration::ZERO } else { Duration::from_nanos(host::now().saturating_sub(last)) }
 }
 
 /// How many frames the game has drawn since it started (`Director::_totalFrames`).
@@ -1690,6 +1660,7 @@ fn plays() -> bool {
 /// for a few drawn frames at least; at most `max` ms, or 15 s more while the game is busy after
 /// an input. Returns the screen.
 fn stable(settle: u64, max: u64, react: u64) -> String {
+    const SCENE: Duration = Duration::from_secs(4);
     let ms = Duration::from_millis;
     let mark = std::mem::take(&mut *MARK.lock().unwrap_or_else(|e| e.into_inner()));
     let (t0, mut since, mut first, mut last, mut reacted) = (Span::new(), Span::new(), String::new(), String::new(), mark.is_empty());
@@ -1705,6 +1676,8 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
             let (old, new) = (mark.split_once('\n').unwrap_or_default(), s.split_once('\n').unwrap_or_default());
             opened = !mark.is_empty() && old.0 != new.0;
             idle = plays || !(opened && old.1 == new.1) && my_move(&s);
+            // A scene on a map goes on after an answer, sometimes with a pause before its next words.
+            idle &= mark.is_empty() || t0.0.elapsed() > SCENE || !silent_scene(&s, map::scripted());
             // Compared with the first screen of a still time, so that slow movement adds up; the
             // newest one with all its numbers is returned.
             if !still(&s, &first) {
@@ -1729,6 +1702,11 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
         // Poll at most half the time: sleep at least as long as a look takes.
         std::thread::sleep(t.elapsed().max(ms(40)));
     }
+}
+
+/// Whether a scene runs on the map without anything to answer.
+fn silent_scene(s: &str, scripted: bool) -> bool {
+    scripted && s.starts_with("MapScene") && !dialog(s)
 }
 
 /// Screen points of map tiles, from the leader's sprite (the camera follows the player);
@@ -1783,18 +1761,18 @@ fn header_size(s: &str) -> Option<(f32, f32)> {
     Some((it.next()??, it.next()??))
 }
 
-/// Gesture through the cocos view; the JNI handles are (re)made on first use or failure.
-fn gesture(jni: &mut Option<touch::Jni>, from: (f32, f32), to: (f32, f32), ms: u64) -> String {
+/// Gesture through the cocos view; the handles are (re)made on first use or failure.
+fn gesture(finger: &mut Option<host::Finger>, from: (f32, f32), to: (f32, f32), ms: u64) -> String {
     for _ in 0..2 {
-        if jni.is_none() {
-            match touch::Jni::new() {
-                Ok(j) => *jni = Some(j),
+        if finger.is_none() {
+            match host::Finger::new() {
+                Ok(j) => *finger = Some(j),
                 Err(e) => return format!("!touch: {e}\n"),
             }
         }
-        match jni.as_ref().map(|j| j.gesture(from, to, ms)) {
+        match finger.as_ref().map(|j| j.gesture(from, to, ms)) {
             Some(Ok(())) => return String::new(),
-            _ => *jni = None,
+            _ => *finger = None,
         }
     }
     "!touch failed\n".into()
@@ -1862,12 +1840,12 @@ impl Search {
 }
 
 /// Set the number slider of the screen to `goal`; `None` = its far end (which may mean "no limit").
-fn set_number(jni: &mut Option<touch::Jni>, goal: Option<u32>) -> String {
+fn set_number(finger: &mut Option<host::Finger>, goal: Option<u32>) -> String {
     let read = || elements(View::Screen).ok().and_then(|(_, cx)| slider(&cx.out));
     let Some(first) = read() else { return "!no number slider on this screen\n".into() };
     const LOCKED: &str = "!the slider does not move; is its option turned on?\n";
     let Some(goal) = goal else {
-        let r = gesture(jni, first.at, (first.more.0, first.at.1), 500);
+        let r = gesture(finger, first.at, (first.more.0, first.at.1), 500);
         stable(250, 2000, 400);
         let at_end = read().is_some_and(|s| s.now >= s.max || s.now.is_none());
         return if r.is_empty() && !at_end { LOCKED.into() } else { r };
@@ -1891,9 +1869,9 @@ fn set_number(jni: &mut Option<touch::Jni>, goal: Option<u32>) -> String {
             return LOCKED.into();
         }
         let (r, settle) = match search.next(s.at.0, now, goal) {
-            Nudge::More => (gesture(jni, s.more, s.more, 60), 100),
-            Nudge::Less => (gesture(jni, s.less, s.less, 60), 100),
-            Nudge::Drag(x) => (gesture(jni, s.at, (x, s.at.1), 500), 250),
+            Nudge::More => (gesture(finger, s.more, s.more, 60), 100),
+            Nudge::Less => (gesture(finger, s.less, s.less, 60), 100),
+            Nudge::Drag(x) => (gesture(finger, s.at, (x, s.at.1), 500), 250),
         };
         if r.starts_with('!') {
             return r;
@@ -1903,7 +1881,7 @@ fn set_number(jni: &mut Option<touch::Jni>, goal: Option<u32>) -> String {
     "!the slider does not take this number\n".into()
 }
 
-fn handle(cmd: &str, jni: &mut Option<touch::Jni>) -> String {
+fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
     let mut a = cmd.split_whitespace();
     let name = a.next().unwrap_or("d");
     // Durations are capped so that one request cannot stall the server for long.
@@ -1916,34 +1894,34 @@ fn handle(cmd: &str, jni: &mut Option<touch::Jni>) -> String {
         ("a", _) => snapshot(View::All),
         // Scroll the map or list so that the point comes into the middle.
         ("pan", [x, y]) => {
-            pan(jni, (*x, *y));
+            pan(finger, (*x, *y));
             String::new()
         }
         // To the next rows of a list, or back.
         ("page", [n]) => {
             if let Some(at) = scrolled() {
-                drag(jni, at, (0.0, -n * 0.8 * (at[3] - at[1])));
+                drag(finger, at, (0.0, -n * 0.8 * (at[3] - at[1])));
             }
             String::new()
         }
-        ("to", _) => route::to(jni, cmd[2..].trim()),
+        ("to", _) => route::to(finger, cmd[2..].trim()),
         ("map", n) => map::read(true).map_or("!no map\n".into(), |m| m.ascii(n.first().map_or(10, |r| (*r as i32).clamp(2, 40)))),
-        ("g", [x, y]) => go(jni, (*x as i32, *y as i32)),
+        ("g", [x, y]) => go(finger, (*x as i32, *y as i32)),
         ("g", _) if cmd.trim() == "g" => {
             let to = WALK.lock().unwrap_or_else(|e| e.into_inner()).take();
-            to.map_or(String::new(), |to| go(jni, to))
+            to.map_or(String::new(), |to| go(finger, to))
         }
         ("g", _) => {
             let name = cmd[1..].trim().to_lowercase();
             match map::read(true).map(|m| m.find(&name)) {
-                Some(Some(to)) => go(jni, to),
+                Some(Some(to)) => go(finger, to),
                 Some(None) => format!("!no way to '{name}' on this map\n"),
                 None => "!no map\n".into(),
             }
         }
-        ("num", [n]) => set_number(jni, Some(*n as u32)),
-        ("num", _) => set_number(jni, None),
-        ("mv", _) => moves(jni, &cmd.split_whitespace().skip(1).collect::<Vec<_>>()),
+        ("num", [n]) => set_number(finger, Some(*n as u32)),
+        ("num", _) => set_number(finger, None),
+        ("mv", _) => moves(finger, &cmd.split_whitespace().skip(1).collect::<Vec<_>>()),
         ("i", _) => data::info(cmd[1..].trim()),
         ("own", _) => data::own(cmd[3..].trim()),
         ("hits", _) => chains(&HITS.lock().unwrap_or_else(|e| e.into_inner())),
@@ -1952,15 +1930,24 @@ fn handle(cmd: &str, jni: &mut Option<touch::Jni>) -> String {
         }
         ("st", _) => stats::stats(cmd[2..].trim()),
         // Tap / hold at a point, swipe between two.
-        ("t", [x, y]) => gesture(jni, (*x, *y), (*x, *y), 60),
-        ("t", [x, y, ms]) => gesture(jni, (*x, *y), (*x, *y), dur(*ms)),
-        ("s", [x, y, ex, ey, ms]) => gesture(jni, (*x, *y), (*ex, *ey), dur(*ms)),
+        ("t", [x, y]) => gesture(finger, (*x, *y), (*x, *y), 60),
+        ("t", [x, y, ms]) => gesture(finger, (*x, *y), (*x, *y), dur(*ms)),
+        ("s", [x, y, ex, ey, ms]) => gesture(finger, (*x, *y), (*ex, *ey), dur(*ms)),
         ("x", v) if !v.is_empty() && v.len() % 3 == 0 => {
             let mut taps: Vec<(f32, f32, u32)> = v.chunks(3).map(|c| (c[0], c[1], c[2].clamp(0.0, 1800.0) as u32)).collect();
             taps.sort_by_key(|t| t.2);
-            timed_taps(jni, &taps).map_or_else(|e| format!("!touch: {e}\n"), |()| String::new())
+            timed_taps(finger, &taps).map_or_else(|e| format!("!touch: {e}\n"), |()| String::new())
         }
+        #[cfg(windows)]
+        ("k", [code]) => host::key(*code as u32),
+        #[cfg(windows)]
+        ("wake", _) => host::wake(),
+        #[cfg(windows)]
+        ("dir", _) => host::data_dir(),
+        #[cfg(windows)]
+        ("quit", _) => host::quit(),
         // Copy a game data file out to shared storage (`ffbe pull`, to refresh offline tables).
+        #[cfg(not(windows))]
         ("c", _) => match (a.next(), a.next()) {
             (Some(from), Some(to)) if from.starts_with("/data/data/") && to.starts_with("/sdcard/Download/") && !cmd.contains("..") => {
                 format!("{:?}\n", std::fs::copy(from, to))
@@ -1981,75 +1968,13 @@ fn handle(cmd: &str, jni: &mut Option<touch::Jni>) -> String {
     }
 }
 
-/// The thread keys this library made. Rust never deletes its keys, and a process has only 128:
-/// without this, about 20 agent replacements abort the game ("out of TLS keys").
-#[cfg(target_os = "android")]
-mod keys {
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
-    static KEYS: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
-    type Dtor = Option<unsafe extern "C" fn(*mut libc::c_void)>;
-    unsafe extern "C" {
-        fn __real_pthread_key_create(key: *mut libc::pthread_key_t, dtor: Dtor) -> i32;
-    }
-    /// Called in place of pthread_key_create (see build.rs). Must not use thread locals.
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn __wrap_pthread_key_create(key: *mut libc::pthread_key_t, dtor: Dtor) -> i32 {
-        let r = unsafe { __real_pthread_key_create(key, dtor) };
-        if r == 0 {
-            if let Some(slot) = KEYS.get(COUNT.fetch_add(1, Relaxed)) {
-                slot.store(unsafe { *key } as u32, Relaxed);
-            }
-        }
-        r
-    }
-    /// For the agent that replaces this one, once this one's thread has ended.
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn ffbe_free_keys() {
-        for k in &KEYS[..COUNT.swap(0, Relaxed).min(KEYS.len())] {
-            unsafe { libc::pthread_key_delete(k.load(Relaxed) as libc::pthread_key_t) };
-        }
-    }
-}
-
-/// Unload the agents that this one replaces, which the runtime never does.
-fn unload_replaced() {
-    let agents = || std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten().filter(|t| std::fs::read_to_string(t.path().join("comm")).is_ok_and(|c| c.trim() == THREAD)).count();
-    let t0 = Instant::now();
-    while agents() > 1 {
-        if t0.elapsed() > Duration::from_secs(3) {
-            return; // code of the old agent still runs
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let mut me: libc::Dl_info = unsafe { std::mem::zeroed() };
-    if unsafe { libc::dladdr(unload_replaced as *const libc::c_void, &mut me) } == 0 || me.dli_fname.is_null() {
-        return;
-    }
-    let me = unsafe { std::ffi::CStr::from_ptr(me.dli_fname) }.to_string_lossy();
-    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
-    let old: std::collections::HashSet<&str> = maps.lines().filter_map(|l| l.find("/data/local/tmp/ff").map(|i| &l[i..])).filter(|f| f.ends_with(".so") && *f != me).collect();
-    for path in old.into_iter().filter_map(|f| std::ffi::CString::new(f).ok()) {
-        unsafe {
-            let lib = libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
-            if !lib.is_null() {
-                let free_keys = libc::dlsym(lib, c"ffbe_free_keys".as_ptr());
-                if !free_keys.is_null() {
-                    std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn()>(free_keys)();
-                }
-                libc::dlclose(lib); // this reference
-                libc::dlclose(lib); // the runtime's
-            }
-        }
-    }
-}
-
 /// One request per connection: ';'-separated commands in, their replies out (on an error:
 /// the error, then the current screen). "q" stops the server so that a newer agent can
 /// take the port.
-fn serve(port: u16) {
-    let Ok(l) = TcpListener::bind(("127.0.0.1", port)) else { return };
-    let mut jni = None;
+fn serve() {
+    std::panic::set_hook(Box::new(|i| *PANIC.lock().unwrap_or_else(|e| e.into_inner()) = i.to_string()));
+    let Ok(l) = TcpListener::bind(("127.0.0.1", PORT)) else { return };
+    let mut finger = None;
     for s in l.incoming().flatten() {
         let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
         let mut line = String::new();
@@ -2058,7 +1983,6 @@ fn serve(port: u16) {
         }
         if line.trim() == "q" {
             // Leave as little behind as possible: a replaced agent stays mapped.
-            drop(jni.take());
             data::clear();
             *TEXTURES.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *CLASSES.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -2068,14 +1992,14 @@ fn serve(port: u16) {
         let mut out = String::new();
         for cmd in line.split(';').map(str::trim).filter(|c| !c.is_empty()) {
             // A panic must never unwind into (or abort) the game process.
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(cmd, &mut jni)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(cmd, &mut finger)));
             let r = r.unwrap_or_else(|_| format!("!agent error: {}\n", PANIC.lock().unwrap_or_else(|e| e.into_inner())));
             // After a failed step, skip the rest; a failed gesture or walk also reports the
             // screen.
             let failed = r.starts_with('!');
             out += &r;
             if failed {
-                if cmd.split(' ').next().is_some_and(|c| ["t", "s", "x", "mv", "g", "to", "num"].contains(&c)) {
+                if cmd.split(' ').next().is_some_and(|c| ["t", "s", "x", "k", "mv", "g", "to", "num"].contains(&c)) {
                     out += &with_info(snapshot(View::Screen));
                 }
                 break;
@@ -2083,21 +2007,6 @@ fn serve(port: u16) {
         }
         let _ = (&s).write_all(out.as_bytes());
     }
-}
-
-/// JVMTI entry point (`cmd activity attach-agent <pkg> <so>[=port]`).
-/// # Safety
-/// Called by ART with a NUL-terminated option string or null.
-#[no_mangle]
-pub unsafe extern "C" fn Agent_OnAttach(vm: *mut jni_sys::JavaVM, opt: *const std::ffi::c_char, _r: *mut u8) -> i32 {
-    touch::init(vm);
-    let port = (!opt.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(opt) }.to_str().ok()?.parse().ok()).flatten();
-    std::panic::set_hook(Box::new(|i| *PANIC.lock().unwrap_or_else(|e| e.into_inner()) = i.to_string()));
-    let _ = std::thread::Builder::new().name(THREAD.into()).stack_size(8 << 20).spawn(move || {
-        unload_replaced();
-        serve(port.unwrap_or(47123));
-    });
-    0
 }
 
 #[cfg(test)]
@@ -2108,6 +2017,14 @@ mod tests {
     fn decoration_is_not_reported() {
         assert!(["battle_unit_wait", "battle_unit_off", "unit_exp_gauge", "unit_status_up_mini", "battle_icon_buff_attack", "battle_icon_debuff_mind", "commonR_AreaTitle_dungeon-2", "Expedition_TitleSub_Plate"].iter().all(|f| decor(f)));
         assert!(["unit_wait_icon_on", "battle_com_auto_btn", "quest_missionstar_mini"].iter().all(|f| !decor(f)));
+    }
+
+    #[test]
+    fn a_scene_on_a_map_is_silent_between_its_words() {
+        let map = "MapScene 900 1600\n0 98 1510 menu\n";
+        assert!(silent_scene(map, true) && !silent_scene(map, false));
+        assert!(!silent_scene(&format!("{map}1 450 1200 »Do you wish to proceed?\n"), true));
+        assert!(!silent_scene("ShopScene 900 1600\n0 90 270 return\n", true), "a shop that a scene opened waits for the player");
     }
 
     #[test]

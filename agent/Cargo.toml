@@ -3,10 +3,24 @@ name = "agent"
 version = "0.1.0"
 edition = "2021"
 
+# The library is the agent in the Android app, the program the one beside the Windows port.
 [lib]
 name = "ffbe_agent"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "ffbe-agent"
+path = "src/main.rs"
 
 [dependencies]
+memchr = "2"
+
+[target.'cfg(not(windows))'.dependencies]
 libc = "0.2"
 jni-sys = "=0.3.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Memory", "Win32_System_Performance",
+    "Win32_System_Threading", "Win32_UI_WindowsAndMessaging",
+] }

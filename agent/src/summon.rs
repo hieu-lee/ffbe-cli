@@ -1,10 +1,11 @@
 //! Summon banners and events: the offline server's own JSON files ("rules"), not master tables.
 
+use crate::host::unzip;
 use crate::data::{elements, fit, members, part, top, Db};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// A rule file as a stream: a plain copy under `rules/` (host), else from the game's asset pack.
 pub fn rules(root: &str, file: &str) -> Box<dyn Read> {
@@ -24,7 +25,7 @@ pub fn rules(root: &str, file: &str) -> Box<dyn Read> {
         }
     }
     let pack = format!("{root}/data/static/client/game-assets.apk");
-    let child = Command::new("/system/bin/unzip").args(["-p", &pack, &format!("assets/rules/{file}")]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+    let child = unzip(&pack, &format!("assets/rules/{file}")).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
     child.map_or(Box::new(std::io::empty()) as Box<dyn Read>, |c| Box::new(Unzip(c)))
 }
 

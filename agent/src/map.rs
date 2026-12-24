@@ -79,6 +79,11 @@ fn kind(t: i32) -> Option<&'static str> {
     }
 }
 
+/// Whether a script (a scene, a door, a harvest) runs on the map.
+pub fn scripted() -> bool {
+    game_base().is_some_and(|b| p(b + MAP_MANAGER + MM_EVENT) != 0)
+}
+
 /// The current exploration map, if one is loaded; `grid` also reads the collision grid
 /// (needed for `path` and `ascii`).
 pub fn read(grid: bool) -> Option<Map> {
@@ -138,7 +143,7 @@ pub fn read(grid: bool) -> Option<Map> {
     }
     name(&mut events, &signs);
     harvest(&mut USED.lock().unwrap_or_else(|e| e.into_inner()), data, player, &mut events);
-    Some(Map { id: data, w, h, ground, player, next, scripted: p(mm + MM_EVENT) != 0, events, shut })
+    Some(Map { id: data, w, h, ground, player, next, scripted: scripted(), events, shut })
 }
 
 /// The tile of the player (a MapCharacter) and the one to which a step is under way.

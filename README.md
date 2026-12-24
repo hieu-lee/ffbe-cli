@@ -1,11 +1,12 @@
 # ffbe-cli
 
-A small, fast CLI that lets an LLM play **FINAL FANTASY BRAVE EXVIUS (Exvius Offline)** in an
-Android emulator, using text only.
+A small, fast CLI that lets an LLM play **FINAL FANTASY BRAVE EXVIUS (Exvius Offline)**, using
+text only: the [Windows version](https://github.com/hieu-lee/ffbe-pc), or the app in an Android emulator.
 
 The game draws everything with cocos2d-x on a GL surface, so neither screenshots nor
 `uiautomator` help much: screencap returns black on BlueStacks, and OCR would be slow and
-lossy. Instead, `ffbe` injects a small in-process agent through JVMTI (the offline APK is
+lossy. Instead, `ffbe` has a small agent: a program beside the Windows version, or a library that it
+injects into the app through JVMTI (the offline APK is
 debuggable). The agent reads the live cocos2d scene graph with fault-safe memory reads.
 It prints only what is on screen, one line per tappable or readable item:
 
@@ -35,7 +36,7 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22;
               in battle it waits until the attacks are over
  hits         when the last `x` hit and for how much; a gap that ends a chain starts a new line (last)
- k KEY        key (back|home|menu|enter|N)       w ms         wait (up to 600000)
+ k KEY        key (back|home|menu|enter|N; on the PC back|enter)   w ms   wait (up to 600000)
  num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
               summon up to the list of its results; from that list, closes it; from the results
@@ -81,8 +82,8 @@ T = id from the last printed screen | x,y | label text (case-insensitive; exact,
 -c  show item centers (x y); the screen counts as 900 wide at any size
 ```
 
-Any command first launches the game if it is not running and (re)injects the agent when
-needed. Errors print one `!message` line and exit with status 1. When the run fetched a
+Any command first launches the game if it is not running and starts or
+replaces the agent when needed. Errors print one `!message` line and exit with status 1. When the run fetched a
 live screen (for example after earlier steps, or while looking up a text target), that
 screen follows and becomes the one ids refer to. `i`, `own`, `st`, `chain`, `hits`,
 `map`, `raw` and `pull` print other output and
@@ -249,40 +250,50 @@ Broadsword: sword dmg 105-125%
 
 Requirements: Rust, the Android NDK (found through `ANDROID_NDK_HOME`, or the newest
 `ndk/*` under `ANDROID_HOME` or `~/Android/Sdk`), and
-`rustup target add x86_64-linux-android`.
+`rustup target add x86_64-linux-android`. For the Windows version also mingw-w64
+(`apt install gcc-mingw-w64-x86-64`) and `rustup target add x86_64-pc-windows-gnu`; without the
+compiler the build warns and leaves that agent out.
 
 ```
 cargo build --release      # also builds the agent and embeds it in target/release/ffbe
 cargo test                 # about a second after the first time; needs neither the NDK nor the game
 ```
 
-A debug build leaves the agent out, so only a release build can talk to the game.
+A debug build leaves the agents out, so only a release build can talk to the game.
 
-`ffbe` pushes and attaches the agent by itself, and replaces it when the agent changes.
-A new agent unloads the one it replaces, so the game can keep running during development.
+`ffbe` starts the agent by itself, and replaces it when the agent changes. The game can keep running
+during development.
 
 ## Configuration
 
 | env | default |
 | --- | --- |
+| `FFBE_PC` | `/mnt/c/Users/$USER/Exvius`: the folder of the Windows version. With an `Exvius.exe` there, the CLI plays that one, else the emulator (`FFBE_PC= ffbe` forces it) |
 | `FFBE_ADB` | `/mnt/c/Program Files/BlueStacks_polar/HD-Adb.exe` (WSL plus BlueStacks) |
 | `FFBE_SERIAL` | `127.0.0.1:6610` |
 | `FFBE_PKG` | `com.exvius.offline.test` |
 | `FFBE_CACHE` | `~/.cache/ffbe` (last screen, the agent `.so` to push) |
 
-Enable ADB in the BlueStacks settings first. For portrait fullscreen on BlueStacks Desktop,
+The Windows version has to be newer than 0.2.13-2, which takes no touches from other programs. The CLI
+runs in WSL and puts its agent into `ffbe-cli/` in the folder of the game. The window may be covered and
+needs no focus; minimised, the game sleeps, and the next command brings it back. The mouse stays free, but a
+click into the window counts as a touch as well.
+
+For the emulator, enable ADB in the BlueStacks settings first. For portrait fullscreen on BlueStacks Desktop,
 close BlueStacks and set `bst.freeform_launch="0"` in `Users/<SID>/user.conf` under its data
 directory. This affects all apps. Resizing after launch can crop or freeze the game.
 
 ## How it works
 
-- `agent/` is a `cdylib` loaded with `cmd activity attach-agent`. It serves
-  `127.0.0.1:47123` inside the game process. It walks `Director::_runningScene`, projects
+- `agent/` serves `127.0.0.1:47123`. In the app it is a `cdylib` loaded with `cmd activity
+  attach-agent` (`phone.rs`). For the Windows version, which runs the same `libgame.so`, it is a
+  program of its own (`pc.rs`): it reads the memory of the game from outside, and a Windows task starts
+  it, and with it the game, on the desktop. It walks `Director::_runningScene`, projects
   each node's transform through the default camera, and classifies nodes: labels,
   bitmap-font glyphs (joined into text), atlas sprites (named from their plist frames),
   touch objects, and buttons. It then hides what large opaque sprites cover and what
   scroll layers clip, and groups texts into the buttons or panels under them. Taps and
-  swipes are delivered in-process as `MotionEvent`s to the cocos GL view. All points are in a
+  swipes are `MotionEvent`s to the cocos GL view, or messages to the window on the PC. All points are in a
   surface 900 wide, whatever the size of the game's window, and are converted to its pixels
   for a touch. No display rotation or window-offset guessing is needed. Structure offsets come
   from the exported
@@ -293,13 +304,13 @@ directory. This affects all apps. Resizing after launch can crop or freeze the g
   `files/exvius/data/static/client/game-assets.apk`). Pass them in the bind order that the
   game logs as `CriUtilFileLoader::lastingBindCpk`:
   `python3 -I tools/frames.py <packs...> > agent/frames.txt`.
-- `cli/` talks to the agent through `adb exec-out … | nc`. Queued steps go in one
-  round trip: consecutive gestures share one agent request, while key events
-  (`input keyevent`) and waits (`sleep`) run in the device shell between them.
-- `i` and `own` read the files of Exvius Offline on the device itself: the decoded master
+- `cli/` talks to the agent through `adb exec-out … | nc` (`phone.rs`), or through the agent program,
+  which hands a request on (`pc.rs`). Queued steps go in one round trip; on the phone, key events
+  (`input keyevent`) and waits (`sleep`) run in the device shell between the requests.
+- `i` and `own` read the files of Exvius Offline where the game runs: the decoded master
   tables (`mst_decoded`, `text_decoded`), the save (`state/campaign.json`, never written), and,
   for banners, events, and drops, the server's rule files inside `game-assets.apk` (through
-  `unzip`). `agent/src/data.rs` describes each kind in one table (`KINDS`); `fx.rs` turns
+  `unzip`, on Windows `tar`). `agent/src/data.rs` describes each kind in one table (`KINDS`); `fx.rs` turns
   effect parameters into text with the game's own explain templates. To try a query on host
   copies: `ROOT=<exvius dir> Q="i rain" cargo test real -- --ignored --nocapture` in `agent/`.
 - `to` (`agent/src/route.rs`) takes the way from the master tables (and the vortex's folders from

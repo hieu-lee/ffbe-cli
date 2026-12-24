@@ -1,9 +1,10 @@
 //! Where a place is (world > land > area > dungeon or town > quest; events lie in folders of the
 //! vortex) and the way there: `to NAME` taps, scrolls and goes back until it is reached.
 
-use crate::data::{cached_name, elements, field, fit, members, package_dir, part, top, Db};
+use crate::host::{package_dir, Finger};
+use crate::data::{cached_name, elements, field, fit, members, part, top, Db};
 use crate::summon::{self, rule_text};
-use crate::{class, game_base, p, rd, scan, scene, touch, El, Kind, View};
+use crate::{class, game_base, p, rd, scan, scene, El, Kind, View};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -354,9 +355,9 @@ fn write_captions(els: &mut Vec<El>, name: impl Fn(&El) -> Option<String>) {
 }
 
 /// `to [KIND] NAME|ID`, or Home or a page behind it: go there from any menu or map.
-pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
+pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
     if let Some(name) = q.trim().strip_prefix("banner ") {
-        return to_banner(jni, name);
+        return to_banner(finger, name);
     }
     // Home's tiles and tabs; world and vortex are places.
     let menu = TILES.iter().chain(&FOOTER).find(|t| t.eq_ignore_ascii_case(q.trim()) && !["world", "vortex"].contains(t));
@@ -438,7 +439,7 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
             continue;
         } else if let Some((i, step)) = next {
             let goal = step.id.parse().ok().map(|id| (step.kind, id));
-            match reach(jni, &|e| place(&tiles, e).map(|p| Some(p) == goal)) {
+            match reach(finger, &|e| place(&tiles, e).map(|p| Some(p) == goal)) {
                 Some(p) => {
                     tapped = Some((i, here));
                     p
@@ -484,7 +485,7 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
             waits += 1;
             if let Some([w, h]) = crate::frame_size().filter(|_| TILES.iter().any(|t| item(&[t]).is_some())) {
                 crate::mark();
-                crate::gesture(jni, (0.7 * w, 0.68 * h), (0.3 * w, 0.68 * h), 300);
+                crate::gesture(finger, (0.7 * w, 0.68 * h), (0.3 * w, 0.68 * h), 300);
                 screen = crate::stable(250, 6000, 1500);
             } else {
                 screen = crate::stable(500, 6000, 0);
@@ -514,7 +515,7 @@ pub fn to(jni: &mut Option<touch::Jni>, q: &str) -> String {
         waits = 0;
         before = Some((spot, taps));
         crate::mark();
-        let r = crate::gesture(jni, tap, tap, 60);
+        let r = crate::gesture(finger, tap, tap, 60);
         if r.starts_with('!') {
             return r;
         }
@@ -533,12 +534,12 @@ fn item(screen: &str, want: &[&str]) -> Option<(f32, f32)> {
 }
 
 /// `to banner NAME|ID`: open the page of a summon banner.
-fn to_banner(jni: &mut Option<touch::Jni>, q: &str) -> String {
+fn to_banner(finger: &mut Option<Finger>, q: &str) -> String {
     let Some([id, name, season, tab]) = summon::listed(&Db::new(package_dir()), q) else { return format!("!no banner '{}'\n", q.trim()) };
     if class(scene()).ends_with("GachaDetailScene") && open_banner().is_some_and(|b| b.to_string() == id) {
         return String::new();
     }
-    let r = if class(scene()).ends_with("GachaTopScene") { String::new() } else { to(jni, "gacha") };
+    let r = if class(scene()).ends_with("GachaTopScene") { String::new() } else { to(finger, "gacha") };
     if !r.is_empty() {
         return r;
     }
@@ -550,9 +551,9 @@ fn to_banner(jni: &mut Option<touch::Jni>, q: &str) -> String {
         let is = |b: &(u64, String)| b.1.split(' ').next() == Some(&id);
         let tile = |e: &El| banners.iter().find(|b| b.0 == e.node && e.k == Kind::Touch).map(is);
         let (menu, entry) = (item(&screen, &["\u{25bc}*"]), format!("{season} (*"));
-        let tap = if let Some(p) = reach(jni, &tile) {
+        let tap = if let Some(p) = reach(finger, &tile) {
             crate::mark();
-            return crate::gesture(jni, p, p, 60);
+            return crate::gesture(finger, p, p, 60);
         } else if banners.iter().any(is) {
             // Its button is disabled, or a window lies over it.
             let off = scan(View::All).is_ok_and(|(_, cx)| cx.out.iter().any(|e| e.k == Kind::Off && banners.iter().any(|b| b.0 == e.node && is(b))));
@@ -571,7 +572,7 @@ fn to_banner(jni: &mut Option<touch::Jni>, q: &str) -> String {
             break;
         };
         crate::mark();
-        let r = crate::gesture(jni, tap, tap, 60);
+        let r = crate::gesture(finger, tap, tap, 60);
         if r.starts_with('!') {
             return r;
         }
@@ -595,7 +596,7 @@ fn arrived(goal: &Step, scene: &str, at: [i32; 4]) -> bool {
 
 /// The point to tap for a tile, scrolled into view; None when it is not on this screen. `tile`
 /// tells whether a drawn element is the wanted tile; None: no tile.
-fn reach(jni: &mut Option<touch::Jni>, tile: &dyn Fn(&El) -> Option<bool>) -> Option<(f32, f32)> {
+fn reach(finger: &mut Option<Finger>, tile: &dyn Fn(&El) -> Option<bool>) -> Option<(f32, f32)> {
     // A drag may be lost while the list still moves: try again when nothing moved.
     let (mut last, mut lost) = (None, 0);
     for _ in 0..40 {
@@ -610,7 +611,7 @@ fn reach(jni: &mut Option<touch::Jni>, tile: &dyn Fn(&El) -> Option<bool>) -> Op
         let (at, _) = find(View::All)?;
         lost += i32::from(last == Some(at));
         last = Some(at);
-        if lost < 3 && crate::pan(jni, at) {
+        if lost < 3 && crate::pan(finger, at) {
             crate::stable(200, 3000, 0);
             continue;
         }

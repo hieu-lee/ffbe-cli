@@ -1,0 +1,230 @@
+//! The game as a Windows program (https://github.com/hieu-lee/ffbe-pc). It runs the same
+//! libgame.so, with addresses as they are, so the agent can stay a process of its own: it reads the
+//! memory of the game, and touches are messages to its window ("ExviusTouch", see `take_touch` in
+//! its `src/main.cpp`). That needs neither the mouse nor the focus.
+//!
+//! `ffbe-agent serve FOLDER` starts the game of that folder unless it runs, and answers until it
+//! ends. It has to run on the desktop of the user, to see the window. `ffbe-agent ask SECONDS` hands
+//! the request on its input to that one: programs of WSL cannot reach 127.0.0.1 of Windows.
+
+use crate::data::top;
+use crate::touch::Deliver;
+use crate::PORT;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{exit, Command};
+use std::ptr::null_mut;
+use std::sync::OnceLock;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows_sys::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION};
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GetPropW, GetWindowThreadProcessId, IsIconic, PostMessageW, RegisterWindowMessageW, ShowWindowAsync, SW_SHOWNOACTIVATE, WM_KEYDOWN, WM_KEYUP,
+};
+
+/// The running game; the handles are those of its process and window.
+struct Game { process: usize, window: usize, data: String }
+static GAME: OnceLock<Game> = OnceLock::new();
+
+fn game() -> &'static Game {
+    GAME.get().expect("game")
+}
+
+pub fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["serve", folder] => serve(Path::new(folder)),
+        ["ask", seconds] => {
+            let _ = ask(seconds.parse().unwrap_or(30));
+        }
+        _ => exit(2),
+    }
+}
+
+/// Without an answer nothing is printed.
+fn ask(seconds: u64) -> std::io::Result<()> {
+    let mut request = String::new();
+    std::io::stdin().read_to_string(&mut request)?;
+    let mut s = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], PORT)), Duration::from_millis(500))?;
+    s.set_read_timeout(Some(Duration::from_secs(seconds)))?;
+    s.write_all(format!("{}\n", request.trim()).as_bytes())?;
+    let mut reply = Vec::new();
+    s.read_to_end(&mut reply)?;
+    std::io::stdout().write_all(&reply)
+}
+
+fn serve(folder: &Path) {
+    let program = folder.join("Exvius.exe");
+    let mut found = find(&program);
+    if found.is_none() && Command::new(&program).current_dir(folder).spawn().is_ok() {
+        for _ in 0..600 {
+            std::thread::sleep(Duration::from_millis(100));
+            found = find(&program);
+            if found.is_some() {
+                break;
+            }
+        }
+    }
+    let Some((window, id)) = found else { exit(1) };
+    let process = unsafe { OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, id) } as usize;
+    if process == 0 {
+        exit(1);
+    }
+    // Everything the agent remembers is of this one process.
+    std::thread::spawn(move || {
+        unsafe { WaitForSingleObject(process as _, INFINITE) };
+        exit(0);
+    });
+    let settings = std::fs::read_to_string(folder.join("settings.json")).unwrap_or_default();
+    let data = top(&settings, "data").map_or_else(|| folder.join("data"), PathBuf::from);
+    let _ = GAME.set(Game { process, window: window as usize, data: data.to_string_lossy().into_owned() });
+    crate::serve();
+}
+
+/// The window and the process of the game that runs from this file. Its questions about the download
+/// have the same title but another class, and the window of a game that ends has no title any more.
+fn find(program: &Path) -> Option<(HWND, u32)> {
+    let [class, title] = ["SDL_app", "Exvius"].map(wide);
+    let mut window = null_mut();
+    loop {
+        window = unsafe { FindWindowExW(null_mut(), window, class.as_ptr(), title.as_ptr()) };
+        if window.is_null() {
+            return None;
+        }
+        let (mut id, mut path, mut n) = (0, [0u16; 1024], 1024);
+        unsafe {
+            GetWindowThreadProcessId(window, &mut id);
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+            if process.is_null() || QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut n) == 0 {
+                n = 0;
+            }
+            CloseHandle(process);
+        }
+        if String::from_utf16_lossy(&path[..n as usize]).eq_ignore_ascii_case(&program.to_string_lossy()) {
+            return Some((window, id));
+        }
+    }
+}
+
+/// Copy `n` bytes of the game's memory; false when it cannot be read.
+pub fn read(a: u64, to: *mut u8, n: usize) -> bool {
+    unsafe { ReadProcessMemory(game().process as _, a as _, to.cast(), n, null_mut()) != 0 }
+}
+
+/// Load address of libgame.so: the only ARM64 library in the process.
+pub fn library() -> Option<u64> {
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut at = 0u64;
+    while unsafe { VirtualQueryEx(game().process as _, at as _, &mut m, size_of_val(&m)) } != 0 {
+        at = m.BaseAddress as u64;
+        // An ELF header, with the machine at byte 18.
+        if m.BaseAddress == m.AllocationBase && crate::rd::<[u8; 20]>(at).is_some_and(|h| h.starts_with(b"\x7fELF") && h[18] == 183) {
+            return Some(at);
+        }
+        at += m.RegionSize as u64;
+    }
+    None
+}
+
+/// The clock that the game notes its frames with, in nanoseconds.
+pub fn now() -> u64 {
+    let (mut t, mut second) = (0, 1);
+    unsafe {
+        QueryPerformanceCounter(&mut t);
+        QueryPerformanceFrequency(&mut second);
+    }
+    (t as u128 * 1_000_000_000 / second as u128) as u64
+}
+
+/// Where the game keeps the files of Exvius Offline.
+pub fn package_dir() -> String {
+    format!("{}/files/exvius", data_dir())
+}
+
+/// What is `/data/data/<package>` on a phone.
+pub fn data_dir() -> String {
+    game().data.clone()
+}
+
+/// The program that writes a file of a zip archive to its output.
+pub fn unzip(pack: &str, file: &str) -> Command {
+    let mut c = Command::new("tar.exe");
+    c.args(["-xOf", pack, file]).creation_flags(CREATE_NO_WINDOW);
+    c
+}
+
+/// End the game: it hangs, so it cannot do that itself.
+pub fn quit() -> ! {
+    unsafe {
+        TerminateProcess(game().process as _, 1);
+        WaitForSingleObject(game().process as _, 10_000);
+    }
+    exit(0)
+}
+
+/// Bring the window back: the game sleeps while it is minimised.
+pub fn wake() -> String {
+    unsafe { ShowWindowAsync(game().window as _, SW_SHOWNOACTIVATE) };
+    String::new()
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+fn post(message: u32, w: WPARAM, l: LPARAM) -> Result<(), String> {
+    if unsafe { PostMessageW(game().window as _, message, w, l) } == 0 { Err("no window".into()) } else { Ok(()) }
+}
+
+/// Press a key, given by its Android code, and let the game take it before the next input.
+pub fn key(code: u32) -> String {
+    // Virtual key and scan code: Escape is Android's Back.
+    let (key, scan) = match code {
+        4 => (0x1b, 0x01),
+        66 => (0x0d, 0x1c),
+        _ => return "!the PC version has only the keys back and enter\n".into(),
+    };
+    let r = post(WM_KEYDOWN, key, 1 | scan << 16).and_then(|()| post(WM_KEYUP, key, 1 | scan << 16 | 0xc000_0000));
+    let t = crate::Span::new();
+    while r.is_ok() && !t.over(Duration::from_millis(100), 3) {
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    r.map_or_else(|e| format!("!key: {e}\n"), |()| String::new())
+}
+
+/// Hands touches to the game, as this message.
+pub struct Finger { message: u32 }
+
+impl Finger {
+    pub fn new() -> Result<Finger, String> {
+        let name = wide("ExviusTouch");
+        if unsafe { GetPropW(game().window as _, name.as_ptr()) }.is_null() {
+            return Err("this version of the PC game takes no touches, a newer one is needed".into());
+        }
+        Ok(Finger { message: unsafe { RegisterWindowMessageW(name.as_ptr()) } })
+    }
+
+    pub fn touch(&self, f: impl FnOnce(&mut Deliver) -> Result<(), String>) -> Result<(), String> {
+        // Asleep it would drop them.
+        if unsafe { IsIconic(game().window as _) } != 0 && crate::undrawn() > Duration::from_millis(200) {
+            wake();
+            let t = crate::Span::new();
+            while !t.over(Duration::ZERO, 2) {
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        }
+        let zoom = crate::zoom();
+        f(&mut |act, (x, y)| {
+            let (x, y) = ((x / zoom).max(0.0) as u16, (y / zoom).max(0.0) as u16);
+            post(self.message, act as WPARAM, (u32::from(y) << 16 | u32::from(x)) as LPARAM)
+        })
+    }
+}

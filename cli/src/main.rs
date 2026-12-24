@@ -1,14 +1,17 @@
-//! ffbe: token-lean CLI for LLMs to play FFBE (Exvius Offline) in an Android emulator.
+//! ffbe: token-lean CLI for LLMs to play FFBE (Exvius Offline) in an Android emulator
+//! or its Windows port.
 //! Every command prints the settled screen: scene line, then "id label" per item.
 
+mod pc;
+mod phone;
+
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::PathBuf;
-use std::process::{exit, Command};
+use std::process::{exit, Command, Output, Stdio};
 use std::time::Duration;
 
-const AGENT: &[u8] = include_bytes!(env!("FFBE_AGENT_SO"));
 const AGENT_VER: &str = env!("FFBE_AGENT_VER");
-const PORT: u16 = 47123;
 /// After actions: wait up to 1.5s for the screen to react, then until the game takes input and
 /// the screen is unchanged for 250ms (6s at most, longer while the game is busy).
 const SETTLE: &str = "d 250 6000 1500";
@@ -18,7 +21,7 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22;
               in battle it waits until the attacks are over
  hits         when the last `x` hit and for how much; a gap that ends a chain starts a new line (last)
- k KEY        key (back|home|menu|enter|N)       w ms         wait
+ k KEY        key (back|home|menu|enter|N; on the PC back|enter)   w ms   wait
  num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
               summon up to the list of its results; from that list, closes it; from the results
@@ -64,11 +67,6 @@ T = id from the last printed screen | x,y | label text (case-insensitive; exact,
 Output: scene, then 'id label' top-to-bottom; '~' disabled, '»' dialog, '?x,y' unlabeled
 button, [name] picture/sprite, LBn% limit gauge, +word panel state, (on)/(off) a mark to tap.";
 
-/// Shell single-quoted string.
-fn sq(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
-
 /// Latest live screen fetched this run, for error output: (agent reply, -c, cache file).
 static LIVE: std::sync::Mutex<Option<(String, bool, PathBuf)>> = std::sync::Mutex::new(None);
 
@@ -97,172 +95,120 @@ fn need<'a>(name: &str, x: Option<&'a str>) -> &'a str {
     x.unwrap_or_else(|| die(&format!("{name}: missing argument")))
 }
 
-struct Dev { adb: String, serial: String, pkg: String, cache: PathBuf }
+/// A file that this program keeps between runs.
+fn cached(name: &str) -> PathBuf {
+    let dir = std::env::var_os("FFBE_CACHE").map_or_else(|| PathBuf::from(var("HOME", "/tmp")).join(".cache/ffbe"), PathBuf::from);
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(name)
+}
 
-impl Dev {
-    fn new() -> Dev {
-        let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.into());
-        let home = env("HOME", "/tmp");
-        Dev {
-            adb: env("FFBE_ADB", "/mnt/c/Program Files/BlueStacks_polar/HD-Adb.exe"),
-            serial: env("FFBE_SERIAL", "127.0.0.1:6610"),
-            pkg: env("FFBE_PKG", "com.exvius.offline.test"),
-            cache: PathBuf::from(env("FFBE_CACHE", &format!("{home}/.cache/ffbe"))),
+fn var(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.into())
+}
+
+fn wait_ms(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// A path in the other form: "-w" as Windows writes it, "-u" as WSL does.
+fn wslpath(form: &str, p: &str) -> String {
+    let w = Command::new("wslpath").args([form, p]).output();
+    w.ok().filter(|o| o.status.success()).map_or(p.into(), |o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// Run a program, with this text as its input. WSL sometimes fails to start a Windows program;
+/// nothing has run then, so it is tried again.
+fn run(c: &mut Command, input: &str) -> std::io::Result<Output> {
+    for last in [false, false, true] {
+        let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        // An error here is one of the program, which tells it itself.
+        let _ = child.stdin.take().map_or(Ok(()), |mut i| i.write_all(input.as_bytes()));
+        let o = child.wait_with_output()?;
+        if last || o.status.success() || !String::from_utf8_lossy(&o.stderr).contains("UtilAcceptVsock") {
+            return Ok(o);
         }
     }
-    fn adb(&self, args: &[&str]) -> String {
-        let run = || Command::new(&self.adb).arg("-s").arg(&self.serial).args(args).current_dir("/").output().unwrap_or_else(|e| die(&format!("adb: {e}")));
-        let mut o = run();
-        // WSL sometimes fails to start a Windows program: nothing has run yet.
-        for _ in 0..2 {
-            if o.status.success() || !String::from_utf8_lossy(&o.stderr).contains("UtilAcceptVsock") {
-                break;
-            }
-            o = run();
+    unreachable!()
+}
+
+/// Seconds that the agent may take for a request, with its gestures (`t x y ms`, `s x y ex ey ms`)
+/// and settle wait.
+fn limit(cmd: &str) -> u32 {
+    let step_ms = |c: &str| {
+        let v: Vec<&str> = c.split(' ').collect();
+        match (v[0], v.len()) {
+            ("t", 4) | ("s", 6) => v.last()?.parse::<f32>().ok(),
+            ("x", _) => Some(v.iter().skip(3).step_by(3).filter_map(|f| f.parse().ok()).fold(0.0, f32::max) * 50.0 + 20000.0), // may stand still for a cut-in
+            ("g", _) => Some(300000.0), // a walk across a big map, on a slow device
+            ("to", _) => Some(120000.0), // many screens
+            ("num" | "pan", _) => Some(60000.0), // a pan drags across up to 40 screens
+            ("mv", n) => Some(30000.0 * (n - 1) as f32),
+            _ => None,
         }
-        if !o.status.success() {
-            let err = String::from_utf8_lossy(&o.stderr);
-            die(&format!("adb {}: {}", args[0], err.trim()));
-        }
-        String::from_utf8_lossy(&o.stdout).replace('\r', "")
-    }
-    /// Run a device shell script; only adb-level failures are errors.
-    fn sh(&self, script: &str) -> String {
-        self.adb(&["exec-out", &format!("{script}; true")])
-    }
-    /// Shell snippet sending one request to the agent, with a timeout covering its gestures
-    /// (`t x y ms`, `s x y ex ey ms`) and settle wait.
-    fn nc(cmd: &str) -> String {
-        let gesture_ms = |c: &str| {
-            let v: Vec<&str> = c.split(' ').collect();
-            match (v[0], v.len()) {
-                ("t", 4) | ("s", 6) => v.last()?.parse::<f32>().ok(),
-                ("x", _) => Some(v.iter().skip(3).step_by(3).filter_map(|f| f.parse().ok()).fold(0.0, f32::max) * 50.0 + 20000.0), // may stand still for a cut-in
-                ("g", _) => Some(300000.0), // a walk across a big map, on a slow device
-                ("to", _) => Some(120000.0), // many screens
-                ("num" | "pan", _) => Some(60000.0), // a pan drags across up to 40 screens
-                ("mv", n) => Some(30000.0 * (n - 1) as f32),
-                _ => None,
-            }
-        };
-        let ms: f32 = cmd.split(';').filter_map(gesture_ms).sum();
-        format!("echo {} | timeout {} nc 127.0.0.1 {PORT}", sq(cmd), 30 + (ms / 1000.0) as u32)
-    }
-    fn agent(&self, cmd: &str) -> String {
-        self.sh(&format!("{} 2>/dev/null", Dev::nc(cmd)))
-    }
-    fn file(&self, name: &str) -> PathBuf {
-        self.cache.join(name)
-    }
-    /// A local path as the adb binary sees it (Windows adb under WSL needs `wslpath -w`).
-    fn host_path(&self, p: &str) -> String {
-        if !self.adb.ends_with(".exe") {
-            return p.into();
-        }
-        let w = Command::new("wslpath").arg("-w").arg(p).output();
-        w.ok().filter(|o| o.status.success()).map_or(p.into(), |o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    }
-    fn running(&self) -> bool {
-        !self.sh(&format!("pidof {}", self.pkg)).trim().is_empty()
-    }
-    /// Whether Android shows its "not responding" dialog for an app.
-    fn hung(&self) -> bool {
-        self.sh("dumpsys window | grep mCurrentFocus").contains("Not Responding")
-    }
+    };
+    let ms: f32 = cmd.split(';').filter_map(step_ms).sum();
+    30 + (ms / 1000.0) as u32
+}
+
+/// Where the game runs.
+trait Host {
+    /// Send a request to the agent; "" when there is none.
+    fn agent(&self, cmd: &str) -> String;
+    /// Run steps in one round trip. An error of the agent ("!...") ends them and is the reply.
+    fn steps(&self, steps: Vec<Step>) -> String;
+    /// Start the agent of this version, and the game unless it runs. Never ends a running game.
+    fn connect(&self);
+    /// Launch the game; wake it when it sleeps, relaunch it when it hangs.
+    fn start(&self);
+    /// Bring a game back that sleeps. Whether it draws then.
+    fn wake(&self) -> bool;
+    /// Whether the system says that the game does not respond.
+    fn hung(&self) -> bool;
+    /// Copy a data file of the game out, given by its path on a phone. Its size or the error.
+    fn pull(&self, from: &str, to: &str) -> Result<String, String>;
+
     /// Whether the game has not drawn for `ms`, or is gone and does not answer.
     fn frozen(&self, ms: u64) -> bool {
         self.agent("u").trim().parse::<u64>().map_or(true, |t| t > ms)
     }
-    fn wait_ms(ms: u64) {
-        std::thread::sleep(Duration::from_millis(ms));
+    /// Whether the agent is there and the game draws a screen.
+    fn fine(&self, ms: u64) -> bool {
+        !self.agent("d").starts_with('!') && !self.frozen(ms)
     }
-
     /// Make sure the current agent is loaded in the game; idempotent. Returns the live
     /// screen when the check could fetch it in the same round trip.
     fn ensure_agent(&self) -> Option<String> {
         if let Some(screen) = self.agent("v;d").strip_prefix(AGENT_VER) {
             return Some(screen.to_string());
         }
-        if !self.running() {
-            self.start();
-        } else if !self.attach() {
-            die(HANGS);
-        }
+        self.connect();
         None
     }
-
-    /// Push the embedded agent and attach it, replacing an older one. A game that hangs does not
-    /// take it.
-    fn attach(&self) -> bool {
-        if AGENT.is_empty() {
-            die("a debug build has no agent: use cargo build --release");
-        }
-        let old = self.agent("v");
-        if !old.trim().is_empty() {
-            self.agent("q");
-        }
-        let _ = std::fs::create_dir_all(&self.cache);
-        let local = self.file("agent.so");
-        std::fs::write(&local, AGENT).unwrap_or_else(|e| die(&format!("write agent: {e}")));
-        let src = self.host_path(&local.display().to_string());
-        let remote = format!("/data/local/tmp/ffbe-{AGENT_VER}.so");
-        self.adb(&["push", &src, &remote]);
-        self.sh(&format!("chmod 755 {remote}"));
-        for i in 0..30 {
-            // Again after a while: a game that was just launched may not have been ready.
-            if i % 10 == 0 {
-                self.sh(&format!("cmd activity attach-agent {} {remote}", self.pkg));
-            }
-            if self.agent("v").trim() == AGENT_VER {
-                // Only now: the new agent needs the old file to unload it.
-                self.sh(&format!("for f in /data/local/tmp/ffbe-*.so; do [ $f = {remote} ] || rm -f $f; done"));
-                return true;
-            }
-            Dev::wait_ms(200);
-        }
-        false
-    }
-
-    /// Bring the game to the front and turn the screen off and on: a fresh pause and resume for
-    /// a game that Android paused and did not resume. Whether it draws then.
-    fn wake(&self) -> bool {
-        let p = &self.pkg;
-        self.sh(&format!("dumpsys activity activities | grep topResumedActivity | grep -q {p}/ || monkey -p {p} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1"));
-        self.sh("input keyevent SLEEP; sleep 1.5; input keyevent WAKEUP; sleep 1; wm dismiss-keyguard"); // a key for the game itself would hang it here
-        (0..20).any(|_| {
-            Dev::wait_ms(500);
-            !self.frozen(500)
-        })
-    }
-
-    /// Wake a running game or launch it through its data checker. The game measures its
-    /// surface once, so configure fullscreen on the emulator before launch.
-    fn start(&self) {
-        let p = &self.pkg;
-        if self.running() && !self.hung() && (self.agent("v").trim() == AGENT_VER || self.attach()) && (!self.frozen(SLEEPS) || self.wake()) && !self.agent("d").starts_with('!') {
-            return;
-        }
-        self.sh(&format!("am force-stop {p}; am start --windowingMode 1 -n $(cmd package resolve-activity --brief {p} | tail -1)"));
-        if !self.attach() {
-            die("agent did not start (is the game debuggable?)");
-        }
+    /// Wait until a game that was just launched stands on its first page.
+    fn launched(&self) {
         // A start can miss its resume signal, before or after the first picture.
         let (mut fine, mut failed) = (0, 0);
         for i in 1..90 {
             if self.frozen(SLEEPS) || i % 30 == 0 {
                 failed += i32::from(!self.wake());
                 if failed > 2 {
-                    die(HANGS);
+                    break;
                 }
             }
-            fine = if self.agent("d").starts_with('!') || self.frozen(1000) { 0 } else { fine + 1 };
+            fine = if self.fine(1000) { fine + 1 } else { 0 };
             if fine > 4 {
                 return;
             }
-            Dev::wait_ms(500);
+            wait_ms(500);
         }
         die(HANGS);
     }
+}
+
+/// The Windows port when it is there, else the emulator.
+fn host() -> Box<dyn Host> {
+    let dir = PathBuf::from(var("FFBE_PC", &format!("/mnt/c/Users/{}/Exvius", var("USER", ""))));
+    if dir.join("Exvius.exe").exists() { Box::new(pc::Pc::new(&dir)) } else { Box::new(phone::Phone::new()) }
 }
 
 /// Screen items: (id, x, y, label).
@@ -418,37 +364,23 @@ fn render(screen: &str, coords: bool) -> String {
     o
 }
 
-/// A queued step: an agent command (gestures) or a device shell command (keys, waits).
-enum Step { Agent(String), Shell(String) }
+/// A queued step: an agent command (gestures), a key by its Android code, or a wait in ms.
+#[derive(Debug, PartialEq)]
+enum Step { Agent(String), Key(u32), Wait(f32) }
 
-/// Device script for queued steps: mark the screen, run the steps (consecutive agent
-/// commands share one connection), then wait for the screen to react and settle. An agent
-/// error ("!...") from an earlier batch stops the script and becomes the reply.
-fn script(queue: Vec<Step>) -> String {
+/// All steps of a queue: mark the screen, run them, then wait for it to react and settle.
+fn settled(queue: Vec<Step>) -> Vec<Step> {
     // `to` waits by itself, and first: with a mark it would wait for a change nobody caused.
     let travel = matches!(queue.first(), Some(Step::Agent(c)) if c.starts_with("to "));
     let mut steps: Vec<Step> = if travel { Vec::new() } else { vec![Step::Agent("m".into())] };
     steps.extend(queue);
     steps.push(Step::Agent(SETTLE.into()));
-    let (mut out, mut batch) = (String::new(), Vec::new());
-    for st in steps {
-        match st {
-            Step::Agent(c) => batch.push(c),
-            Step::Shell(c) => {
-                if !batch.is_empty() {
-                    out += &format!("r=$({}); case \"$r\" in '!'*) echo \"$r\"; exit;; esac;", Dev::nc(&batch.join(";")));
-                    batch.clear();
-                }
-                out += &c;
-            }
-        }
-    }
-    out + &Dev::nc(&batch.join(";"))
+    steps
 }
 
 /// One invocation: queued input steps plus the latest known screen.
 struct Session {
-    dev: Dev,
+    dev: Box<dyn Host>,
     /// Last printed screen: what ids refer to.
     printed: Items,
     /// Latest agent reply, and whether it reflects the game right now.
@@ -465,7 +397,7 @@ impl Session {
     fn keep(&mut self, screen: &str) {
         if frame(screen).is_some() {
             (self.screen, self.live) = (screen.to_string(), true);
-            *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.screen.clone(), self.coords, self.dev.file("screen")));
+            *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.screen.clone(), self.coords, cached("screen")));
         }
     }
     /// Take an agent reply: a screen, or "!error" optionally followed by the screen.
@@ -496,9 +428,9 @@ impl Session {
     fn travel(&mut self, place: &str) {
         let to = || Step::Agent(format!("to {place}"));
         self.push(to());
-        let mut out = self.dev.sh(&script(std::mem::take(&mut self.queue)));
+        let mut out = self.dev.steps(settled(std::mem::take(&mut self.queue)));
         if out.starts_with("!no way out") {
-            out = self.dev.sh(&script(vec![Step::Shell("input keyevent 4;".into()), to()]));
+            out = self.dev.steps(settled(vec![Step::Key(4), to()]));
         }
         self.ran = true;
         self.accept(out);
@@ -508,7 +440,7 @@ impl Session {
         if self.queue.is_empty() {
             return;
         }
-        let out = self.dev.sh(&script(std::mem::take(&mut self.queue)));
+        let out = self.dev.steps(settled(std::mem::take(&mut self.queue)));
         self.ran = true;
         self.accept(out);
     }
@@ -642,7 +574,7 @@ impl Session {
             die(HANGS);
         }
         print!("{}", render(&self.screen, coords));
-        let _ = std::fs::write(self.dev.file("screen"), &self.screen);
+        let _ = std::fs::write(cached("screen"), &self.screen);
     }
 }
 
@@ -656,13 +588,13 @@ fn main() {
         println!("{HELP}");
         return;
     }
-    let dev = Dev::new();
+    let dev = host();
     if args.first().is_some_and(|a| a == "start") {
         args.remove(0);
         dev.start();
     }
     let fresh = dev.ensure_agent();
-    let last = std::fs::read_to_string(dev.file("screen")).unwrap_or_default();
+    let last = std::fs::read_to_string(cached("screen")).unwrap_or_default();
     let mut s = Session { dev, printed: parse_screen(&last), screen: last, live: false, queue: Vec::new(), coords, ran: false };
     if let Some(live) = fresh {
         s.accept(live);
@@ -683,16 +615,7 @@ fn main() {
                 s.settle_pending();
                 let to = std::path::absolute(to).unwrap_or_else(|e| die(&format!("pull: {e}")));
                 let to = to.to_str().unwrap_or_else(|| die("pull: bad local path"));
-                let tmp = "/sdcard/Download/ffbe-pull.tmp";
-                let r = s.dev.agent(&format!("c {from} {tmp}"));
-                if !r.starts_with("Ok") {
-                    die(&format!("pull: {}", r.trim()));
-                }
-                let _ = std::fs::write(to, b""); // wslpath needs an existing file
-                let local = s.dev.host_path(to);
-                s.dev.adb(&["pull", tmp, &local]);
-                s.dev.sh(&format!("rm -f {tmp}"));
-                println!("{}", r.trim());
+                println!("{}", s.dev.pull(from, to).unwrap_or_else(|e| die(&format!("pull: {}", e.trim()))).trim());
                 return;
             }
             "hits" => {
@@ -827,18 +750,17 @@ fn main() {
             "w" => {
                 let t = need("w", a.next()).parse::<f32>().ok().filter(|t| (0.0..=600000.0).contains(t));
                 let t = t.unwrap_or_else(|| die("w: milliseconds (0-600000) expected"));
-                s.push(Step::Shell(format!("sleep {};", t / 1000.0)));
+                s.push(Step::Wait(t));
             }
             "k" => {
                 let code = match need("k", a.next()) {
-                    "back" => "4",
-                    "home" => "3",
-                    "menu" => "82",
-                    "enter" => "66",
-                    x if x.parse::<u32>().is_ok() => x,
-                    x => die(&format!("k: unknown key '{x}'")),
+                    "back" => 4,
+                    "home" => 3,
+                    "menu" => 82,
+                    "enter" => 66,
+                    x => x.parse().unwrap_or_else(|_| die(&format!("k: unknown key '{x}'"))),
                 };
-                s.push(Step::Shell(format!("input keyevent {code};")));
+                s.push(Step::Key(code));
             }
             "t" => {
                 let (x, y) = s.button(need(cmd, a.next()));
@@ -989,12 +911,10 @@ mod tests {
     }
 
     #[test]
-    fn queued_steps_batch_agent_commands_around_shell_steps() {
-        assert_eq!(script(vec![]), Dev::nc("m;d 250 6000 1500"));
-        assert_eq!(script(vec![Step::Agent("to earth shrine".into())]), Dev::nc("to earth shrine;d 250 6000 1500"));
-        let s = script(vec![Step::Agent("t 1 2".into()), Step::Shell("input keyevent 4;".into()), Step::Agent("t 3 4".into())]);
-        let first = format!("r=$({}); case \"$r\" in '!'*) echo \"$r\"; exit;; esac;", Dev::nc("m;t 1 2"));
-        assert_eq!(s, format!("{first}input keyevent 4;{}", Dev::nc("t 3 4;d 250 6000 1500")));
+    fn queued_steps_are_marked_and_settled_except_for_a_journey() {
+        let agent = |c: &str| Step::Agent(c.into());
+        assert_eq!(settled(vec![Step::Key(4)]), [agent("m"), Step::Key(4), agent("d 250 6000 1500")]);
+        assert_eq!(settled(vec![agent("to earth shrine")]), [agent("to earth shrine"), agent("d 250 6000 1500")]);
     }
 
     #[test]
@@ -1015,13 +935,8 @@ mod tests {
 
     #[test]
     fn agent_timeouts_cover_long_steps() {
-        assert!(Dev::nc("t 1 2").contains("timeout 30 "));
-        assert!(Dev::nc("t 1 2 5000;s 1 2 3 4 2000").contains("timeout 37 "));
-        assert!(Dev::nc("mv u3 r5").contains("timeout 90 "));
-        assert!(Dev::nc("x 1 2 400 3 4 0").contains("timeout 70 "));
-        assert!(Dev::nc("num 300").contains("timeout 90 "));
-        assert!(Dev::nc("m;pan 450 9000;d 200 3000 400").contains("timeout 90 "));
-        assert!(Dev::nc("g 3 4").contains("timeout 330 "));
+        let limits = ["t 1 2", "t 1 2 5000;s 1 2 3 4 2000", "mv u3 r5", "x 1 2 400 3 4 0", "num 300", "m;pan 450 9000;d 200 3000 400", "g 3 4"].map(limit);
+        assert_eq!(limits, [30, 37, 90, 70, 90, 90, 330]);
     }
 
     #[test]
@@ -1029,10 +944,4 @@ mod tests {
         assert!(is_move("u3") && is_move("r12"));
         assert!(!is_move("u") && !is_move("up") && !is_move("x3") && !is_move("Lasswell"));
     }
-
-    #[test]
-    fn shell_quoting_survives_apostrophes() {
-        assert_eq!(sq("Y'shtola"), r"'Y'\''shtola'");
-    }
-
 }
