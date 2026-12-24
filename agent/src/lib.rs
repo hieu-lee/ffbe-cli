@@ -88,9 +88,9 @@ fn sstr(a: u64) -> String {
     let n = p(a + 8) as usize;
     if n > 4096 { String::new() } else { cstr(p(a + 16), n) }
 }
-/// Itanium RTTI mangled class name of an object or type_info, e.g. "11StringLabel".
-fn rtti_name(o: u64) -> String {
-    cstr(p(p(p(o) - 8) + 8), 64)
+/// Itanium RTTI mangled name of the class with this vtable, e.g. "11StringLabel".
+fn rtti_name(vtable: u64) -> String {
+    cstr(p(p(vtable.wrapping_sub(8)) + 8), 64)
 }
 type ClassInfo = (std::sync::Arc<str>, bool);
 /// (class name, derives from cocos2d::Label), cached per vtable (vtables are immutable).
@@ -109,12 +109,13 @@ fn class_info(o: u64) -> ClassInfo {
             label = true;
             break;
         }
-        if !rtti_name(ti).contains("__si_class") {
+        if !rtti_name(p(ti)).contains("__si_class") {
             break;
         }
         ti = p(ti + 16);
     }
-    let v: ClassInfo = (rtti_name(o).into(), label);
+    // Not from the object again: the game may have put another one in its place by now.
+    let v: ClassInfo = (rtti_name(vt).into(), label);
     if vt != 0 {
         c.insert(vt, v.clone());
     }
