@@ -644,7 +644,11 @@ fn pan(finger: &mut Option<host::Finger>, to: (f32, f32)) -> bool {
 }
 
 /// Where the biggest list shows its rows, else the part of the screen clear of header and footer.
+/// None on the field of a battle: nothing scrolls there, and a drag over a unit is a command for it.
 fn scrolled() -> Option<[f32; 4]> {
+    if class(scene()).ends_with("BattleScene") {
+        return None;
+    }
     let [w, h] = frame_size()?;
     let list = scan(View::Screen).ok().and_then(|(_, cx)| cx.scroll);
     Some(list.unwrap_or([0.0, 0.25 * h, w, 0.85 * h]))
@@ -1639,10 +1643,10 @@ fn unit_states() -> Vec<i32> {
     party(0x310).iter().map(|u| rd(u + 0x310).unwrap_or(0)).collect()
 }
 
-/// Units that wait for a command; 0 while one is acting. Battle unit states: 2 waits, 3-9 and
-/// 39 are the steps of an action, 11 has acted.
+/// Units that wait for a command; 0 while one is acting. Battle unit states: 2 waits, 3-9, 39 and
+/// 44 (before what it does next, as at the start of a battle) are the steps of an action, 11 has acted.
 fn waiting(states: &[i32]) -> usize {
-    if states.iter().any(|s| matches!(s, 3..=9 | 39)) { 0 } else { states.iter().filter(|s| **s == 2).count() }
+    if states.iter().any(|s| matches!(s, 3..=9 | 39 | 44)) { 0 } else { states.iter().filter(|s| **s == 2).count() }
 }
 
 /// A screen with nothing but pictures (or nothing at all) is still loading; so is a list of
@@ -2055,6 +2059,11 @@ mod tests {
     fn decoration_is_not_reported() {
         assert!(["battle_unit_wait", "battle_unit_off", "unit_exp_gauge", "unit_status_up_mini", "battle_icon_buff_attack", "battle_icon_debuff_mind", "commonR_AreaTitle_dungeon-2", "Expedition_TitleSub_Plate"].iter().all(|f| decor(f)));
         assert!(["unit_wait_icon_on", "battle_com_auto_btn", "quest_missionstar_mini"].iter().all(|f| !decor(f)));
+    }
+
+    #[test]
+    fn no_unit_waits_while_another_one_acts() {
+        assert_eq!([[2, 2, 2], [2, 11, 2], [5, 2, 7], [44, 2, 44], [17, 17, 17]].map(|s| waiting(&s)), [3, 2, 0, 0, 0]);
     }
 
     #[test]
