@@ -589,19 +589,20 @@ fn with_finger<T>(finger: &mut Option<host::Finger>, f: impl FnOnce(&host::Finge
 /// Walk by one drag of the virtual pad, held from start to end. `way` tells which tile comes after
 /// a tile. The game reads the stick when a step ends, so while one is under way the stick already
 /// points from its end to the tile after that. The pad is let go when `way` returns None, a scene
-/// starts, the map is left, or the player stands still (a wall).
-fn steer(finger: &mut Option<host::Finger>, mut way: impl FnMut((i32, i32)) -> Option<(i32, i32)>) -> Result<(), String> {
+/// starts, the map is left, or the player stands still (a wall). Returns the last tile before that.
+fn steer(finger: &mut Option<host::Finger>, mut way: impl FnMut((i32, i32)) -> Option<(i32, i32)>) -> Result<(i32, i32), String> {
     let start = map::read(false).ok_or("no map")?;
     let [fw, fh] = frame_size().ok_or("no screen")?;
     let mid = (fw / 2.0, fh / 2.0);
-    let (mut last, mut since) = ((start.player, start.next), Span::new());
+    let (mut last, mut since, mut tile) = ((start.player, start.next), Span::new(), start.player);
     with_finger(finger, |j| {
         j.stick(mid, || {
             let m = map::read(false).filter(|m| m.id == start.id && !m.scripted)?;
             if (m.player, m.next) != last {
                 (last, since) = ((m.player, m.next), Span::new());
             }
-            let at = m.next.unwrap_or(m.player);
+            let at = Some(m.next.unwrap_or(m.player)).filter(|at| !far(*at, tile))?;
+            tile = at;
             let to = way(at).filter(|_| !since.over(Duration::from_millis(700), 20))?;
             Some((mid.0 + (to.0 - at.0) as f32 * 150.0, mid.1 + (to.1 - at.1) as f32 * 150.0))
         })
@@ -611,7 +612,13 @@ fn steer(finger: &mut Option<host::Finger>, mut way: impl FnMut((i32, i32)) -> O
     while map::read(false).is_some_and(|m| m.next.is_some()) && !end.over(Duration::from_secs(1), 15) {
         std::thread::sleep(Duration::from_millis(16));
     }
-    Ok(())
+    Ok(tile)
+}
+
+/// Whether the player cannot have walked from one tile to the other between two looks: there was a
+/// door. The id of the map does not tell for sure.
+fn far(a: (i32, i32), b: (i32, i32)) -> bool {
+    (a.0 - b.0).abs().max((a.1 - b.1).abs()) > 4
 }
 
 /// Walk `n` tiles in direction `d` (u/d/l/r), less when a wall or a scene stops the player.
@@ -628,6 +635,7 @@ fn walk(finger: &mut Option<host::Finger>, d: char, n: i32) -> Result<(), String
         let done = (at.0 - start.0) * dx + (at.1 - start.1) * dy;
         (done < n && t0.elapsed() < Duration::from_secs(30)).then_some((at.0 + dx, at.1 + dy))
     })
+    .map(|_| ())
 }
 
 /// Drag the biggest list (else the map under the middle of the screen) until point `to`, which
@@ -685,7 +693,7 @@ fn moves(finger: &mut Option<host::Finger>, seq: &[&str]) -> String {
 static WALK: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
 
 /// Walk to a map tile along the quickest path; at a blocked target (an NPC, an object) end next to
-/// it and tap it. Leaving the map (an exit) ends the walk.
+/// it and tap it, or bump into it when the tap has no effect. Leaving the map (an exit) ends the walk.
 fn go(finger: &mut Option<host::Finger>, to: (i32, i32)) -> String {
     // The CLI waits a bit longer than this.
     const LONGEST: Duration = Duration::from_secs(300);
@@ -703,24 +711,32 @@ fn go(finger: &mut Option<host::Finger>, to: (i32, i32)) -> String {
         };
         if path.is_empty() {
             keep(None);
-            // A tap opens a chest only from its front, a bump from any side.
             let (dx, dy) = (to.0 - at.0, to.1 - at.1);
-            if m.chest(to) && dx.abs() + dy.abs() == 1 {
-                let d = ["l1", "r1", "u1", "d1"][if dy == 0 { usize::from(dx > 0) } else { 2 + usize::from(dy > 0) }];
-                moves(finger, &[d]);
-                return String::new();
+            let bump = (dx.abs() + dy.abs() == 1).then(|| ["l1", "r1", "u1", "d1"][if dy == 0 { usize::from(dx > 0) } else { 2 + usize::from(dy > 0) }]);
+            // A tap opens a chest only from its front, a bump from any side.
+            if let Some(d) = bump.filter(|_| m.chest(to)) {
+                return moves(finger, &[d]);
             }
             // Next to an NPC or object: tap it to talk / open it, unless walking up to it did.
             if at != to && !dialog(&snapshot(View::Screen)) {
-                let Some(p) = tile_points(&m, &[to])[0] else {
-                    // The window of a talk that just begins covers the tile before its text shows.
-                    let talks = (0..20).any(|_| {
-                        std::thread::sleep(Duration::from_millis(50));
-                        dialog(&snapshot(View::Screen))
-                    });
-                    return if talks { String::new() } else { format!("!next to {},{} but it is not on screen to tap\n", to.0, to.1) };
+                let point = tile_points(&m, &[to])[0];
+                if let Some(p) = point {
+                    let r = gesture(finger, p, p, 60);
+                    if r.starts_with('!') {
+                        return r;
+                    }
+                }
+                // The window of a talk that just begins covers the tile before its text shows.
+                let answers = (0..20).any(|_| {
+                    std::thread::sleep(Duration::from_millis(50));
+                    map::read(false).is_none_or(|n| n.scripted) || !class(scene()).ends_with("8MapScene") || dialog(&snapshot(View::Screen))
+                });
+                // Some people do not notice a tap, only a bump.
+                return match bump {
+                    Some(d) if !answers => moves(finger, &[d]),
+                    None if !answers && point.is_none() => format!("!next to {},{} but it is not on screen to tap\n", to.0, to.1),
+                    _ => String::new(),
                 };
-                return gesture(finger, p, p, 60);
             }
             return String::new();
         }
@@ -765,7 +781,7 @@ fn go(finger: &mut Option<host::Finger>, to: (i32, i32)) -> String {
             None => return String::new(),
             Some(_) if !class(scene()).ends_with("8MapScene") => return String::new(), // a fight, or a page that opens by itself
             // A talk also ends the walk, and so does an exit. Bumping into a chest or door opens it.
-            Some(n) if n.scripted || dialog(&snapshot(View::Screen)) || n.id != m.id || met && !n.chest(to) || n.player == at && next_to(&n) => {
+            Some(n) if n.scripted || dialog(&snapshot(View::Screen)) || n.id != m.id || r.as_ref().is_ok_and(|last| far(n.player, *last)) || met && !n.chest(to) || n.player == at && next_to(&n) => {
                 keep(None);
                 return String::new();
             }

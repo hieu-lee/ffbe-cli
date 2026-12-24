@@ -1399,7 +1399,7 @@ static NAMES: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mut
 /// Names of the monsters in the event battles, by id.
 static FOES: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
 
-/// Names of the things that item, gear, materia and chain family icons show ("" = several things share
+/// Names of the things that item, gear, materia, esper and chain family icons show ("" = several things share
 /// the picture), and of exchange shops by their banners; by picture file, cached after the first load.
 static ICONS: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
 
@@ -1407,10 +1407,6 @@ static ICONS: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mut
 pub fn picture_name(stem: &str) -> Option<String> {
     if let Some(id) = stem.strip_prefix("vc_vignette_icon_s_") {
         return cached_name(&format!("MST_VISION_CARD_NAME_{id}"));
-    }
-    // "beast_thum" + esper + rarity.
-    if let Some(id) = stem.strip_prefix("beast_thum").and_then(|n| n.get(..n.len().checked_sub(1)?)) {
-        return cached_name(&format!("MST_BEAST_NAME_{id}"));
     }
     // Skills share their pictures: a name would mislead.
     if ["ability_", "global_ability_", "limit_"].iter().any(|p| stem.starts_with(p)) {
@@ -1425,6 +1421,11 @@ fn icon_names(db: &Db) -> HashMap<String, String> {
     let (mut files, mut names) = (HashMap::new(), HashMap::new());
     let file = |l: &str| Some(field(l, "qtkvrS60")?.trim_end_matches(".png").to_string());
     db.mst("ICON", "0HUPxDf1").each(|l| files.extend(field(l, "0HUPxDf1").zip(file(l))));
+    // The number in the picture's name is not that of the esper: Ramuh is 7, but "beast_thum41".
+    db.mst("BEAST_STATUS", "Iwfx42Wo").each(|l| {
+        let name = field(l, "Iwfx42Wo").map(|id| db.name("esper", &id));
+        names.extend(field(l, "79YMZxpD").map(|f| f.trim_end_matches(".png").to_string()).zip(name));
+    });
     db.mst("CHAIN_FAMILY", "wNqUFdyn").each(|l| {
         let family = field(l, "wNqUFdyn").map(|id| format!("chain {}", db.text("CHAIN_FAMILY_NAME", "MST_CHAIN_FAMILY_NAME_", &id)));
         names.extend(file(l).zip(family));
@@ -1467,7 +1468,7 @@ pub fn cached_name(key: &str) -> Option<String> {
     let mut guard = NAMES.lock().unwrap_or_else(|e| e.into_inner());
     let names = guard.get_or_insert_with(|| {
         let (db, mut m) = (Db::new(package_dir()), HashMap::new());
-        for table in ["MONSTER_NAME", "UNITS_NAME", "VISION_CARD_NAME", "AREA_NAME", "DUNGEON_NAME", "BEAST_NAME"] {
+        for table in ["MONSTER_NAME", "UNITS_NAME", "VISION_CARD_NAME", "AREA_NAME", "DUNGEON_NAME"] {
             db.texts(table, "MST_").each(|l| m.extend(field(l, "key").zip(field(l, "v").map(|v| v.replace("<br>", " ")))));
         }
         m
@@ -1660,7 +1661,10 @@ pub mod tests {
         write("mst_decoded/F_GACHA_STORE_MST", "{\"Z20mNDvL\":\"70\",\"4yT7FUqj\":\"coin_top_M.Edel.png\"}\n{\"Z20mNDvL\":\"70\",\"4yT7FUqj\":\"coin_top_M.Edel.png\"}\n{\"Z20mNDvL\":\"70\",\"4yT7FUqj\":\"coin_top_b.png\"}\n{\"Z20mNDvL\":\"71\",\"4yT7FUqj\":\"coin_top_b.png\"}\n{\"Z20mNDvL\":\"72\",\"4yT7FUqj\":\"coin_top_c.png\"}\n");
         write("mst_decoded/F_STORE_ITEM_MST", "{\"Z20mNDvL\":\"70\",\"YWF08vZS\":\"50\",\"6uIYE15X\":\"5\"}\n{\"Z20mNDvL\":\"71\",\"YWF08vZS\":\"50\",\"6uIYE15X\":\"5\"}\n");
         write("mst_decoded/F_MEDAL_EXCHANGE_MST", "{\"S21FT3L8\":\"5\",\"ak2dhKm3\":\"11\"}\n");
+        write("mst_decoded/F_BEAST_STATUS_MST", "{\"Iwfx42Wo\":\"4\",\"9fW0TePj\":\"1\",\"79YMZxpD\":\"beast_thum71.png\"}\n{\"Iwfx42Wo\":\"7\",\"9fW0TePj\":\"1\",\"79YMZxpD\":\"beast_thum41.png\"}\n{\"Iwfx42Wo\":\"7\",\"9fW0TePj\":\"2\",\"79YMZxpD\":\"beast_thum42.png\"}\n");
+        write("text_decoded/F_TEXT_BEAST_NAME", "{\"key\":\"MST_BEAST_NAME_4\",\"v\":[\"Carbuncle\"]}\n{\"key\":\"MST_BEAST_NAME_7\",\"v\":[\"Ramuh\"]}\n");
         let names = icon_names(&Db::new(g.to_string()));
+        assert_eq!(["beast_thum41", "beast_thum42", "beast_thum71"].map(|n| names[n].as_str()), ["Ramuh", "Ramuh", "Carbuncle"], "the numbers are not those of the espers");
         assert_eq!((names["item_1"].as_str(), names["item_2"].as_str()), ("Potion", ""), "a shared picture names nothing");
         assert_eq!(names["chain_ability_4"], "chain Quick Hit");
         assert_eq!((names["coin_top_M"].as_str(), names["coin_top_b"].as_str()), ("70 Potion", "71/70 Potion"), "exchange shops by what they take");

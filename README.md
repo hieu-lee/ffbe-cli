@@ -70,7 +70,7 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  map [R]      exploration map around you, radius R tiles (default 10; no screen, last)
  mv u3 r5 ..  walk tiles on a map: up/down/left/right N (stops early at walls)
  go X,Y|NAME  walk to a map tile, or to the nearest thing named so (item shop, chest, harvest, goal, npc); a blocked target (NPC, object):
-              stop next to it (else within 2 tiles) and tap it to talk/open; avoids
+              stop next to it (else within 2 tiles) and tap it to talk/open, or bump into it; avoids
               exits/goals/spots that are not the target (use mv to cross one); goes on after a
               fight that ends without a command
  start        launch the game; wake it when it sleeps, relaunch it when it hangs
@@ -221,7 +221,8 @@ Plan a route, then send it in one call: `ffbe mv u3 r5 d2`, or `ffbe go 5,22` or
 ladders, and finds a new way when something is in it. Walking into an exit
 changes the map. Events on screen are also items (`7 npc 4,23`): when standing next to
 one, tap it to talk or open it; from farther away `go` to it, which walks next to it
-(or within 2 tiles if nothing nearer is reachable) and taps it. Conversations then show as
+(or within 2 tiles if nothing nearer is reachable) and taps it, or bumps into it when the
+tap has no effect. Conversations then show as
 `»` dialog (`n` to advance), and choices as plain items to tap.
 
 Gearing: `ffbe st rain` prints what the unit really has with its present gear:

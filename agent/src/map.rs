@@ -12,7 +12,7 @@ const MM_PLAYER: u64 = 0x2720; // MapCharacter*
 pub const TILE: f32 = 58.0; // map pixels per tile
 
 pub struct Map {
-    /// Identity of the loaded map (its MapData object); changes when an exit is taken.
+    /// Identity of the loaded map (the address of its MapData); the map behind an exit can get the same one.
     pub id: u64,
     pub w: i32,
     pub h: i32,
