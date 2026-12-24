@@ -12,8 +12,8 @@ const MM_PLAYER: u64 = 0x2720; // MapCharacter*
 pub const TILE: f32 = 58.0; // map pixels per tile
 
 pub struct Map {
-    /// Identity of the loaded map (the address of its MapData); the map behind an exit can get the same one.
-    pub id: u64,
+    /// Which map is loaded: the address of its MapData, which the map behind an exit can get too, and its number.
+    pub id: (u64, i32),
     pub w: i32,
     pub h: i32,
     /// Collision grid, read only when asked for (it costs w*h memory reads).
@@ -92,7 +92,7 @@ pub fn read(grid: bool) -> Option<Map> {
     if data == 0 || pl == 0 {
         return None;
     }
-    let (w, h) = (rd::<i32>(data + 0x2c)?, rd::<i32>(data + 0x30)?);
+    let (number, w, h) = (rd::<i32>(data + 0x24)?, rd::<i32>(data + 0x2c)?, rd::<i32>(data + 0x30)?);
     if !(1..=400).contains(&w) || !(1..=400).contains(&h) {
         return None;
     }
@@ -142,8 +142,8 @@ pub fn read(grid: bool) -> Option<Map> {
         signs.extend(sign(t).map(|what| (what, at)));
     }
     name(&mut events, &signs);
-    harvest(&mut USED.lock().unwrap_or_else(|e| e.into_inner()), data, player, &mut events);
-    Some(Map { id: data, w, h, ground, player, next, scripted: scripted(), events, shut })
+    harvest(&mut USED.lock().unwrap_or_else(|e| e.into_inner()), number, player, &mut events);
+    Some(Map { id: (data, number), w, h, ground, player, next, scripted: scripted(), events, shut })
 }
 
 /// The tile of the player (a MapCharacter) and the one to which a step is under way.
@@ -175,14 +175,14 @@ fn covered(corner: [f32; 2], size: [i32; 2]) -> impl Iterator<Item = (i32, i32)>
 /// Harvested points stay in the map's data. The player harvests by stepping on one, so those
 /// where the player was seen on this visit are left out: (map, tile).
 pub static USED: std::sync::Mutex<Used> = std::sync::Mutex::new(Vec::new());
-type Used = Vec<(u64, (i32, i32))>;
+type Used = Vec<(i32, (i32, i32))>;
 
-/// The visit is over: the next one may get its data at the same address.
+/// The visit is over: the next one has all points again.
 pub fn leave() {
     USED.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
-fn harvest(used: &mut Used, map: u64, player: (i32, i32), events: &mut Vec<Event>) {
+fn harvest(used: &mut Used, map: i32, player: (i32, i32), events: &mut Vec<Event>) {
     if events.iter().any(|e| e.kind == "harvest" && e.at == player) && !used.contains(&(map, player)) {
         used.push((map, player));
     }
@@ -444,7 +444,7 @@ mod tests {
             _ => Ground::Flat,
         };
         let ground = rows.iter().flat_map(|r| r.chars().map(ground)).collect();
-        Map { id: 1, w: rows[0].len() as i32, h: rows.len() as i32, ground, player, next: None, scripted: false, events, shut: Vec::new() }
+        Map { id: (1, 1), w: rows[0].len() as i32, h: rows.len() as i32, ground, player, next: None, scripted: false, events, shut: Vec::new() }
     }
 
     #[test]
@@ -509,7 +509,7 @@ mod tests {
     #[test]
     fn a_harvested_point_is_gone_on_its_map() {
         let mut used = Vec::new();
-        let mut left = |id: u64, player| {
+        let mut left = |id: i32, player| {
             let mut m = map(&["....."], player, vec![("harvest", 1, 0, false), ("harvest", 4, 0, false)]);
             harvest(&mut used, id, player, &mut m.events);
             m.events.iter().map(|e| e.at.0).collect::<Vec<_>>()

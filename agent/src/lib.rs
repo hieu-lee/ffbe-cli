@@ -589,8 +589,9 @@ fn with_finger<T>(finger: &mut Option<host::Finger>, f: impl FnOnce(&host::Finge
 /// Walk by one drag of the virtual pad, held from start to end. `way` tells which tile comes after
 /// a tile. The game reads the stick when a step ends, so while one is under way the stick already
 /// points from its end to the tile after that. The pad is let go when `way` returns None, a scene
-/// starts, the map is left, or the player stands still (a wall). Returns the last tile before that.
-fn steer(finger: &mut Option<host::Finger>, mut way: impl FnMut((i32, i32)) -> Option<(i32, i32)>) -> Result<(i32, i32), String> {
+/// starts, the map is left, the player is carried off on it (a ride, a door to another part of it),
+/// or stands still (a wall).
+fn steer(finger: &mut Option<host::Finger>, mut way: impl FnMut((i32, i32)) -> Option<(i32, i32)>) -> Result<(), String> {
     let start = map::read(false).ok_or("no map")?;
     let [fw, fh] = frame_size().ok_or("no screen")?;
     let mid = (fw / 2.0, fh / 2.0);
@@ -601,7 +602,10 @@ fn steer(finger: &mut Option<host::Finger>, mut way: impl FnMut((i32, i32)) -> O
             if (m.player, m.next) != last {
                 (last, since) = ((m.player, m.next), Span::new());
             }
-            let at = Some(m.next.unwrap_or(m.player)).filter(|at| !far(*at, tile))?;
+            let at = m.next.unwrap_or(m.player);
+            if (at.0 - tile.0).abs().max((at.1 - tile.1).abs()) > 4 {
+                return None;
+            }
             tile = at;
             let to = way(at).filter(|_| !since.over(Duration::from_millis(700), 20))?;
             Some((mid.0 + (to.0 - at.0) as f32 * 150.0, mid.1 + (to.1 - at.1) as f32 * 150.0))
@@ -612,13 +616,7 @@ fn steer(finger: &mut Option<host::Finger>, mut way: impl FnMut((i32, i32)) -> O
     while map::read(false).is_some_and(|m| m.next.is_some()) && !end.over(Duration::from_secs(1), 15) {
         std::thread::sleep(Duration::from_millis(16));
     }
-    Ok(tile)
-}
-
-/// Whether the player cannot have walked from one tile to the other between two looks: there was a
-/// door. The id of the map does not tell for sure.
-fn far(a: (i32, i32), b: (i32, i32)) -> bool {
-    (a.0 - b.0).abs().max((a.1 - b.1).abs()) > 4
+    Ok(())
 }
 
 /// Walk `n` tiles in direction `d` (u/d/l/r), less when a wall or a scene stops the player.
@@ -635,7 +633,6 @@ fn walk(finger: &mut Option<host::Finger>, d: char, n: i32) -> Result<(), String
         let done = (at.0 - start.0) * dx + (at.1 - start.1) * dy;
         (done < n && t0.elapsed() < Duration::from_secs(30)).then_some((at.0 + dx, at.1 + dy))
     })
-    .map(|_| ())
 }
 
 /// Drag the biggest list (else the map under the middle of the screen) until point `to`, which
@@ -700,8 +697,8 @@ fn go(finger: &mut Option<host::Finger>, to: (i32, i32)) -> String {
     let t0 = Instant::now();
     let keep = |to| *WALK.lock().unwrap_or_else(|e| e.into_inner()) = to;
     keep(Some(to));
-    // Tiles where the player got no further, and those that no try led into.
-    let (mut stood, mut walls) = (None, Vec::new());
+    // How many tries began on a tile, and the tiles taken for walls since.
+    let (mut begun, mut walls) = (HashMap::new(), Vec::new());
     loop {
         let Some(mut m) = map::read(true) else { return String::new() };
         let at = m.player;
@@ -740,11 +737,23 @@ fn go(finger: &mut Option<host::Finger>, to: (i32, i32)) -> String {
             }
             return String::new();
         }
+        // The first step after a scene can come to nothing. After two tries from here there is a wall
+        // that the map does not show, or something that carries the player back (an escalator).
+        let tries = begun.entry(at).or_insert(0);
+        if *tries == 2 {
+            *tries = 1; // the new way from here gets a try too
+            walls.push(path[0]);
+            continue;
+        }
+        *tries += 1;
         if t0.elapsed() > LONGEST {
             return format!("!still on the way at {},{}: go on with the same go\n", at.0, at.1);
         }
         let mut route = map::Route::new(at, path);
+        // The tile itself can carry the player on: a ride, or a door to the same map.
+        let mut arrived = false;
         let r = steer(finger, |at| {
+            arrived |= at == to;
             if at == route.end() || t0.elapsed() > LONGEST {
                 return None;
             }
@@ -781,19 +790,13 @@ fn go(finger: &mut Option<host::Finger>, to: (i32, i32)) -> String {
             None => return String::new(),
             Some(_) if !class(scene()).ends_with("8MapScene") => return String::new(), // a fight, or a page that opens by itself
             // A talk also ends the walk, and so does an exit. Bumping into a chest or door opens it.
-            Some(n) if n.scripted || dialog(&snapshot(View::Screen)) || n.id != m.id || r.as_ref().is_ok_and(|last| far(n.player, *last)) || met && !n.chest(to) || n.player == at && next_to(&n) => {
+            Some(n) if n.scripted || dialog(&snapshot(View::Screen)) || n.id != m.id || arrived || met && !n.chest(to) || n.player == at && next_to(&n) => {
                 keep(None);
                 return String::new();
             }
-            Some(n) => {
+            Some(_) => {
                 if let Err(e) = r {
                     return format!("!{e}\n");
-                }
-                // The first step after a scene can come to nothing: only the second time there
-                // is a wall that the map does not show.
-                if n.player == at {
-                    walls.extend(route.after(at).filter(|_| stood == Some(at)));
-                    stood = Some(at);
                 }
             }
         }
