@@ -427,8 +427,14 @@ one by one. The story must have reached that town. In the order of the story:
    attacks. Use the weakness, resist its element, and never attack with its own element.
 2. Bring a healer. Defend on the turn before its big attack.
 3. The esper joins after the win. Put it on a unit, and evoke it when an objective asks for it.
-4. Esper page (`ffbe to espers`): cryst raise its level, points open its board. First the stats of
-   the unit that wears it, then killers.
+4. Esper page (`ffbe to espers`): stones raise its level, points (CP) open its board. First the stats
+   of the unit that wears it, then killers; `ffbe i esper NAME /board` tells the way to them.
+   - `sumpowerup`, then `ffbe t "Red Supercite"` turns the stones to that one and opens the choice of
+     the number (`ffbe num N`); `powerup` uses them. An ore gives CP instead of EXP.
+   - A stone counts 1.5 times for the espers of its color: the screen says `EXP x1.5` on it, and
+     `ffbe i Red Supercite` names them.
+   - Each level takes its EXP anew, so the last levels of a rank cost by far the most; `ffbe i esper
+     NAME` has the sums. What goes beyond the highest level is lost: end a rank with small stones.
 5. Its trials (`Trial of ..`) raise its rank. They are much harder than the story fight.
 
 ## 10. Plan like a player

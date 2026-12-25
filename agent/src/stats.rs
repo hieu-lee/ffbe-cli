@@ -2,6 +2,7 @@
 //! shipped libgame.so (`BattleUnitPassive`, `BattleUnit::getTotal*`, `RateUpLimitUtil`).
 
 use crate::host::package_dir;
+use crate::esper::{board_bit, board_mask};
 use crate::data::{card_ids, deck, wear, field, members, part, Db, BAD, ELEM, EQUIP, TRIBE};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -709,8 +710,7 @@ impl<'a> World<'a> {
                 ail: array(&col(&l, "D9Nb7jgd")),
                 ..Default::default()
             };
-            // An empty board string means "all open" to the server.
-            let board = Some(raw(b, "board")).filter(|b| !b.is_empty()).unwrap_or("7ffffffffffffff8");
+            let board = board_mask(b);
             for p in db.mst("BEAST_BOARD_PIECE", "Iwfx42Wo").all(id).iter().filter(|l| board_bit(board, int(&col(l, "xFsTMd83")))) {
                 let v = int(&col(p, "Hxy8VP56"));
                 match int(&col(p, "5oQ2TBpX")) as usize {
@@ -867,11 +867,6 @@ impl<'a> World<'a> {
         g.resize(8 + x.materia, None);
         g
     }
-}
-
-/// Bit `n` of the esper board mask: hex digits, most significant bit first.
-fn board_bit(mask: &str, n: i32) -> bool {
-    usize::try_from(n).is_ok_and(|n| mask.as_bytes().get(n / 4).and_then(|c| (*c as char).to_digit(16)).is_some_and(|d| d >> (3 - n % 4) & 1 == 1))
 }
 
 /// Leader skill % by stat. Effect i applies to units of category list i ("a:b&c" = a, or b

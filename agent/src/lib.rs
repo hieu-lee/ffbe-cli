@@ -5,6 +5,7 @@
 
 mod chain;
 mod data;
+mod esper;
 mod fx;
 mod map;
 mod monster;
@@ -212,7 +213,7 @@ fn classify(n: &str) -> (Kind, String) {
     if let Some(mark) = n.strip_prefix("checkbox_").or(n.strip_prefix("common_radiobutton_")) {
         return (Kind::Cap, if mark.starts_with("on") { "(on)" } else { "(off)" }.into());
     }
-    const WORDS: [(&str, &str); 27] = [("minimum_arrow_r", ">"), ("middlebutton_label_cancellation", "cancel"), ("minibutton_label_cancellation", "cancel"), ("minibutton_label_preemption", "include all"), ("moogleking_icon1", "exchange"), ("mypage_expedition3", "expedition (locked)"), ("mypage_colosseum3", "arena (locked)"), ("lack_limit", "(LB gauge low)"), ("lack_mp", "(MP low)"), ("lack_summon", "(can't evoke)"), ("unit_charastand_common_small", "empty slot"), ("summon_nothing", "no esper"), ("quest_new", "NEW"), ("middlebutton_label_on", "ON"), ("middlebutton_label_off", "OFF"), ("minibutton_label_on", "ON"), ("minibutton_label_off", "OFF"), ("home_VC_default", "vision card"), ("mypage_icon_pq1", "panel quests"), ("mypage_icon_emblempass1", "adventurer rewards"), ("rule_icon1", "how to play"), ("unit_magic_-", "-"), ("quest_stamina", "energy"), ("quest_wave", "battles"), ("quest_level", "difficulty"), ("text_mp", "mp"), ("unit_lvup_info", "next")];
+    const WORDS: [(&str, &str); 28] = [("summon_label_lv_big", "lv"), ("minimum_arrow_r", ">"), ("middlebutton_label_cancellation", "cancel"), ("minibutton_label_cancellation", "cancel"), ("minibutton_label_preemption", "include all"), ("moogleking_icon1", "exchange"), ("mypage_expedition3", "expedition (locked)"), ("mypage_colosseum3", "arena (locked)"), ("lack_limit", "(LB gauge low)"), ("lack_mp", "(MP low)"), ("lack_summon", "(can't evoke)"), ("unit_charastand_common_small", "empty slot"), ("summon_nothing", "no esper"), ("quest_new", "NEW"), ("middlebutton_label_on", "ON"), ("middlebutton_label_off", "OFF"), ("minibutton_label_on", "ON"), ("minibutton_label_off", "OFF"), ("home_VC_default", "vision card"), ("mypage_icon_pq1", "panel quests"), ("mypage_icon_emblempass1", "adventurer rewards"), ("rule_icon1", "how to play"), ("unit_magic_-", "-"), ("quest_stamina", "energy"), ("quest_wave", "battles"), ("quest_level", "difficulty"), ("text_mp", "mp"), ("unit_lvup_info", "next")];
     // The equipment types a unit can use read as one row of words.
     if let Some(t) = n.strip_prefix("equip_category_") {
         return (Kind::Text, t.into());
@@ -1210,6 +1211,9 @@ fn snapshot(view: View) -> String {
     route::caption(&mut cx.out);
     show_sliders(&mut cx.out);
     count_things(&mut cx.out);
+    if scene.contains("Beast") {
+        espers(&mut cx.out);
+    }
     if scene.contains("Battle") {
         // A big foe reaches over the edge: tap it on its visible part.
         let screen = [0.0, 0.0, cx.fw, cx.fh];
@@ -1254,6 +1258,59 @@ fn count_things(els: &mut Vec<El>) {
         Kind::Cap => !parts.iter().any(|(r, s)| *s == e.s && area(r) < 0.9 * area(&e.r) && contains(&e.r, center(r))),
         _ => true,
     });
+}
+
+/// The screens of an esper: its CP and level, the stones that suit it, and the places on its board.
+fn espers(els: &mut Vec<El>) {
+    let named = |els: &[El], n: &str| els.iter().filter(|e| e.s == n).map(|e| e.r).collect::<Vec<_>>();
+    let number = |e: &El| e.k == Kind::Text && !e.s.is_empty() && e.s.chars().all(|c| c.is_ascii_digit());
+    for plate in named(els, "summon_cp") {
+        els.iter_mut().filter(|e| number(e) && contains(&plate, center(&e.r))).for_each(|e| e.s += " CP");
+    }
+    // "19/" and a smaller, lower "30".
+    for i in 0..els.len() {
+        let r = els[i].r;
+        if els[i].k != Kind::Text || !els[i].s.ends_with('/') {
+            continue;
+        }
+        if let Some(j) = els.iter().position(|e| number(e) && (-4.0..12.0).contains(&(e.r[0] - r[2])) && (r[1]..r[3]).contains(&center(&e.r).1)) {
+            els[i].s = format!("{}{}", els[i].s, els[j].s);
+            els[j].s.clear();
+        }
+    }
+    // The middle stone has its name written below, which is what will be printed: "Magicite" "X9".
+    let stones: Vec<([f32; 4], String)> = els.iter().filter(|e| e.k == Kind::Cap && e.s.contains(" X")).map(|e| (e.r, e.s.clone())).collect();
+    for e in els.iter_mut().filter(|e| e.k == Kind::Text) {
+        if let Some((_, full)) = stones.iter().find(|(r, s)| contains(r, center(&e.r)) && s.split(" X").next() == Some(&e.s)) {
+            e.s.clone_from(full);
+        }
+    }
+    // The badge "+1.5" on the upper edge of a stone that suits the esper; "_sp" for one that gives CP.
+    let badges = [("summon_favorite", "EXP"), ("summon_favorite_sp", "CP")].map(|(n, what)| named(els, n).into_iter().map(move |r| (r, what)));
+    for (badge, what) in badges.into_iter().flatten() {
+        let below = (center(&badge).0, badge[3] + 5.0);
+        let Some(stone) = els.iter().position(|e| e.k == Kind::Cap && contains(&e.r, below)) else { continue };
+        let Some(rate) = els.iter().position(|e| e.k == Kind::Text && e.s.starts_with('+') && contains(&badge, center(&e.r))) else { continue };
+        let name = els.iter().position(|e| e.k == Kind::Text && e.s == els[stone].s && contains(&els[stone].r, center(&e.r))).unwrap_or(stone);
+        els[name].s = format!("{} {what} x{}", els[name].s, &els[rate].s[1..]);
+        els[rate].s.clear();
+    }
+    // The board: hexagons around the esper, named by column and row as in `i esper NAME /board`.
+    if let Some(middle) = named(els, "summon_frame").first().map(center) {
+        let grid: Vec<([f32; 4], bool)> = els.iter().filter(|e| e.s.starts_with("sumboard_gridbg")).map(|e| (e.r, e.s.contains("learned"))).collect();
+        for (r, taken) in grid {
+            let (c, w) = (center(&r), r[2] - r[0]);
+            let y = ((c.1 - middle.1) / (0.7 * w)).round();
+            let x = ((c.0 - middle.0) / (0.8 * w) + y / 2.0).round();
+            let on = |e: &El| e.k == Kind::Text && (center(&e.r).0 - c.0).abs() < 0.3 * w && (center(&e.r).1 - c.1).abs() < 0.35 * w;
+            let cost = els.iter_mut().find(|e| on(e) && number(e)).map(|e| std::mem::take(&mut e.s));
+            let note = if taken { " +taken".into() } else { cost.map_or(String::new(), |c| format!(" {c}CP")) };
+            if let Some(e) = els.iter_mut().find(|e| on(e) && !e.s.is_empty()) {
+                e.s = format!("({},{}) {}{note}", x as i32, y as i32, e.s);
+            }
+        }
+    }
+    els.retain(|e| !(e.s.is_empty() && e.k == Kind::Text) && !["summon_favorite", "summon_bait_arrow", "sumboard_"].iter().any(|n| e.s.starts_with(n)));
 }
 
 fn center(r: &[f32; 4]) -> (f32, f32) {
@@ -1827,6 +1884,15 @@ fn gesture(finger: &mut Option<host::Finger>, from: (f32, f32), to: (f32, f32), 
 #[derive(Debug, PartialEq)]
 struct Slider { at: (f32, f32), less: (f32, f32), more: (f32, f32), now: Option<u32>, max: Option<u32> }
 
+impl Slider {
+    /// Where to take hold of the handle: at the ends of the bar its middle lies on the edge of
+    /// the area that takes touches.
+    fn grip(&self) -> (f32, f32) {
+        let edge = 0.12 * (self.more.0 - self.less.0);
+        (self.at.0.clamp(self.less.0 + edge, self.more.0 - edge), self.at.1)
+    }
+}
+
 /// The slider among the elements of a screen, unless a window lies over it.
 fn slider(els: &[El]) -> Option<Slider> {
     let handle = els.iter().position(|e| e.s == "num_slider_handle")?;
@@ -1904,11 +1970,17 @@ impl Search {
 
 /// Set the number slider of the screen to `goal`; `None` = its far end (which may mean "no limit").
 fn set_number(finger: &mut Option<host::Finger>, goal: Option<u32>) -> String {
-    let read = || elements(View::Screen).ok().and_then(|(_, cx)| slider(&cx.out));
+    // The arrows are missing for a moment now and then.
+    let read = || (0..5).find_map(|n| {
+        if n > 0 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        elements(View::Screen).ok().and_then(|(_, cx)| slider(&cx.out))
+    });
     let Some(first) = read() else { return "!no number slider on this screen\n".into() };
     const LOCKED: &str = "!the slider does not move; is its option turned on?\n";
     let Some(goal) = goal else {
-        let r = gesture(finger, first.at, (first.more.0, first.at.1), 500);
+        let r = gesture(finger, first.grip(), (first.more.0, first.at.1), 500);
         stable(250, 2000, 400);
         let at_end = read().is_some_and(|s| s.now >= s.max || s.now.is_none());
         return if r.is_empty() && !at_end { LOCKED.into() } else { r };
@@ -1934,7 +2006,7 @@ fn set_number(finger: &mut Option<host::Finger>, goal: Option<u32>) -> String {
         let (r, settle) = match search.next(s.at.0, now, goal) {
             Nudge::More => (gesture(finger, s.more, s.more, 60), 100),
             Nudge::Less => (gesture(finger, s.less, s.less, 60), 100),
-            Nudge::Drag(x) => (gesture(finger, s.at, (x, s.at.1), 500), 250),
+            Nudge::Drag(x) => (gesture(finger, s.grip(), (x, s.at.1), 500), 250),
         };
         if r.starts_with('!') {
             return r;
@@ -2380,6 +2452,41 @@ mod tests {
     }
 
     #[test]
+    fn the_screens_of_an_esper_say_what_suits_it_and_name_the_board() {
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let labels = |mut els: Vec<El>| {
+            espers(&mut els);
+            els.into_iter().map(|e| e.s).collect::<Vec<_>>()
+        };
+        // The stones as `count_things` leaves them: at the side with their number, in the middle with the name below.
+        assert_eq!(labels(vec![
+            el(Kind::Img, [573.0, 261.0, 900.0, 340.0], "summon_cp"),
+            el(Kind::Text, [815.0, 279.0, 869.0, 313.0], "32"),
+            el(Kind::Text, [217.0, 1185.0, 302.0, 1219.0], "19/"),
+            el(Kind::Text, [307.0, 1199.0, 340.0, 1219.0], "30"),
+            el(Kind::Cap, [371.0, 1331.0, 528.0, 1489.0], "Red Esper Ore X0"),
+            el(Kind::Cap, [586.0, 1355.0, 696.0, 1465.0], "Blue Magicite X2"),
+            el(Kind::Cap, [701.0, 1355.0, 811.0, 1465.0], "Red Magicite X0"),
+            el(Kind::Text, [404.0, 1468.0, 495.0, 1486.0], "Red Esper Ore"),
+            el(Kind::Img, [365.0, 1313.0, 534.0, 1349.0], "summon_favorite_sp"),
+            el(Kind::Text, [450.0, 1321.0, 509.0, 1341.0], "+1.5"),
+            el(Kind::Img, [697.0, 1342.0, 815.0, 1368.0], "summon_favorite"),
+            el(Kind::Text, [756.0, 1349.0, 797.0, 1363.0], "+1.5"),
+        ]), ["summon_cp", "32 CP", "19/30", "Red Esper Ore X0", "Blue Magicite X2", "Red Magicite X0 EXP x1.5", "Red Esper Ore X0 CP x1.5"]);
+        assert_eq!(labels(vec![
+            el(Kind::Pic, [489.0, 797.0, 590.0, 898.0], "sumboard_arrow_r"),
+            el(Kind::Img, [392.0, 790.0, 507.0, 905.0], "summon_frame"),
+            el(Kind::Img, [250.0, 577.0, 475.0, 802.0], "sumboard_gridbg_attack_learned"),
+            el(Kind::Img, [430.0, 577.0, 655.0, 802.0], "sumboard_gridbg_deffence"),
+            el(Kind::Img, [331.0, 1050.0, 556.0, 1275.0], "sumboard_gridbg_magic"),
+            el(Kind::Text, [330.0, 654.0, 395.0, 675.0], "ATK+30"),
+            el(Kind::Text, [511.0, 654.0, 574.0, 675.0], "DEF+20"),
+            el(Kind::Text, [530.0, 700.0, 555.0, 720.0], "5"),
+            el(Kind::Text, [410.0, 1126.0, 480.0, 1148.0], "MAG+15"),
+        ]), ["summon_frame", "(-1,-1) ATK+30 +taken", "(0,-1) DEF+20 5CP", "(1,2) MAG+15"]);
+    }
+
+    #[test]
     fn a_number_slider_is_read_and_searched() {
         let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
         let mut els = vec![
@@ -2395,6 +2502,7 @@ mod tests {
         assert_eq!(slider(&els), None, "arrows without a handle belong to something else");
         els.push(el(Kind::Img, [130.0, 1031.0, 218.0, 1144.0], "num_slider_handle"));
         let s = Slider { at: (174.0, 1087.5), less: (116.5, 1086.0), more: (774.5, 1086.0), now: Some(7), max: Some(100) };
+        assert_eq!(s.grip().0.round(), 195.0, "the middle of the handle is not touched at the end of the bar");
         assert_eq!(slider(&els), Some(s));
         els.push(el(Kind::Cover, [0.0, 500.0, 900.0, 1200.0], ""));
         assert_eq!(slider(&els), None, "a window over it");

@@ -37,7 +37,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               other commands may follow; quote a name that holds a command word (map)
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
               as 'id kind name'; /TEXT = only lines with that text (/from, /chain, /drop;
-              /ai = the rules a monster follows, /hp9000 = its version with that HP)
+              /ai = the rules a monster follows, /hp9000 = its version with that HP;
+              /board = the way to the killers on an esper's board, /board atk+ = to other nodes)
               KIND = unit gear materia card esper item key magic abi lb recipe quest shop
               banner event monster; takes the rest of the line, like own
  own [KIND] [NAME]   what the save owns, with counts (worn = in the active party; each party
@@ -284,6 +285,49 @@ fn only(items: &Items, label: &str) -> Option<(f32, f32)> {
     same.first().filter(|a| same.get(1).is_none_or(|b| a.0 < b.0)).map(|(_, i)| (i.1, i.2))
 }
 
+/// The stones for an esper, of which only the middle one can be tapped, between two arrows.
+#[derive(Debug, PartialEq)]
+struct Ring { middle: (f32, f32), name: String, left: Vec<String>, arrows: [(f32, f32); 2] }
+
+/// What to do with the ring to find a stone.
+#[derive(Debug, PartialEq)]
+enum Turn { There, Around, Arrow(usize) }
+
+/// `seen`: the stone that was in the middle first, and whether another one was since then.
+fn turn(r: &Ring, t: &str, seen: &mut Option<(String, bool)>) -> Turn {
+    let is = |n: &str| n.eq_ignore_ascii_case(t);
+    let (first, moved) = seen.get_or_insert_with(|| (r.name.clone(), false));
+    let start = *first == r.name;
+    if is(&r.name) {
+        Turn::There
+    } else if start && *moved {
+        Turn::Around
+    } else {
+        *moved |= !start;
+        // The arrow on the left brings the next stone from the right.
+        Turn::Arrow(usize::from(r.left.iter().any(|n| is(n))))
+    }
+}
+
+/// Name of a stone without its number: "Red Magicite X0 EXP x1.5".
+fn stone(label: &str) -> &str {
+    label.split(" X").next().unwrap_or(label)
+}
+
+/// How the screen with the ring of stones begins.
+const STONES: &str = "BeastMixScene ";
+
+fn ring(screen: &str) -> Option<Ring> {
+    let items = parse_screen(screen);
+    let arrow = |n: &str| items.iter().find(|i| i.3 == n).map(|i| (i.1, i.2)).filter(|_| screen.starts_with(STONES));
+    let arrows = [arrow("arrow_large_l")?, arrow("arrow_large_r")?];
+    let half = (arrows[0].0 + arrows[1].0) / 2.0;
+    // The middle one may be listed by its name, which stands lower.
+    let row: Vec<_> = items.iter().filter(|i| i.1 > arrows[0].0 && i.1 < arrows[1].0 && (-40.0..90.0).contains(&(i.2 - arrows[0].1))).collect();
+    let middle = row.iter().find(|i| (i.1 - half).abs() < 40.0)?;
+    Some(Ring { middle: (middle.1, arrows[0].1), name: stone(&middle.3).into(), left: row.iter().filter(|i| i.1 < middle.1).map(|i| stone(&i.3).into()).collect(), arrows })
+}
+
 /// Whether a page of the results of a quest, a lost battle, or a fight on a map is open.
 fn results(screen: &str) -> bool {
     ["Result", "WaveResult", "MissionResult", "RaidResult", "BattleGameOver"].iter().any(|s| screen.starts_with(s)) || fight_over(screen)
@@ -472,6 +516,9 @@ impl Session {
             return self.printed.iter().find(|i| i.0 == id).map(|i| (i.1, i.2)).unwrap_or_else(|| die(&format!("no id {id} on last screen")));
         }
         self.refresh();
+        if let Some(p) = self.turn_to(t) {
+            return p;
+        }
         // Not there yet? Let the screen settle and retry a few times, and wait longer while it
         // is still loading (it shows only pictures or nothing). A list goes on out of sight.
         let mut tries = 0;
@@ -503,6 +550,31 @@ impl Session {
         self.scroll(&format!("pan {} {}", q.0, q.1));
         self.printed.clear(); // ids of later steps would tap what was there before
         only(&parse_screen(&self.screen), &label).unwrap_or_else(|| die(&format!("'{label}' was cut off, the list has moved to it: choose again")))
+    }
+    /// Turn the stones for an esper until the one of this whole name can be tapped.
+    fn turn_to(&mut self, t: &str) -> Option<(f32, f32)> {
+        let t = stone(t);
+        // Not for another button of the page.
+        if !self.screen.starts_with(STONES) || !["ore", "shard", "cite"].iter().any(|w| t.to_lowercase().ends_with(w)) {
+            return None;
+        }
+        let mut seen = None;
+        for _ in 0..80 {
+            let Some(r) = ring(&self.screen) else {
+                // Without arrows it is turning.
+                let out = self.dev.agent("d 300 1500");
+                self.accept(out);
+                continue;
+            };
+            let (x, y) = match turn(&r, t, &mut seen) {
+                Turn::There => return Some(r.middle),
+                Turn::Around => break,
+                Turn::Arrow(i) => r.arrows[i],
+            };
+            self.push(Step::Agent(format!("t {x} {y}")));
+            self.flush();
+        }
+        None
     }
     /// Scroll to an item that the game has drawn outside the screen (a stage on a map, a list
     /// row) and return its point once it is on screen.
@@ -821,6 +893,41 @@ mod tests {
         assert_eq!(words("earth|shrine|t|Next"), ("earth shrine".into(), 2));
         assert_eq!(words("the|road|to|terra"), ("the road to terra".into(), 0));
         assert_eq!(words("quest Route S;x|s"), ("quest Route S x".into(), 1));
+    }
+
+    #[test]
+    fn the_stones_of_an_esper_stand_between_two_arrows() {
+        let s = "BeastMixScene 900 1600\n0 90 270 return\n1 32 1410 arrow_large_l\n2 143 1410 Orange Esper Ore X0\n3 258 1410 Violet Esper Ore X0\n4 450 1477 White Magicite X3 EXP x1.5\n5 756 1410 Red Magicite X0 EXP x1.5\n6 867 1410 arrow_large_r\n";
+        let left = vec!["Orange Esper Ore".to_string(), "Violet Esper Ore".to_string()];
+        assert_eq!(ring(s), Some(Ring { middle: (450.0, 1410.0), name: "White Magicite".into(), left, arrows: [(32.0, 1410.0), (867.0, 1410.0)] }));
+        assert_eq!(ring(&s.replace("BeastMixScene", "BeastMixScrlScene")), None, "the page of the number has arrows of its own");
+        assert_eq!(stone("Violet Esper Ore X0 CP x1.5"), "Violet Esper Ore");
+        assert_eq!(ring(&s.replace("6 867 1410 arrow_large_r\n", "")), None);
+    }
+
+    #[test]
+    fn the_ring_turns_to_a_stone_or_once_around() {
+        let names = ["Magicite Shard", "Magicite", "Red Magicite", "Blue Magicite", "Green Magicite", "White Magicite"];
+        // The taps that do nothing; how many it takes to an end, and which end.
+        let find = |t: &str, from: usize, dead: &[usize]| {
+            let (mut at, mut seen) = (from, None);
+            for taps in 0..20 {
+                let name = |i: usize| names[i % names.len()].to_string();
+                let r = Ring { middle: (0.0, 0.0), name: name(at), left: vec![name(at + 4), name(at + 5)], arrows: [(0.0, 0.0); 2] };
+                match turn(&r, t, &mut seen) {
+                    Turn::Arrow(_) if dead.contains(&taps) => {}
+                    Turn::Arrow(0) => at = (at + 1) % names.len(),
+                    Turn::Arrow(_) => at = (at + 5) % names.len(),
+                    end => return Some((taps, end)),
+                }
+            }
+            None
+        };
+        assert_eq!(find("magicite", 1, &[]), Some((0, Turn::There)));
+        assert_eq!(find("Blue Magicite", 0, &[]), Some((3, Turn::There)));
+        assert_eq!(find("White Magicite", 0, &[]), Some((1, Turn::There)), "on the left it is nearer");
+        assert_eq!(find("Blue Magicite", 0, &[0, 2]), Some((5, Turn::There)), "taps that did nothing");
+        assert_eq!(find("Pink Magicite", 0, &[]), Some((6, Turn::Around)));
     }
 
     #[test]

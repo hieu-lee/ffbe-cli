@@ -51,7 +51,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               other commands may follow; quote a name that holds a command word (map)
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
               as 'id kind name'; /TEXT = only lines with that text (/from, /chain, /drop;
-              /ai = the rules a monster follows, /hp9000 = its version with that HP)
+              /ai = the rules a monster follows, /hp9000 = its version with that HP;
+              /board = the way to the killers on an esper's board, /board atk+ = to other nodes)
               KIND = unit gear materia card esper item key magic abi lb recipe quest shop
               banner event monster; takes the rest of the line, like own
  own [KIND] [NAME]   what the save owns, with counts (worn = in the active party; each party
@@ -198,6 +199,12 @@ ellesperis`, `ffbe i life orb /drop`.
 - `fought in` names the quests with a monster, the story first. For an esper it names only the
   story quests, where it is won, and its trials (`ffbe i esper golem /fought`), or others if the
   story has none. `ffbe to QUEST` goes there.
+- An esper also says what its levels cost and give for each star rank, and which stones count 1.5
+  times for it; a stone says its EXP or CP and for which espers it counts more.
+- `ffbe i esper odin /board` reads the save: the CP left, the nodes taken, and the cheapest way to
+  each killer that is left; each way starts from any node taken by then, those of the ways above it too. `/board atk+` goes
+  to all nodes with that text instead. `(1,-2)` is the place of a node; the board on the screen
+  names its nodes in the same way, so that `ffbe t "(1,-2)"` taps it.
 - Drops need slow tables: they show with `/drop`, or when nothing else gives the item. A
   banner that has a unit in its pool but does not feature it is not listed.
 - `x9` before a mission line counts equal missions. Long lists end with `+N more`; with a

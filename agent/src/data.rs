@@ -3,6 +3,7 @@
 
 use crate::host::package_dir;
 use crate::fx::{names, percents, skill, strip};
+use crate::esper::{self, Gives};
 use crate::{monster, summon};
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -45,6 +46,9 @@ enum F {
     Skills(&'static str, &'static str),
     /// Neo Vision shift: the other form and the turn limits.
     Shift,
+    /// EXP and CP of an esper's levels. Csv of "esper:percent" that a stone gives.
+    Levels,
+    Espers(&'static str, &'static str),
     /// Esper board node; shop product; exchange offer as "prize price".
     Node,
     Product,
@@ -158,10 +162,14 @@ const KINDS: &[Kind] = &[
             N("hp{}", "em5hx4FX", 1), N("mp{}", "L0MX7edB", 1), N("atk{}", "o7Ynu1XP", 1), N("def{}", "6tyb58Kc", 1), N("mag{}", "Y9H6TWnv", 1), N("spr{}", "sa8Ewx3H", 1),
             ELEM_RES, BAD_RES, Skills("", "76LymtEu"),
         ]),
+        rows("BEAST_STATUS", "Iwfx42Wo", "Iwfx42Wo", "", &[V("{}*", "9fW0TePj"), Levels]),
+        list("EXP and CP x1.5 from {}", "ITEM_EXT_BEAST", "tL6G9egd", "Mnm4UZT9", "{}:150", &[Ref("{}", "item", "tL6G9egd")]),
         rows("BEAST_BOARD_PIECE", "wY0Wj9Bt", "Iwfx42Wo", "", &[Node]),
     ] },
     Kind { tag: "item", num: "20", name: ("ITEM_NAME", "MST_ITEM_NAME_"), mst: ("ITEM", "tL6G9egd"), fields: &[
-        Text("{}", "tL6G9egd", "ITEM_EXPLAIN_SHORT", "MST_ITEM_SHORTDESCRIPTION_"), V("sells for {}", "bz6RS3pI"), MADE_BY, used_for("20:{}"),
+        Text("{}", "tL6G9egd", "ITEM_EXPLAIN_SHORT", "MST_ITEM_SHORTDESCRIPTION_"), V("sells for {}", "bz6RS3pI"),
+        rows("ITEM_EXT_BEAST", "tL6G9egd", "tL6G9egd", "", &[V("gives an esper {} EXP", "B6H34Mea"), V("gives an esper {} CP", "0A1BkNWb"), Espers("({})", "Mnm4UZT9")]),
+        MADE_BY, used_for("20:{}"),
         list("buys {}", "MEDAL_EXCHANGE", "S21FT3L8", "ak2dhKm3", "{}", &[Offer]), From,
     ] },
     Kind { tag: "key", num: "23", name: ("IMPORTANT_ITEM_NAME", "MST_IMPORTANT_ITEM_NAME_"), mst: ("IMPORTANT_ITEM", "2dfixko3"), fields: &[
@@ -693,6 +701,11 @@ impl Show<'_> {
                     }
                     continue;
                 }
+                Levels => ("{}", esper::levels(db, row)),
+                Espers(p, k) => {
+                    let of = |e: &str| e.split_once(':').map(|(id, pct)| format!("x{} for {}", pct.parse::<f32>().unwrap_or(0.0) / 100.0, db.name("esper", id)));
+                    (*p, get(k).split(',').filter_map(of).collect::<Vec<_>>().join(", "))
+                }
                 Shift => ("{}", self.shift(id, row)),
                 Offer => ("{}", self.offer(row, false)),
                 Product => ("{}", self.product(row)),
@@ -904,20 +917,19 @@ impl Show<'_> {
 
     fn node(&mut self, row: &str) {
         let get = |k: &str| field(row, k).unwrap_or_default();
-        let (ty, value) = (get("5oQ2TBpX").parse().unwrap_or(0usize), get("Hxy8VP56"));
         let label = format!("board {}* {}CP", get("9fW0TePj"), get("0A1BkNWb"));
-        match ty {
+        match esper::gives(row) {
             // Stat nodes of the same cost share a line.
-            10..=15 => {
-                let (label, stat) = (format!("{label} each: "), format!("{}+{value}", ["HP", "MP", "ATK", "DEF", "MAG", "SPR"][ty - 10]));
+            Gives::Stat(stat) => {
+                let label = format!("{label} each: ");
                 match self.lines.iter_mut().find(|l| l.starts_with(&label)) {
                     Some(l) => l.push_str(&format!(", {stat}")),
                     None => self.lines.push(label + &stat),
                 }
             }
-            20 | 21 => self.skill(&label, &value),
-            100..=107 => self.lines.push(format!("{label} {}+{value}% res", ELEM[ty - 100])),
-            _ => {}
+            Gives::Skill(id) => self.skill(&label, &id),
+            Gives::Res(res) => self.lines.push(format!("{label} {res}")),
+            Gives::Nothing => {}
         }
     }
 
@@ -1140,7 +1152,14 @@ fn info_in(root: &str, q: &str) -> String {
         show.lines = summon::event(&db, &best.id);
     }
     if k.tag == "esper" {
-        show.lines.extend(monster::esper(&db, &best.name).map(|f| f.clone() + &crate::route::hidden(&f)));
+        // "/board", "/board atk": the way over the board.
+        if let Some(goal) = show.filter.strip_prefix("board").map(|g| g.trim().to_string()) {
+            show.lines = esper::board(&db, &best.id, if goal.is_empty() { "killer" } else { &goal });
+            show.filter.clear();
+            show.refs.clear();
+        } else {
+            show.lines.extend(monster::esper(&db, &best.name).map(|f| f.clone() + &crate::route::hidden(&f)));
+        }
     }
     if k.tag == "monster" {
         let ids: Vec<String> = found.iter().filter(|m| m.kind.tag == k.tag && m.name == best.name).map(|m| m.id.clone()).collect();
@@ -1711,6 +1730,26 @@ pub mod tests {
         assert!(own_in(&g, "trust provoke").contains("!no unit"), "one that lowers it is no help");
         assert_eq!(own_in(&g, "trust evade"), format!("{moogles}!no unit of yours has such a reward\n"));
         assert!(own_in(&g, "trust").starts_with(&format!("{moogles}own trust TEXT")));
+    }
+
+    #[test]
+    fn a_stone_says_for_which_espers_it_counts_more() {
+        let g = game("stones");
+        g.write("data/static/text_decoded/F_TEXT_BEAST_NAME.ndjson", "{\"key\":\"MST_BEAST_NAME_2\",\"v\":[\"Ifrit\"]}\n{\"key\":\"MST_BEAST_NAME_14\",\"v\":[\"Phoenix\"]}\n");
+        let stone = |id: &str, exp: &str, cp: &str, more: &str| format!("{{\"tL6G9egd\":\"{id}\",\"B6H34Mea\":\"{exp}\",\"0A1BkNWb\":\"{cp}\",\"Mnm4UZT9\":\"{more}\"}}\n");
+        g.write("data/static/mst_decoded/F_ITEM_EXT_BEAST_MST.ndjson", &(stone("202000100", "24000", "0", "2:150,14:150") + &stone("20200010", "0", "2", "")));
+        assert!(info_in(&g, "life orb").contains("\ngives an esper 24000 EXP (x1.5 for Ifrit, x1.5 for Phoenix)\n"));
+        assert!(info_in(&g, "decoy").contains("\ngives an esper 2 CP\n"));
+        assert!(info_in(&g, "esper ifrit").contains("\nEXP and CP x1.5 from Life Orb\n"), "not those of 12 or 22");
+        // The board: a stat, and behind it Edge Mastery.
+        let node = |id: u32, at: &str, ty: u32, value: u32, next: &str| format!("{{\"wY0Wj9Bt\":\"{id}\",\"xFsTMd83\":\"{id}\",\"Iwfx42Wo\":\"2\",\"9fW0TePj\":\"1\",\"1XRtI2d9\":\"{at}\",\"5oQ2TBpX\":\"{ty}\",\"Hxy8VP56\":\"{value}\",\"0A1BkNWb\":\"5\",\"SVZ3fPh0\":\"{next}\"}}\n");
+        g.write("data/static/mst_decoded/F_BEAST_BOARD_PIECE_MST.ndjson", &(node(1, "0:0", 0, 0, "2") + &node(2, "0:1", 12, 30, "3") + &node(3, "0:2", 21, 11, "")));
+        assert_eq!(info_in(&g, "esper ifrit /Board LB Dmg"), "2 esper Ifrit\nnot owned\n10 CP, in all 10: (0,1) ATK+30 5CP, (0,2) Edge Mastery (LB dmg+50%) 5CP\n");
+        assert_eq!(info_in(&g, "esper ifrit /board"), "2 esper Ifrit\nnot owned\nno node with 'killer' is left\n");
+        // Twin Edge unlocks another skill, which is no part of the board.
+        g.write("data/static/mst_decoded/F_BEAST_BOARD_PIECE_MST.ndjson", &(node(1, "0:0", 0, 0, "2") + &node(2, "0:1", 21, 10, "")));
+        assert!(info_in(&g, "esper ifrit").contains("\n+ "), "the page of the esper has it");
+        assert!(!info_in(&g, "esper ifrit /board twin").contains("\n+ "));
     }
 
     #[test]
