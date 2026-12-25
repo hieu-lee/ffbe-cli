@@ -394,6 +394,8 @@ The last line of a map screen lists the places with their tiles. `ffbe go chest`
   command (some units attack as it starts) does not stop the walk. Save MP for the boss, heal
   between fights from the unit menu or with items.
 - `locked chest` needs a key; leave it when you have none.
+- No `harvest` listed on a map: it has none, all are taken, or the game has no materials for them.
+  When no map of an exploration lists one, its harvest objective cannot be met; do not search.
 - `!still on the way`: on a slow device a walk across a big map takes longer than 5 minutes. Send the
   same `go` again.
 - `!no path` or `!no way to 'chest'` although the screen lists one: something lies across the way

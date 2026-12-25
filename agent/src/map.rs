@@ -119,6 +119,11 @@ pub fn read(grid: bool) -> Option<Map> {
         if rd::<u8>(e + 0xf4) != Some(1) || (x == 0.0 && y == 0.0) {
             continue; // disabled, or not placed on the map
         }
+        // MapEventData::checkPage gives a harvest point its sparkle (MapEffectHarvest) only if the
+        // server sent items for it; without them stepping on it does nothing.
+        if t == 14 && p(e + 0x120) == 0 {
+            continue;
+        }
         // The tile is under the center of the collision box (offset from the sprite's
         // position; NPC sprites are drawn off their tile).
         let [ox, oy, cw, ch]: [i32; 4] = rd(e + 0xe0).unwrap_or([0, 0, TILE as i32, TILE as i32]);

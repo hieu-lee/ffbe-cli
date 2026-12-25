@@ -212,8 +212,8 @@ ellesperis`, `ffbe i life orb /drop`.
 Exploration (towns, dungeons): on a map screen the last line reads like
 `map 83x87 at 10,45: npc 14,41; item shop 33,7; obj 7,47`, which gives your tile, everything that
 the minimap names (shops, inn, chests, stairs, quests), and the nearest other events, unless they
-are already items (see below). A `locked chest` needs a key, a `harvest` point gives materials, and
-the `goal` ends the exploration. `ffbe map` draws the area as ASCII,
+are already items (see below). A `locked chest` needs a key, a `harvest` point gives materials
+(in many areas the game has none for them; such points are not listed), and the `goal` ends the exploration. `ffbe map` draws the area as ASCII,
 with `@` for you, `#` blocked, `.` walkable (also hidden paths), and a letter for each event (its first line explains
 them).
 Plan a route, then send it in one call: `ffbe mv u3 r5 d2`, or `ffbe go 5,22` or
