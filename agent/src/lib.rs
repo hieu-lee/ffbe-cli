@@ -948,27 +948,26 @@ type Foe = ([f32; 4], String, String);
 /// The living foes from the battle model (the screen names only the targeted one): tap
 /// rect in unscaled screen coordinates (x, y, w, h) and "Hornet B 98/130".
 fn foes() -> Vec<Foe> {
-    let units: Vec<(u64, String)> = party(0x318)
-        .into_iter()
-        .filter_map(|u| {
-            let id = rd::<i32>(u + 0x11e4)?;
-            Some((u, data::foe_name(id).unwrap_or_else(|| id.to_string())))
-        })
-        .collect();
-    let names = lettered(units.iter().map(|u| u.1.as_str()).collect());
-    let live = units.iter().zip(names).filter_map(|((u, _), name)| {
+    let foe = |u: u64| {
         let (hp, max) = (cipher(u + 0x6c0), cipher(u + 0x708));
-        (hp > 0 && max > 0).then(|| Some((rd(u + 0x428)?, format!("{name} {hp}/{max}"), ailments(*u)))).flatten()
-    });
-    live.collect()
+        // The game letters same-named foes when they appear, so its own name matches the target's label.
+        (hp > 0 && max > 0).then(|| Some((rd(u + 0x428)?, format!("{} {hp}/{max}", sstr(u + 0x1168).trim()), ailments(u)))).flatten()
+    };
+    party(0x318).into_iter().filter_map(foe).collect()
 }
 
-/// Like the game, same-named foes get letters in party order ("Microchu C"), so a name
-/// matches the target label shown on screen.
-fn lettered(names: Vec<&str>) -> Vec<String> {
-    let nth = |i: usize| names[..i].iter().filter(|n| **n == names[i]).count() as u8;
-    let twin = |i: usize| names.iter().filter(|n| **n == names[i]).count() > 1;
-    (0..names.len()).map(|i| if twin(i) { format!("{} {}", names[i], (b'A' + nth(i)) as char) } else { names[i].to_string() }).collect()
+/// The part of a foe's rect that no other foe's rect covers: where they overlap, a tap may take the
+/// other one. A foe that is covered all over keeps its rect.
+fn uncovered(foe: usize, rects: &[[f32; 4]]) -> [f32; 4] {
+    let others = rects.iter().enumerate().filter(|(i, _)| *i != foe);
+    others.fold(rects[foe], |r, (_, other)| {
+        let o = overlap(&r, other);
+        if o[0] >= o[2] || o[1] >= o[3] {
+            return r;
+        }
+        let beside = [[r[0], r[1], o[0], r[3]], [o[2], r[1], r[2], r[3]], [r[0], r[1], r[2], o[1]], [r[0], o[3], r[2], r[3]]];
+        beside.into_iter().max_by(|a, b| area(a).total_cmp(&area(b))).filter(|b| area(b) > 0.0).unwrap_or(r)
+    })
 }
 
 /// Battle screens: field sprites, numbers and the target's name and HP% give way to
@@ -1203,7 +1202,11 @@ fn snapshot(view: View) -> String {
     if scene.contains("Battle") {
         // A big foe reaches over the edge: tap it on its visible part.
         let screen = [0.0, 0.0, cx.fw, cx.fh];
-        let foes = foes().into_iter().map(|([x, y, w, h], s, bad)| (overlap(&[x, y, x + w, y + h].map(|v| v * cx.scale), &screen), s, bad)).collect();
+        let mut foes = foes();
+        let rects: Vec<[f32; 4]> = foes.iter().map(|([x, y, w, h], ..)| overlap(&[*x, *y, x + w, y + h].map(|v| v * cx.scale), &screen)).collect();
+        for (i, foe) in foes.iter_mut().enumerate() {
+            foe.0 = uncovered(i, &rects);
+        }
         let units: Vec<(i64, String)> = party(0x310).into_iter().map(|u| (cipher(u + 0x6c0), ailments(u))).collect();
         for (i, (hp, bad)) in units.iter().enumerate() {
             suffer(&mut cx.out, *hp, units[..i].iter().filter(|u| u.0 == *hp).count(), bad);
@@ -2082,8 +2085,16 @@ mod tests {
     }
 
     #[test]
-    fn same_named_foes_get_letters() {
-        assert_eq!(lettered(vec!["Microchu", "Ochu", "Microchu"]), ["Microchu A", "Ochu", "Microchu B"]);
+    fn foes_are_tapped_where_no_other_foe_lies() {
+        // A boss between two soldiers: the middle of the lower one lies on the boss.
+        let rects = [[10.0, 347.0, 329.0, 710.0], [323.0, 278.0, 476.0, 559.0], [233.0, 553.0, 386.0, 835.0]];
+        assert_eq!(uncovered(0, &rects), [10.0, 347.0, 233.0, 710.0]);
+        assert_eq!(uncovered(1, &rects), [329.0, 278.0, 476.0, 553.0]);
+        assert_eq!(uncovered(2, &rects), [233.0, 710.0, 386.0, 835.0]);
+        // In front of a boss that covers it: the boss still has a free side.
+        let rects = [[0.0, 300.0, 400.0, 700.0], [100.0, 400.0, 180.0, 500.0]];
+        assert_eq!(uncovered(1, &rects), rects[1]);
+        assert_eq!(uncovered(0, &rects), [180.0, 300.0, 400.0, 700.0]);
     }
 
     #[test]

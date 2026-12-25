@@ -1396,9 +1396,6 @@ fn owned(db: &Db, save: &str, only: Option<&str>, want: &str) -> String {
 /// Monster, unit and vision card names by id, cached after the first load.
 static NAMES: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
 
-/// Names of the monsters in the event battles, by id.
-static FOES: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
-
 /// Names of the things that item, gear, materia, esper and chain family icons show ("" = several things share
 /// the picture), and of exchange shops by their banners; by picture file, cached after the first load.
 static ICONS: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
@@ -1459,7 +1456,6 @@ fn icon_names(db: &Db) -> HashMap<String, String> {
 pub fn clear() {
     *ICONS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *NAMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *FOES.lock().unwrap_or_else(|e| e.into_inner()) = None;
     summon::clear();
     crate::route::clear();
 }
@@ -1478,16 +1474,6 @@ pub fn cached_name(key: &str) -> Option<String> {
 
 pub fn monster_name(id: i32) -> Option<String> {
     cached_name(&format!("MST_MONSTER_NAME_{id}"))
-}
-
-/// The name of a foe in battle. Those of some events have one only in the event battles, a big
-/// file: read once, when the name table does not know an id.
-pub fn foe_name(id: i32) -> Option<String> {
-    monster_name(id).or_else(|| {
-        let mut guard = FOES.lock().unwrap_or_else(|e| e.into_inner());
-        let names = guard.get_or_insert_with(|| monster::event_names(&Db::new(package_dir())).into_iter().collect());
-        names.get(&id.to_string()).cloned()
-    })
 }
 
 /// Name of a unit id as used in portrait file names.

@@ -230,9 +230,10 @@ fn frame(s: &str) -> Option<(f32, f32)> {
     Some((it.next()??, it.next()??))
 }
 
-/// Label lookup, case-insensitive: exact match, then prefix, then substring (plain labels
-/// before [pictures]), and of equal ones a ~disabled or covered item last. `sure` takes whole
-/// words only: not "Curada" for "Cura", which may be further up or down.
+/// Label lookup, case-insensitive: exact match, then the name before a number, then
+/// prefix, then substring (plain labels before [pictures]), and of equal ones a ~disabled or
+/// covered item last. `sure` takes whole words only: not "Curada" for "Cura", which may be further
+/// up or down.
 fn find_label(items: &Items, t: &str, sure: bool) -> Option<(f32, f32)> {
     let t = t.to_lowercase();
     items.iter().filter_map(|i| Some(((rank(&i.3, &t, sure)?, i.3.starts_with('~')), i))).min_by_key(|x| x.0).map(|(_, i)| (i.1, i.2))
@@ -247,10 +248,12 @@ fn rank(l: &str, t: &str, sure: bool) -> Option<u8> {
     let at = l.match_indices(t).map(|m| m.0).find(|i| whole(*i)).or_else(|| l.find(t).filter(|_| !sure))?;
     Some(match at {
         _ if l == t => 0,
-        0 if whole(0) => 1,
-        0 => 2,
-        _ if l.starts_with('[') => 4,
-        _ => 3,
+        // The whole name before a number: "Soldier 90/90" for "Soldier", not "Soldier A 90/90".
+        0 if l[t.len()..].strip_prefix(' ').is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit())) => 1,
+        0 if whole(0) => 2,
+        0 => 3,
+        _ if l.starts_with('[') => 5,
+        _ => 4,
     })
 }
 
@@ -845,6 +848,8 @@ mod tests {
         let popup = parse_screen("S 1 1\n0 1 1 ~return\n1 2 2 Rules\n2 3 3 return\n3 4 4 ~Cura\n4 5 5 Cura II\n");
         assert_eq!(find_label(&popup, "return", true), Some((3.0, 3.0)));
         assert_eq!(find_label(&popup, "cura", true), Some((4.0, 4.0)), "the exact name still wins");
+        let foes = parse_screen("WaveBattleScene 900 1600\n0 1 1 Soldier A 90/90\n1 2 2 Soldier 90/90 +target\n");
+        assert_eq!(["soldier", "soldier a"].map(|t| find_label(&foes, t, true)), [Some((2.0, 2.0)), Some((1.0, 1.0))], "the foe of that name before its lettered twin");
     }
 
     #[test]
