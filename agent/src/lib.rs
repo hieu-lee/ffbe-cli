@@ -902,7 +902,8 @@ fn chains(hits: &[(u32, i64)]) -> String {
 }
 
 fn battle_speed() -> Option<u32> {
-    rd(game_base()? + BATTLE_SPEED)
+    // An update of the game may move it.
+    rd(game_base()? + BATTLE_SPEED).filter(|s| (1..=3).contains(s))
 }
 
 fn battle_manager() -> u64 {

@@ -36,14 +36,14 @@ const HIDDEN: [(&str, &str); 20] = [
     ("Cave of the Titan", "enter Mysidia Tower Top once; in Sorcerer's Hideaway take the doors (33,50), (29,22) and talk to the mage (14,12)"),
     ("Lordless Castle Interior|The Isolated Goddess", "in Duggle Village talk to the man (22,31); then in Underworld Gaberada take the door (28,31) of the tavern and talk to the man (21,12)"),
     ("Raven Falls Basin", "in Town of Sian talk to the sake brewer's guest (8,25), who tells of the great falls"),
-    ("Sylph's Cavern", "in City of Illusion watch the talk about the Tetra Sylphid (15,14), then play Clouds of Lasting Light - Exploration and end it at its goal (26,17)"),
+    ("Sylph's Cavern", "in City of Illusion watch the talk about the Tetra Sylphid (15,14), and only after it play Clouds of Lasting Light - Exploration, again if it is cleared already, and end it at its goal (26,17)"),
     ("Realm of the Dragon King|Eternal Summit", "in Downtown Zoldaad take the doors (20,1), (22,1), (14,12) and talk to Evan (13,22); its regions open one after the other, the Eternal Summit last: walk through them from its exploration (a tent at the camp of a region opens its Base, a shorter start)"),
-    ("Howling Mountains", "clear Inside Labor Camp - Galas of the Omicron Star; in Dragon's Village take the doors (10,5), (11,5), (20,9) and talk to the priest Olif (13,6)"),
-    ("Ruins of the Water God", "in Nature Capital Naturia take the doors (11,5), (8,2), (20,11), (5,24), (20,8), (22,16), (15,11) and talk to the villager (14,11)"),
+    ("Howling Mountains", "clear Inside Labor Camp - Galas of the Omicron Star; do the side quest A Future Dragoon, which opens the hidden way to the priest: in Dragon's Village take the doors (10,5), (4,38) and talk to the boy (8,10), find his sharpened wood in Vesta Ruins - Exploration (doors (25,16), (6,25), then (25,9)), and bring it to him; then take the doors (10,5), (11,5), (20,9) and talk to the priest Olif (13,6)"),
+    ("Ruins of the Water God", "in Nature Capital Naturia take the doors (11,5), (0,11) at the left edge, again (0,11), (5,24), (20,8), the teleport (7,12), (22,16), (15,11) and talk to the villager (14,11)"),
     ("Cave of Rebirth", "in Kappa Village talk to the kappa (16,11) about Phoenix"),
     ("Sacred Valley", "in City of Trials Dendalio take the doors (28,14), (26,16) and talk to the teller of scary stories (29,17)"),
     ("Pit of Chains", "in Town of Desolation Visectrum take the doors (15,6), (23,2), (11,18), (14,6), (14,8) and talk to the person (12,10) about the cursed cave"),
-    ("Asura's Palace", "in The Six Realms win the fight at the shrine gate of each realm: Deva door (61,41), gate (87,16); Asura door (34,22), gate (10,5); Manusya doors (6,3), (7,8), gate (31,7); Preta door (31,39), gate (16,38); Tiryagyoni door (6,27), gate (8,15); Naraka doors (34,30), (34,20), gate (32,11); with all six lanterns alight go through the gate and step on the blue glyph in the Garden of Lanterns (5,11)"),
+    ("Asura's Palace", "in The Six Realms win the fight at the shrine gate of each realm: Deva door (61,41), gate (87,16); Asura any door on the left edge ((0,4), (0,13), (0,20), (0,25), (0,34), (0,39)), gate (10,5); Manusya doors (6,3), (7,8), gate (31,7); Preta door (31,39), gate (16,38); Tiryagyoni door (6,27), gate (8,15); Naraka doors (34,30), (34,20), gate (32,11); with all six lanterns alight go through the gate and step on the blue glyph in the Garden of Lanterns (5,11)"),
     ("The Raptor's Skydais", "clear Road to the Base 2 in Levonia, which opens after the finale of Season 3; in Special Forces Training Grounds talk to the envoy (6,21), do his first task in The Sealed Tower, report to him, and take his second task"),
     ("Underwater Pavilion", "nobody has to be asked; its world, Lapis - Season 5, opens together with Levonia after the finale of Season 3"),
 ];
@@ -304,8 +304,8 @@ fn title(els: &mut Vec<El>, id: i32, name: &str, [w, h]: [f32; 2]) {
     els.push(El { k: Kind::Text, r: [0.2 * w, 0.15 * h, 0.7 * w, 0.18 * h], s: format!("{id} {name}"), node: 0 });
 }
 
-/// Give the tiles that are only pictures their names as captions: the vortex's events and the
-/// summon banners.
+/// Give the tiles that are only pictures their names as captions: the vortex's events, the
+/// summon banners, and the worlds in the window that changes the world.
 pub fn caption(els: &mut Vec<El>) {
     if let Some((id, size)) = open_banner().zip(crate::frame_size()) {
         if let Some(name) = summon::name(&Db::new(package_dir()), &id.to_string()) {
@@ -317,6 +317,13 @@ pub fn caption(els: &mut Vec<El>) {
         let banners = banners();
         return write_captions(els, |e| Some(banners.iter().find(|b| b.0 == e.node)?.1.clone()));
     }
+    if &*class(scene()) == "10WorldScene" {
+        let db = Db::new(package_dir());
+        for (id, picture) in worlds(&db) {
+            els.iter_mut().filter(|e| e.s == picture).for_each(|e| e.s = name(&db, "world", &id));
+        }
+        return;
+    }
     let tiles = tiles();
     let Some((.., kind, ids)) = tiles.first().filter(|t| t.2 != "quest" && class(scene()).contains("Gate")) else { return };
     let labels = folders(&Db::new(package_dir()), |f| f.labels(kind, ids));
@@ -326,6 +333,17 @@ pub fn caption(els: &mut Vec<El>) {
         labels[ids.iter().position(|i| *i == id)?].clone().or_else(|| cached_name(&format!("{prefix}{id}")))
     };
     write_captions(els, name);
+}
+
+/// The number of each world, and its picture in the window of the world map that changes the world.
+fn worlds(db: &Db) -> Vec<(String, String)> {
+    let rows = db.mst("WORLD", "9Pb24aSy");
+    (1..10).filter_map(|id| Some((id.to_string(), format!("[{}_off]", field(&rows.get(&id.to_string()), "6RowZDu0").filter(|p| !p.is_empty())?)))).collect()
+}
+
+/// The world whose lands the world map shows; the game itself takes note of it only when one is entered.
+fn shown_world(lands: &[i32]) -> Option<i32> {
+    field(&Db::new(package_dir()).mst("LAND", "Esxe71j3").get(&lands.first()?.to_string()), "9Pb24aSy")?.parse().ok()
 }
 
 /// "ID name" of each summon banner on the open tab, by its button.
@@ -385,7 +403,10 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
             return "!frozen\n".into();
         }
         let (tiles, scene) = (tiles(), class(scene()).trim_start_matches(|c: char| c.is_ascii_digit()).to_string());
-        let at: [i32; 4] = crate::location();
+        let mut at: [i32; 4] = crate::location();
+        if let Some(world) = tiles.first().filter(|_| scene == "WorldScene").and_then(|t| shown_world(&t.3)) {
+            at[3] = world;
+        }
         let here = (scene.clone(), at, tiles.iter().flat_map(|t| t.3.clone()).collect::<Vec<_>>());
         let opened = tapped.as_ref().is_some_and(|(step, from)| {
             here != *from
@@ -437,6 +458,8 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
             waits += 1;
             screen = crate::stable(500, 3000, 0);
             continue;
+        } else if let Some(p) = item(&["close"]).filter(|_| scene == "WorldScene" && way[0].id == at[3].to_string()) {
+            p // the window that changes the world lies over the lands
         } else if let Some((i, step)) = next {
             let goal = step.id.parse().ok().map(|id| (step.kind, id));
             match reach(finger, &|e| place(&tiles, e).map(|p| Some(p) == goal)) {
@@ -463,6 +486,12 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
                     p
                 }
             }
+        } else if scene == "WorldScene" && way[0].kind == "world" && !vortex && way[0].id != at[3].to_string() {
+            let picture = worlds(&Db::new(package_dir())).into_iter().find(|w| w.0 == way[0].id).map(|w| w.1);
+            // The picture lies on its button; that of a closed world is not one to tap.
+            let tile = |e: &El| if Some(&e.s) == picture.as_ref() { Some(true) } else { (e.k == Kind::Touch).then_some(false) };
+            let Some(p) = item(&["worldchoice"]).or_else(|| reach(finger, &tile)).filter(|_| taps < 4) else { return locked() };
+            p
         } else if let Some(p) = item(&["sp_dungeon"]).filter(|_| vortex) {
             p
         } else if let Some(p) = half {
