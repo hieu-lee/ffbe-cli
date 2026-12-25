@@ -168,6 +168,16 @@ fn frame(tex: &str, r: [f32; 4]) -> Option<&'static str> {
 fn choice(n: &str) -> Option<String> {
     // As the buttons show them, not in the order of the game's ids.
     const AILMENTS: [&str; 13] = ["poison", "blind", "sleep", "silence", "paralysis", "confusion", "disease", "petrify", "green skull", "death", "charm", "stop", "berserk"];
+    let chosen = |state: &str| if state.ends_with('2') { " +selected" } else { "" };
+    // The tabs of the materia list.
+    if let Some((tab, state)) = n.strip_prefix("unit_btn9_text_").and_then(|t| t.rsplit_once('_')) {
+        let tab = match tab {
+            "buttlesupport" => "battle support",
+            "statussupport" => "status support",
+            _ => tab,
+        };
+        return Some(format!("{tab}{}", chosen(state)));
+    }
     let label = n.strip_prefix("sort_label_");
     let (name, state) = label.or(n.strip_prefix("sort_btn_"))?.rsplit_once('_')?;
     let nth = |kind: &str, of: &[&str]| Some(of.get(name.strip_prefix(kind)?.parse::<usize>().ok()?.checked_sub(1)?)?.to_string());
@@ -181,7 +191,7 @@ fn choice(n: &str) -> Option<String> {
         "no" => "number".into(),
         _ => nth("att", &data::ELEM).or_else(|| nth("badst", &AILMENTS)).unwrap_or(name.into()),
     };
-    Some(name + if state.ends_with('2') { " +selected" } else { "" })
+    Some(name + chosen(state))
 }
 /// Ends the name of the black copy that the game draws over a skill that cannot be chosen now.
 const DIM: &str = "_dim";
@@ -2271,6 +2281,7 @@ mod tests {
         assert_eq!(["spd_tab_event2", "spd_tab_enemy1", "gacha_tab_pay_1", "gacha_tab_free_2"].map(|n| classify(n).1), ["event +selected", "enemy", "pay +selected", "free"]);
         assert_eq!(classify("battle_com_auto_btn").1, "auto");
         assert_eq!(classify("event_skipbutton").1, "skip");
+        assert_eq!(["unit_btn9_text_all_1", "unit_btn9_text_buttlesupport_1", "unit_btn9_text_statussupport_2", "unit_btn9_text_magic_2"].map(|n| classify(n).1), ["all", "battle support", "status support +selected", "magic +selected"]);
         assert_eq!(["sort_label_handr_s1", "sort_label_attack2_s2", "sort_label_ability1_s1", "sort_btn_att1_1", "sort_btn_att9_2", "sort_btn_badst1_1", "sort_btn_badst12_1", "sort_btn_msword_2", "sort_label_no_l1"].map(|n| classify(n).1), ["handr", "atk +selected", "ability1", "fire", "no element +selected", "poison", "stop", "msword +selected", "number"]);
         assert_eq!((classify("unit_status_label_attack").1, classify("fellow_status_label_mind").1), ("atk".into(), "spr".into()));
         assert_eq!(classify("battle_com_mini_defense").1, "cmd=defense");
