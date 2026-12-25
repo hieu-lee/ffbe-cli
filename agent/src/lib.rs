@@ -569,7 +569,12 @@ impl Ctx {
                         r = v;
                     }
                 }
-                if contains(&clip, center(&r)) && !collapsed(&r, &s) {
+                // A digit beside the screen may belong to a number that is partly on it.
+                let cut = if k == Kind::Glyph && clip[0] <= 0.0 && clip[2] >= self.fw { [f32::MIN, clip[1], f32::MAX, clip[3]] } else { clip };
+                // The nodes of an esper's board are counted from its frame, wherever that is, and one out
+                // of the screen may still have its name or cost on it.
+                let board = s == "summon_frame" || s.starts_with("sumboard_gridbg");
+                if (contains(&cut, center(&r)) || board) && !collapsed(&r, &s) {
                     self.out.push(El { k, r, s, node: n });
                 }
             }
@@ -1212,7 +1217,7 @@ fn snapshot(view: View) -> String {
     show_sliders(&mut cx.out);
     count_things(&mut cx.out);
     if scene.contains("Beast") {
-        espers(&mut cx.out);
+        espers(&mut cx.out, view == View::All);
     }
     if scene.contains("Battle") {
         // A big foe reaches over the edge: tap it on its visible part.
@@ -1261,11 +1266,14 @@ fn count_things(els: &mut Vec<El>) {
 }
 
 /// The screens of an esper: its CP and level, the stones that suit it, and the places on its board.
-fn espers(els: &mut Vec<El>) {
+fn espers(els: &mut Vec<El>, all: bool) {
     let named = |els: &[El], n: &str| els.iter().filter(|e| e.s == n).map(|e| e.r).collect::<Vec<_>>();
     let number = |e: &El| e.k == Kind::Text && !e.s.is_empty() && e.s.chars().all(|c| c.is_ascii_digit());
     for plate in named(els, "summon_cp") {
-        els.iter_mut().filter(|e| number(e) && contains(&plate, center(&e.r))).for_each(|e| e.s += " CP");
+        // The last one, as a board can lie under the plate.
+        if let Some(e) = els.iter_mut().rfind(|e| number(e) && contains(&plate, center(&e.r))) {
+            e.s += " CP";
+        }
     }
     // "19/" and a smaller, lower "30".
     for i in 0..els.len() {
@@ -1297,20 +1305,34 @@ fn espers(els: &mut Vec<El>) {
     }
     // The board: hexagons around the esper, named by column and row as in `i esper NAME /board`.
     if let Some(middle) = named(els, "summon_frame").first().map(center) {
+        // It can be dragged under the title and the footer, and takes touches only some way off them.
+        let top = named(els, "pagetitlebg").first().map_or(f32::MIN, |r| r[3] + 6.0);
+        let (bottom, end) = named(els, "home").first().map_or((f32::MAX, f32::MAX), |r| (r[1] - 99.0, r[3] + 25.0));
         let grid: Vec<([f32; 4], bool)> = els.iter().filter(|e| e.s.starts_with("sumboard_gridbg")).map(|e| (e.r, e.s.contains("learned"))).collect();
         for (r, taken) in grid {
             let (c, w) = (center(&r), r[2] - r[0]);
+            // `pan` calls a node near enough that is up to 24 pixels past these limits. For one under
+            // the title or the footer it gets a point beyond the screen, where no button is.
+            let tap = c.1.clamp(top, bottom);
+            let near = (tap - c.1).abs() < 25.0;
+            let tap = if near { tap } else if c.1 < top { c.1.min(-1.0) } else { c.1.max(end) };
             let y = ((c.1 - middle.1) / (0.7 * w)).round();
             let x = ((c.0 - middle.0) / (0.8 * w) + y / 2.0).round();
-            let on = |e: &El| e.k == Kind::Text && (center(&e.r).0 - c.0).abs() < 0.3 * w && (center(&e.r).1 - c.1).abs() < 0.35 * w;
-            let cost = els.iter_mut().find(|e| on(e) && number(e)).map(|e| std::mem::take(&mut e.s));
+            // The name is at the upper edge of the hexagon, the cost below its middle. The first ones,
+            // as the title is drawn over the board.
+            let on = |e: &El, side: f32, y: [f32; 2]| (center(&e.r).0 - c.0).abs() < side * w && (y[0] * w..y[1] * w).contains(&(center(&e.r).1 - c.1));
+            let cost = els.iter_mut().find(|e| number(e) && on(e, 0.3, [0.0, 0.2])).map(|e| std::mem::take(&mut e.s));
             let note = if taken { " +taken".into() } else { cost.map_or(String::new(), |c| format!(" {c}CP")) };
-            if let Some(e) = els.iter_mut().find(|e| on(e) && !e.s.is_empty()) {
-                e.s = format!("({},{}) {}{note}", x as i32, y as i32, e.s);
+            if let Some(e) = els.iter_mut().find(|e| e.k == Kind::Text && !e.s.is_empty() && on(e, 0.05, [-0.2, 0.0])) {
+                e.s = if near || all { format!("({},{}) {}{note}", x as i32, y as i32, e.s) } else { String::new() };
+                // No text, as two of them side by side would be one line.
+                e.k = Kind::Cap;
+                let down = tap - center(&e.r).1;
+                (e.r[1], e.r[3]) = (e.r[1] + down, e.r[3] + down);
             }
         }
     }
-    els.retain(|e| !(e.s.is_empty() && e.k == Kind::Text) && !["summon_favorite", "summon_bait_arrow", "sumboard_"].iter().any(|n| e.s.starts_with(n)));
+    els.retain(|e| !(e.s.is_empty() && matches!(e.k, Kind::Text | Kind::Cap)) && !["summon_favorite", "summon_bait_arrow", "sumboard_"].iter().any(|n| e.s.starts_with(n)));
 }
 
 fn center(r: &[f32; 4]) -> (f32, f32) {
@@ -2455,7 +2477,7 @@ mod tests {
     fn the_screens_of_an_esper_say_what_suits_it_and_name_the_board() {
         let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
         let labels = |mut els: Vec<El>| {
-            espers(&mut els);
+            espers(&mut els, false);
             els.into_iter().map(|e| e.s).collect::<Vec<_>>()
         };
         // The stones as `count_things` leaves them: at the side with their number, in the middle with the name below.
@@ -2483,7 +2505,58 @@ mod tests {
             el(Kind::Text, [511.0, 654.0, 574.0, 675.0], "DEF+20"),
             el(Kind::Text, [530.0, 700.0, 555.0, 720.0], "5"),
             el(Kind::Text, [410.0, 1126.0, 480.0, 1148.0], "MAG+15"),
-        ]), ["summon_frame", "(-1,-1) ATK+30 +taken", "(0,-1) DEF+20 5CP", "(1,2) MAG+15"]);
+            el(Kind::Img, [-115.0, 892.0, 110.0, 1117.0], "sumboard_gridbg_mp"),
+            el(Kind::Text, [-7.0, 1012.0, 40.0, 1043.0], "30"),
+            el(Kind::Img, [-109.0, 577.0, 115.0, 802.0], "sumboard_gridbg_attack"),
+            el(Kind::Text, [-29.0, 654.0, 35.0, 675.0], "ATK+50"),
+            el(Kind::Text, [-1.0, 697.0, 46.0, 728.0], "30"),
+        ]), ["summon_frame", "(-1,-1) ATK+30 +taken", "(0,-1) DEF+20 5CP", "(1,2) MAG+15", "(-3,-1) ATK+50 30CP"]);
+        // The list of espers has frames too, but no board.
+        assert_eq!(labels(vec![el(Kind::Img, [20.0, 400.0, 140.0, 520.0], "summon_frame"), el(Kind::Text, [10.0, 540.0, 30.0, 560.0], "18")]), ["summon_frame", "18"]);
+        // The board takes no touch at y 350, where the top row has its names, and none near the footer.
+        let edges = || vec![
+            el(Kind::Img, [392.0, 790.0, 507.0, 905.0], "summon_frame"),
+            el(Kind::Img, [0.0, 245.0, 596.0, 347.0], "pagetitlebg"),
+            el(Kind::Pic, [28.0, 1439.0, 168.0, 1580.0], "home"),
+            el(Kind::Img, [255.0, 262.0, 480.0, 487.0], "sumboard_gridbg_special"),
+            el(Kind::Text, [326.0, 339.0, 409.0, 360.0], "Raging Fist"),
+            el(Kind::Text, [364.0, 382.0, 412.0, 413.0], "30"),
+            el(Kind::Img, [59.0, 1207.0, 284.0, 1432.0], "sumboard_gridbg_magicspell"),
+            el(Kind::Text, [157.0, 1284.0, 185.0, 1305.0], "Fira"),
+            el(Kind::Img, [331.0, 1250.0, 556.0, 1475.0], "sumboard_gridbg_magic"),
+            el(Kind::Text, [410.0, 1326.0, 480.0, 1348.0], "MAG+15"),
+            el(Kind::Img, [500.0, 1300.0, 725.0, 1525.0], "sumboard_gridbg_mind"),
+            el(Kind::Text, [570.0, 1376.0, 640.0, 1398.0], "SPR+10"),
+            el(Kind::Text, [600.0, 1420.0, 625.0, 1450.0], "10"),
+            el(Kind::Img, [59.0, 1500.0, 284.0, 1725.0], "sumboard_gridbg_magicspell"),
+            el(Kind::Text, [140.0, 1577.0, 200.0, 1599.0], "Firaga"),
+            el(Kind::Img, [703.0, 192.0, 928.0, 417.0], "sumboard_gridbg_deffence"),
+            el(Kind::Text, [783.0, 269.0, 847.0, 291.0], "DEF+50"),
+            el(Kind::Text, [811.0, 312.0, 859.0, 343.0], "30"),
+            el(Kind::Img, [793.0, 178.0, 1018.0, 403.0], "sumboard_gridbg_mind"),
+            el(Kind::Text, [890.0, 298.0, 938.0, 329.0], "80"),
+            el(Kind::Img, [523.0, 228.0, 748.0, 453.0], "sumboard_gridbg_hp"),
+            el(Kind::Text, [600.0, 306.0, 670.0, 327.0], "HP+300"),
+            el(Kind::Img, [572.0, 260.0, 898.0, 338.0], "summon_cp"),
+            el(Kind::Text, [822.0, 277.0, 876.0, 311.0], "72"),
+        ];
+        let texts = |mut els: Vec<El>, all| {
+            espers(&mut els, all);
+            els.into_iter().filter(|e| matches!(e.k, Kind::Text | Kind::Cap)).map(|e| format!("{:.1} {}", center(&e.r).1, e.s)).collect::<Vec<_>>()
+        };
+        assert_eq!(texts(edges(), false), ["374.5 (-2,-3) Raging Fist 30CP", "1319.5 (0,3) Fira", "1340.0 (1,3) MAG+15", "353.0 (0,-3) HP+300", "294.0 72 CP"]);
+        // Two long names side by side are two items.
+        let mut els = vec![
+            el(Kind::Img, [392.0, 790.0, 507.0, 905.0], "summon_frame"),
+            el(Kind::Img, [151.0, 1007.0, 376.0, 1232.0], "sumboard_gridbg_special"),
+            el(Kind::Text, [180.0, 1085.0, 347.0, 1107.0], "ST Reflection Boost"),
+            el(Kind::Img, [331.0, 1007.0, 556.0, 1232.0], "sumboard_gridbg_special"),
+            el(Kind::Text, [354.0, 1085.0, 533.0, 1107.0], "Beast Killer [Stat Break I]"),
+        ];
+        espers(&mut els, false);
+        assert_eq!(format("15BeastBoardScene", 900.0, 1600.0, els, false), "BeastBoardScene 900 1600\n0 263 1119 (0,2) ST Reflection Boost\n1 443 1119 (1,2) Beast Killer [Stat Break I]\n");
+        // `t` looks up here where to drag the board.
+        assert_eq!(texts(edges(), true), ["374.5 (-2,-3) Raging Fist 30CP", "1319.5 (0,3) Fira", "1340.0 (1,3) MAG+15", "1605.0 (3,4) SPR+10 10CP", "1612.5 (1,5) Firaga", "-1.0 (1,-3) DEF+50 30CP", "353.0 (0,-3) HP+300", "294.0 72 CP"]);
     }
 
     #[test]

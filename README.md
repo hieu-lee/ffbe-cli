@@ -204,7 +204,8 @@ ellesperis`, `ffbe i life orb /drop`.
 - `ffbe i esper odin /board` reads the save: the CP left, the nodes taken, and the cheapest way to
   each killer that is left; each way starts from any node taken by then, those of the ways above it too. `/board atk+` goes
   to all nodes with that text instead. `(1,-2)` is the place of a node; the board on the screen
-  names its nodes in the same way, so that `ffbe t "(1,-2)"` taps it.
+  names its nodes in the same way, so that `ffbe t "(1,-2)"` taps it. It drags the
+  board there first when the node is out of sight.
 - Drops need slow tables: they show with `/drop`, or when nothing else gives the item. A
   banner that has a unit in its pool but does not feature it is not listed.
 - `x9` before a mission line counts equal missions. Long lists end with `+N more`; with a
