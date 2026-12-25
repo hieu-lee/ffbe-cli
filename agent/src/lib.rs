@@ -1232,6 +1232,7 @@ fn snapshot(view: View) -> String {
             suffer(&mut cx.out, *hp, units[..i].iter().filter(|u| u.0 == *hp).count(), bad);
         }
         battle(&mut cx.out, foes, scene.ends_with("BattleScene"), cx.fw / 2.0);
+        cx.out.iter_mut().for_each(|e| data::fill_monster_name(&mut e.s));
     }
     let s = format(&scene, cx.fw, cx.fh, cx.out, view == View::All);
     // Tells the CLI that there may be more rows than drawn, and between which heights they show.

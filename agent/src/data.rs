@@ -1415,6 +1415,9 @@ fn owned(db: &Db, save: &str, only: Option<&str>, want: &str) -> String {
 /// Monster, unit and vision card names by id, cached after the first load.
 static NAMES: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
 
+/// Names of the monsters in the event battles by id, cached when the game shows the first key of a name.
+static EVENT_NAMES: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
+
 /// Names of the things that item, gear, materia, esper and chain family icons show ("" = several things share
 /// the picture), and of exchange shops by their banners; by picture file, cached after the first load.
 static ICONS: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
@@ -1475,6 +1478,7 @@ fn icon_names(db: &Db) -> HashMap<String, String> {
 pub fn clear() {
     *ICONS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *NAMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *EVENT_NAMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
     summon::clear();
     crate::route::clear();
 }
@@ -1495,6 +1499,24 @@ pub fn monster_name(id: i32) -> Option<String> {
     cached_name(&format!("MST_MONSTER_NAME_{id}"))
 }
 
+/// Put the monster's name in the place of its key, which the game shows when its tables lack the name.
+pub fn fill_monster_name(s: &mut String) {
+    if s.starts_with(MONSTER_KEY) {
+        let mut guard = EVENT_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        let names = guard.get_or_insert_with(|| monster::event_names(&Db::new(package_dir())).into_iter().collect());
+        *s = filled(s, names);
+    }
+}
+
+const MONSTER_KEY: &str = "MST_MONSTER_NAME_";
+
+/// "MST_MONSTER_NAME_7 B 98/130" -> "Auhlsotho B 98/130".
+fn filled(s: &str, names: &HashMap<String, String>) -> String {
+    let rest = s.trim_start_matches(MONSTER_KEY);
+    let (id, after) = rest.split_at(rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len()));
+    names.get(id).map_or(s.into(), |name| format!("{name}{after}"))
+}
+
 /// Name of a unit id as used in portrait file names.
 pub fn unit_name(id: &str) -> Option<String> {
     cached_name(&format!("MST_UNIT_NAME_{id}"))
@@ -1511,6 +1533,17 @@ pub mod tests {
         assert_eq!(field(r#"{"a":"1"}"#, "b"), None);
         assert_eq!(field(r#"{"v":["😀 x"]}"#, "v").as_deref(), Some("😀 x"));
         assert_eq!(field(r#"{"a":"n","n": 12}"#, "n").as_deref(), Some("12"));
+    }
+
+    #[test]
+    fn the_key_of_a_monster_becomes_its_name() {
+        let g = game("monster-key");
+        g.write("rules/event_encounters.json", r#"{"m":[{"xqartN26":"77","G4L0YIB2":"Voa Wohlstok","fh31sk7B":"5"}]}"#);
+        let names = monster::event_names(&Db::new(g.to_string())).into_iter().collect();
+        let fill = |s: &str| filled(s, &names);
+        assert_eq!(fill("MST_MONSTER_NAME_77 B 98/130 +target"), "Voa Wohlstok B 98/130 +target");
+        assert_eq!(fill("MST_MONSTER_NAME_77"), "Voa Wohlstok", "the label of the target");
+        assert_eq!(fill("MST_MONSTER_NAME_770 9/9"), "MST_MONSTER_NAME_770 9/9", "another monster, without a name");
     }
 
     #[test]

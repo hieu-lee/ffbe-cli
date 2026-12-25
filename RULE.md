@@ -366,6 +366,8 @@ shows. `i item "Xenostone Shard" /mystic` finds a product by its name (`buys at 
 Most other exchange shops: `to shop t "Exchange Shop"`; a row is the shop's number (`at shop ..` of `i NAME`) and
 what it takes. `t "Elena/Morgana"` scrolls to the shop that takes it and opens it. When a currency has two shops,
 add the number: `t "900157 Dark Matter"` (`t` with only a number picks a row of the last screen).
+A shop that is not in that list is under `to shop t "Permanent Exchange Shops"`, for example those for the Perma-VC
+Select Ticket (7000216, 7000574), Star Quartz (7000456 to 7000458), Mystery Crystal, Log Quartz and beginner's tickets.
 
 1. **Story quests**: 20 for completing each, 10 for each objective. They also open the maps,
    espers, and features (arena, expeditions). `NEW` rows and rows below `★3/3` are your list.
