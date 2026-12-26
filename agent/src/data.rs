@@ -40,6 +40,8 @@ enum F {
     Ref(&'static str, &'static str, &'static str),
     Rule(&'static str, &'static str),
     Names(&'static str, &'static str),
+    /// The units that can wear a piece of gear.
+    Wearers(&'static str),
     /// Text by this value: (pattern, key, text table, key prefix).
     Text(&'static str, &'static str, &'static str, &'static str),
     /// Csv of skill ids, one line each: (label, key).
@@ -141,10 +143,11 @@ const KINDS: &[Kind] = &[
         V("+{}", "uj0xM8dH"), V("{}*", "52KBR9qV"), Ids("{}", "8DZGF4Nn", EQUIP), Ids("{}", "fUnkv59o", &[("1", "2-handed")]),
         V("hp{}", "fh31sk7B"), V("mp{}", "PC97pWQj"), V("atk{}", "9NBV1XCS"), V("def{}", "Pn5w9dfh"), V("mag{}", "84FJM3PD"), V("spr{}", "T8xMDAZ4"),
         V("roll {}%", "u2I6pR9T"), Set("{} element", "Jn6BbR2P", &ELEM), Pct("inflict {}", "SxREt1M0", &BAD), ELEM_RES, BAD_RES, PHYS_RES, MAG_RES,
-        Ids("{}", "zPu2iUK8", &[("1", "KO immune"), ("1:50", "KO res 50%")]),
+        Ids("{}", "zPu2iUK8", &[("1", "KO immune"), ("1:50", "KO res 50%")]), Wearers("t5Q4wZ7v"),
         Skills("", "t42Xb3jV"), Skills("", "GiBvPK84"), MADE_BY, used_for("21:{}"), reward("TMR of {}", TMR, "21:{}"), reward("STMR of {}", STMR, "21:{}"), From,
     ] },
     Kind { tag: "materia", num: "22", name: ("MATERIA_NAME", "MST_MATERIA_NAME_"), mst: ("MATERIA", "H5jBL0Vf"), fields: &[
+        Ids("{}", "g5bs7Y4j", &[("1", "for the fifth slot (NV+) only")]),
         rows("MATERIA_LIMIT", "H5jBL0Vf", "H5jBL0Vf", "", &[V("max {} per unit", "cNSmWmn1")]),
         Skills("", "t42Xb3jV"), Skills("", "GiBvPK84"), MADE_BY, used_for("22:{}"), reward("TMR of {}", TMR, "22:{}"), reward("STMR of {}", STMR, "22:{}"), From,
     ] },
@@ -303,19 +306,43 @@ pub fn part<'a>(json: &'a str, key: &str) -> &'a str {
     found
 }
 
-/// The active party of the save.
-pub fn deck(save: &str) -> &str {
+/// A party of the save.
+#[derive(Clone, Copy, Default)]
+pub struct Deck<'a> {
+    pub members: &'a str,
+    /// Gear sets by the instance id of the unit.
+    sets: &'a str,
+    pub espers: &'a str,
+}
+
+/// The active party, or one of Dark Visions (`dv`): the chosen one, or the one with this number.
+/// Without an active party it is empty; None = no such party in Dark Visions.
+pub fn deck<'a>(save: &'a str, dv: Option<&str>) -> Option<Deck<'a>> {
     let party = part(save, "party");
-    let active = part(party, "active_deck").trim_matches('"');
-    members(part(party, "decks")).into_iter().find(|d| part(d, "id").trim_matches('"') == active).unwrap_or(party)
+    let (list, espers) = match dv {
+        None => (party, part(save, "beast_decks")),
+        Some(_) => {
+            // Dark Visions keeps parties of six units, as kind 8 of the special ones.
+            let list = part(part(party, "special"), "8");
+            (list, part(list, "beast_decks"))
+        }
+    };
+    let id = match dv.filter(|n| !n.is_empty()) {
+        Some(n) => (n.parse::<usize>().ok()?.checked_sub(1)?).to_string(),
+        None => part(list, "active_deck").trim_matches('"').to_string(),
+    };
+    let deck = members(part(list, "decks")).into_iter().find(|d| part(d, "id").trim_matches('"') == id);
+    let deck = if dv.is_some() { deck? } else { deck.unwrap_or_default() };
+    // Parties of Dark Visions without sets of their own share common ones.
+    let sets = [deck, if dv.is_some() { list } else { "" }].map(|d| part(d, "loadouts")).into_iter().find(|s| s.starts_with('{')).unwrap_or_default();
+    Some(Deck { members: part(deck, "members"), sets, espers: part(espers, &id) })
 }
 
 /// What a unit (row `u` of the roster) wears in a party. A party that was changed once has a
 /// set of its own for each unit that was in it, and none for the others; before that, the
 /// units wear what their rows say.
-pub fn wear<'a>(deck: &'a str, u: &'a str) -> &'a str {
-    let sets = part(deck, "loadouts");
-    if sets.starts_with('{') { part(sets, part(u, "instance_id").trim_matches('"')) } else { u }
+pub fn wear<'a>(deck: Deck<'a>, u: &'a str) -> &'a str {
+    if deck.sets.is_empty() { u } else { part(deck.sets, part(u, "instance_id").trim_matches('"')) }
 }
 
 /// `part` as an unescaped string; None when it is empty or zero.
@@ -691,6 +718,7 @@ impl Show<'_> {
                     let v = v.split(',').filter(|r| !r.starts_with("2000000")).map(|r| db.rule(r)).filter(|r| !r.is_empty());
                     (*p, v.collect::<Vec<_>>().join(", "))
                 }
+                Wearers(k) => ("only for {}", self.wearers(&get(k))),
                 Names(p, k) => (*p, get(k).split(',').map(|i| db.skill_name(i)).collect::<Vec<_>>().join(", ")),
                 Text(p, k, table, prefix) => (*p, clean(&db.text(table, prefix, &get(k)))),
                 Skills(label, k) => {
@@ -889,6 +917,31 @@ impl Show<'_> {
         let body = skill(self.db, id, 0, &mut self.refs);
         let label = if label.is_empty() { String::new() } else { format!("{label} ") };
         self.lines.push(format!("{label}{name}: {body}"));
+    }
+
+    /// Who can wear gear with this condition: a sex "1@2", units "3@id:id", or a rule "7@id".
+    fn wearers(&self, cond: &str) -> String {
+        let (kind, ids) = cond.split_once('@').unwrap_or_default();
+        let mut names: Vec<String> = Vec::new();
+        for id in ids.split(':') {
+            let name = match (kind, id) {
+                ("1", "1") => "male units".into(),
+                ("1", "2") => "female units".into(),
+                ("3", _) => self.db.name("unit", id),
+                // The game has no name for the rule of the role support.
+                ("7", _) => Some(self.db.rule(id)).filter(|n| !n.is_empty()).unwrap_or_else(|| {
+                    let rule = field(&self.db.mst("RULE", "Nd1B6ioG").get(id), "Pzn5h0Ga").unwrap_or_default();
+                    let role = ROLE.iter().find(|r| rule.strip_prefix("1015:0:") == Some(r.0));
+                    role.map_or(id.into(), |r| format!("{} units", r.1))
+                }),
+                _ => String::new(),
+            };
+            // The forms of a unit share its name.
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names.join("/")
     }
 
     /// Id of the form a unit shifts to or from. Turns: wait at battle start, length, cooldown.
@@ -1322,7 +1375,7 @@ fn owned(db: &Db, save: &str, only: Option<&str>, want: &str) -> String {
     let mut worn: HashMap<(&str, (String, String)), i64> = HashMap::new();
     // Equal units share a line.
     let mut units: Vec<(String, u32)> = Vec::new();
-    let deck = deck(save);
+    let deck = deck(save, None).unwrap_or_default();
     for u in members(part(save, "roster")) {
         let (id, outfit) = (get(u, "master_id"), wear(deck, u));
         let mut parts: Vec<String> = Vec::new();
@@ -1371,8 +1424,7 @@ fn owned(db: &Db, save: &str, only: Option<&str>, want: &str) -> String {
     for (l, n) in units {
         let _ = writeln!(o, "{l}{}", if n > 1 { format!(" x{n}") } else { String::new() });
     }
-    let active = part(part(save, "party"), "active_deck").trim_matches('"');
-    worn.extend(ids(part(part(save, "beast_decks"), active)).into_iter().map(|e| (("esper", entry(&espers, &e, &e)), 1)));
+    worn.extend(ids(deck.espers).into_iter().map(|e| (("esper", entry(&espers, &e, &e)), 1)));
     let inventory = part(save, "inventory");
     let items = members(part(inventory, "items"));
     for k in KINDS.iter().filter(|k| k.tag != "unit" && shown(k.tag)) {
@@ -1783,6 +1835,27 @@ pub mod tests {
         g.write("data/static/mst_decoded/F_BEAST_BOARD_PIECE_MST.ndjson", &(node(1, "0:0", 0, 0, "2") + &node(2, "0:1", 21, 10, "")));
         assert!(info_in(&g, "esper ifrit").contains("\n+ "), "the page of the esper has it");
         assert!(!info_in(&g, "esper ifrit /board twin").contains("\n+ "));
+    }
+
+    #[test]
+    fn gear_and_materia_say_who_can_wear_them() {
+        let g = game("wearers");
+        g.write("data/static/text_decoded/F_TEXT_RULE_DESCRIPTION.ndjson", "{\"key\":\"MST_RULE_NAME_7111\",\"v\":[\"Mage Unit\"]}\n");
+        let first = |cond: &str| {
+            g.write("data/static/mst_decoded/F_EQUIP_ITEM_MST.ndjson", &format!("{{\"J1YX9kmM\":\"302000100\",\"t5Q4wZ7v\":\"{cond}\"}}\n"));
+            info_in(&g, "gear broadsword").lines().next().unwrap().to_string()
+        };
+        assert_eq!(first(""), "302000100 gear Broadsword");
+        assert_eq!(first("7@7111"), "302000100 gear Broadsword only for Mage Unit");
+        g.write("data/static/mst_decoded/F_RULE_MST.ndjson", "{\"Nd1B6ioG\":\"7115\",\"Pzn5h0Ga\":\"1015:0:6\"}\n");
+        assert_eq!(first("7@7115"), "302000100 gear Broadsword only for support units", "a rule without a name");
+        assert_eq!(first("7@9"), "302000100 gear Broadsword only for 9");
+        assert_eq!(first("1@2"), "302000100 gear Broadsword only for female units");
+        g.write("data/static/text_decoded/F_TEXT_UNITS_NAME.ndjson", "{\"key\":\"MST_UNIT_NAME_71\",\"v\":[\"Rain\"]}\n{\"key\":\"MST_UNIT_NAME_72\",\"v\":[\"Lid\"]}\n{\"key\":\"MST_UNIT_NAME_73\",\"v\":[\"Rain\"]}\n");
+        assert_eq!(first("3@71:72:73"), "302000100 gear Broadsword only for Rain/Lid", "two forms of one unit");
+        g.write("data/static/text_decoded/F_TEXT_MATERIA_NAME.ndjson", "{\"key\":\"MST_MATERIA_NAME_500\",\"v\":[\"HP+10%\"]}\n");
+        g.write("data/static/mst_decoded/F_MATERIA_MST.ndjson", "{\"H5jBL0Vf\":\"500\",\"g5bs7Y4j\":\"1\"}\n");
+        assert!(info_in(&g, "materia hp").starts_with("500 materia HP+10% for the fifth slot (NV+) only\n"));
     }
 
     #[test]

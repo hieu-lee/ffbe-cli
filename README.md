@@ -66,6 +66,7 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  st           effective stats and gear of the active party, one line per unit
  st UNIT      all totals of an owned unit: party slot 1-6, name part, or NAME#2 for the second
               match; `NAME shift` = its Brave Shift form
+ st dv ..     the same for the chosen party of Dark Visions, `st dv15 ..` for its party 15
  st UNIT +STAT   owned gear, materia, cards and espers that raise STAT, best first (atk, evade,
               provoke, dragon, fire ..; a wrong STAT lists all names); takes the rest of the line
  map [R]      exploration map around you, radius R tiles (default 10; no screen, last)
@@ -216,7 +217,10 @@ ellesperis`, `ffbe i life orb /drop`.
   has to be 7* or Neo Vision first.
 - `own gear sword` lists what the save has. `(2 worn)` counts equipped copies, also of materia,
   vision cards, and the espers of the active party. Each party keeps its own gear, so `own`
-  and `st` tell what the units wear in the active one; the rest is free there.
+  and `st` tell what the units wear in the active one; the rest is free there. The parties of
+  Dark Visions are a list of their own: `st dv` and `st dv15`.
+- `only for Mage Unit` after a piece of gear, and `for the fifth slot (NV+) only` after a materia,
+  are the game's limits: an NV+ unit has four slots for other materia and one for these.
 
 Exploration (towns, dungeons): on a map screen the last line reads like
 `map 83x87 at 10,45: npc 14,41; item shop 33,7; obj 7,47`, which gives your tile, everything that

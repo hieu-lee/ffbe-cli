@@ -48,6 +48,7 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  st           effective stats and gear of the active party
  st UNIT      all totals of an owned unit (party slot 1-6, name part, or NAME#2 for the
               second match; 'NAME shift' = Brave Shift form)
+ st dv ..     the same for the chosen party of Dark Visions, st dv15 .. for its party 15
  st UNIT +STAT   owned gear, materia, cards, espers that raise STAT (atk, evade, provoke,
               dragon, fire ..; a wrong STAT lists all), best first
  chain A / B x2 ..   best tap frames for `x` to chain 2-6 attacks (ability, LB, magic, or a

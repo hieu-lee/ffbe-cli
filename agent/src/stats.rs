@@ -3,7 +3,7 @@
 
 use crate::host::package_dir;
 use crate::esper::{board_bit, board_mask};
-use crate::data::{card_ids, deck, wear, field, members, part, Db, BAD, ELEM, EQUIP, TRIBE};
+use crate::data::{card_ids, deck, wear, Deck, field, members, part, Db, BAD, ELEM, EQUIP, TRIBE};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -195,6 +195,8 @@ struct Item {
     variance: String,
     cond: String,
     skills: Vec<String>,
+    /// Materia for the fifth slot, which takes no other.
+    fifth: bool,
 }
 
 #[derive(Default)]
@@ -227,8 +229,12 @@ type Gear<'a> = Vec<Option<&'a Item>>;
 const SLOTS: [(&str, u8); 8] =
     [("R", HAND), ("L", SHIELD), ("head", 3), ("body", 4), ("acc", 5), ("acc", 5), ("card", CARD), ("esper", ESPER)];
 
-fn slot_kind(i: usize) -> u8 {
-    SLOTS.get(i).map_or(MATERIA, |s| s.1)
+/// The fifth materia slot, which only NV+ units have.
+const FIFTH: usize = SLOTS.len() + 4;
+
+/// What fits a slot: a kind, and whether it is the fifth materia.
+fn slot_kind(i: usize) -> (u8, bool) {
+    (SLOTS.get(i).map_or(MATERIA, |s| s.1), i == FIFTH)
 }
 
 #[derive(Default)]
@@ -598,9 +604,8 @@ struct World<'a> {
     db: &'a Db,
     save: &'a str,
     roster: Vec<&'a str>,
-    /// The active party.
-    deck: &'a str,
-    /// Roster rows of the active party in display order; the flag marks the leader (the member of type 0).
+    deck: Deck<'a>,
+    /// Roster rows of the party in display order; the flag marks the leader (the member of type 0).
     party: Vec<(&'a str, bool)>,
     /// Esper id by the instance id of its party member.
     espers: HashMap<&'a str, &'a str>,
@@ -612,18 +617,17 @@ struct World<'a> {
 type Key<'a> = (u8, &'a str);
 
 impl<'a> World<'a> {
-    fn new(db: &'a Db, save: &'a str) -> Self {
-        let (roster, p, active) = (members(part(save, "roster")), part(save, "party"), deck(save));
-        let slots = members(part(part(save, "beast_decks"), raw(p, "active_deck")));
-        let mut deck = members(part(active, "members"));
-        deck.sort_by_key(|m| int(raw(m, "disp_order")));
+    fn new(db: &'a Db, save: &'a str, deck: Deck<'a>) -> Self {
+        let (roster, slots) = (members(part(save, "roster")), members(deck.espers));
+        let mut rows = members(deck.members);
+        rows.sort_by_key(|m| int(raw(m, "disp_order")));
         let (mut party, mut espers) = (Vec::new(), HashMap::new());
-        for m in deck {
+        for m in rows {
             let id = raw(m, "instance_id");
             party.extend(roster.iter().find(|u| raw(u, "instance_id") == id).map(|u| (*u, raw(m, "member_type") == "0")));
             espers.extend(slots.get(int(raw(m, "disp_order")) as usize).map(|e| (id, e.trim_matches('"'))));
         }
-        World { db, save, roster, deck: active, party, espers, items: HashMap::new(), skills: HashMap::new() }
+        World { db, save, roster, deck, party, espers, items: HashMap::new(), skills: HashMap::new() }
     }
     fn unit_name(&self, u: &str) -> String {
         self.db.name("unit", raw(u, "master_id"))
@@ -670,11 +674,12 @@ impl<'a> World<'a> {
                 variance: col(&l, "u2I6pR9T").replace(',', "-"),
                 cond: cond.strip_prefix("7@").map_or(cond.clone(), |r| format!("7@{}", r.split(':').map(|r| self.rule(r)).collect::<Vec<_>>().join("|"))),
                 skills: list(&l, "t42Xb3jV"),
+                fifth: false,
             });
         }
         for &(kind, id) in want.iter().filter(|w| w.0 == MATERIA) {
             let l = db.mst("MATERIA", "H5jBL0Vf").get(id);
-            items.insert((kind, id), Item { mst: int(id), name: db.name("materia", id), kind, skills: list(&l, "t42Xb3jV"), ..Default::default() });
+            items.insert((kind, id), Item { mst: int(id), name: db.name("materia", id), kind, skills: list(&l, "t42Xb3jV"), fifth: is(&l, "g5bs7Y4j", "1"), ..Default::default() });
         }
         for c in members(part(self.save, "vision_cards")) {
             let (key, id, lv) = ((CARD, raw(c, "user_vc_id")), raw(c, "vc_id"), int(raw(c, "level")).max(1));
@@ -986,7 +991,7 @@ fn suggest(w: &World, u: &Unit, g: &Gear, want: &[usize], q: &str) -> String {
     let mut o = format!("{} {} {}\n{}\n", u.name, names.join("/"), join(&now, false), gear_line(g));
     let without = |s: usize| { let mut e = g.clone(); e[s] = None; e };
     // Per slot kind: the slot that is lost with the least harm.
-    let mut free: HashMap<u8, usize> = HashMap::new();
+    let mut free: HashMap<(u8, bool), usize> = HashMap::new();
     let mut slots: Vec<usize> = (0..g.len()).collect();
     slots.sort_by_key(|s| (-sum(&value(&without(*s))), g[*s].is_some()));
     slots.into_iter().for_each(|s| { free.entry(slot_kind(s)).or_insert(s); });
@@ -1011,7 +1016,7 @@ fn suggest(w: &World, u: &Unit, g: &Gear, want: &[usize], q: &str) -> String {
             }
             (!totals(u, &with, &w.skills).overarmed).then(|| (change(&value(&with), &now), slot))
         };
-        let slots = if i.kind == HAND { vec![1, 0] } else { free.get(&i.kind).copied().into_iter().collect() };
+        let slots = if i.kind == HAND { vec![1, 0] } else { free.get(&(i.kind, i.fifth)).copied().into_iter().collect() };
         // A worn item counts against its empty slot, a further copy against the gear worn now.
         let more = who.map_or(1, |w| w.0) > mine.len() as i32;
         let best = slots.into_iter().filter(|_| more).filter_map(try_in).max_by_key(|x| sum(&x.0));
@@ -1025,7 +1030,7 @@ fn suggest(w: &World, u: &Unit, g: &Gear, want: &[usize], q: &str) -> String {
             let (some, more) = worn.split_at(worn.len().min(4));
             let more = if more.is_empty() { String::new() } else { format!(" and {} more", more.len()) };
             let left = who.map_or(0, |w| w.0 - w.1.len() as i32);
-            let place = if i.kind == HAND || i.kind == SHIELD { "hand" } else { SLOTS.get(slot).map_or("materia", |s| s.0) };
+            let place = if i.kind == HAND || i.kind == SHIELD { "hand" } else { SLOTS.get(slot).map_or(if i.fifth { "fifth materia" } else { "materia" }, |s| s.0) };
             let free = if left > 0 && !kept_one { format!(" free{}", if left > 1 { format!(" x{left}") } else { String::new() }) } else { String::new() };
             let (list, mark) = if kept_one { (&mut kept, "worn ") } else { (&mut found, "") };
             list.push((-sum(&gain), format!("{mark}{} {place} {}{free}{}\n", join(&gain, true), i.name, if some.is_empty() { String::new() } else { format!(" [{}{more}]", some.join(", ")) })));
@@ -1080,7 +1085,11 @@ impl<'a> World<'a> {
 pub fn stats_in(root: &str, q: &str) -> String {
     let Ok(save) = std::fs::read_to_string(format!("{root}/state/campaign.json")) else { return "!no save\n".into() };
     let db = Db::new(root.into());
-    let mut w = World::new(&db, &save);
+    let word = q.split_whitespace().next().unwrap_or("");
+    let dv = word.strip_prefix("dv").filter(|n| n.bytes().all(|b| b.is_ascii_digit()));
+    let q = if dv.is_some() { q.trim_start()[word.len()..].trim_start() } else { q };
+    let Some(deck) = deck(&save, dv) else { return format!("!no Dark Visions party {}\n", dv.unwrap_or("")) };
+    let mut w = World::new(&db, &save, deck);
     let (q, stat) = q.rsplit_once('+').map_or((q.trim(), None), |(a, b)| (a.trim(), Some(b.trim())));
     let (q, shift) = q.strip_suffix(" shift").map_or((q, false), |q| (q.trim(), true));
     let want = stat.map(find_stat).unwrap_or_default();
@@ -1143,7 +1152,7 @@ impl<'a> World<'a> {
     }
 }
 
-/// `st [UNIT [shift]] [+STAT]`
+/// `st [dvN] [UNIT [shift]] [+STAT]`
 pub fn stats(q: &str) -> String {
     stats_in(&package_dir(), q)
 }
@@ -1250,7 +1259,7 @@ mod tests {
         let db = Db::new(String::new());
         let card = |own: &str| {
             let save = format!(r#"{{"roster": [{{"instance_id": "1"}}], "party": {{"active_deck": 9, "decks": [{{"id": 9, "loadouts": {{"1": {{"vision_card": "0-71"{own}}}}}}}]}}}}"#);
-            let w = World::new(&db, &save);
+            let w = World::new(&db, &save, deck(&save, None).unwrap());
             [false, true].map(|shift| w.worn(w.roster[0], shift)[6].map(|k| k.1.to_string()))
         };
         assert_eq!(card(""), [Some("71".into()), Some("71".into())]);
@@ -1277,13 +1286,17 @@ mod tests {
         put("data/static/mst_decoded/F_UNIT_MST.ndjson", r#"{"19ykfMgL":"1","3HriTp6B":"100000102","9fW0TePj":"2","woghJa61":"100000102","aU3o2D4t":"30","uk6Wh8mw":"1","yY7U9TsP":"2,41","em5hx4FX":"378,1144,900,450","L0MX7edB":"15,45,150,75","o7Ynu1XP":"14,41,65,32","6tyb58Kc":"13,40,65,32","Y9H6TWnv":"13,39,65,32","sa8Ewx3H":"12,37,65,32"}"#);
         put("data/static/mst_decoded/F_UNIT_GROW_MST.ndjson", r#"{"aU3o2D4t":"30","uk6Wh8mw":"1","7wV3QZ80":"6","UjKF93ok":"17"}"#);
         put("data/static/mst_decoded/F_UNIT_SERIES_LV_ACQUIRE_MST.ndjson", "{\"woghJa61\":\"100000102\",\"2EusAP6T\":\"0\",\"7wV3QZ80\":\"3\",\"1Zsh27mS\":\"100010\"}\n{\"woghJa61\":\"100000102\",\"2EusAP6T\":\"0\",\"7wV3QZ80\":\"7\",\"1Zsh27mS\":\"100010\"}\n");
-        put("data/static/mst_decoded/F_ABILITY_MST.ndjson", r#"{"Ga5V42LZ": "100010", "2kq0BpnD": "1", "KosY4a18": "1", "z1q8AIXD": "1", "Ha9G5sCS": "0,0,0,0,10,0,0"}"#);
+        put("data/static/mst_decoded/F_ABILITY_MST.ndjson", r#"{"Ga5V42LZ": "100010", "2kq0BpnD": "1", "KosY4a18": "1", "z1q8AIXD": "1", "Ha9G5sCS": "0,0,0,0,10,0,0"}
+{"Ga5V42LZ": "100020", "2kq0BpnD": "89", "KosY4a18": "1", "z1q8AIXD": "1", "Ha9G5sCS": "0,500,0,0,0,0"}"#);
+        put("data/static/mst_decoded/F_MATERIA_MST.ndjson", r#"{"H5jBL0Vf": "500", "t42Xb3jV": "100020", "g5bs7Y4j": "1"}"#);
         put("data/static/mst_decoded/F_EQUIP_ITEM_MST.ndjson", "{\"J1YX9kmM\": \"302000100\", \"znGsI4f8\": \"1\", \"8DZGF4Nn\": \"2\", \"9NBV1XCS\": \"15\", \"u2I6pR9T\": \"105,125\"}\n{\"J1YX9kmM\": \"404000200\", \"znGsI4f8\": \"3\", \"8DZGF4Nn\": \"41\", \"Pn5w9dfh\": \"7\"}\n{\"J1YX9kmM\": \"301000100\", \"znGsI4f8\": \"1\", \"8DZGF4Nn\": \"2\", \"9NBV1XCS\": \"5\"}\n{\"J1YX9kmM\": \"302000300\", \"znGsI4f8\": \"1\", \"8DZGF4Nn\": \"2\", \"9NBV1XCS\": \"21\"}\n");
         put("data/static/text_decoded/F_TEXT_UNITS_NAME.ndjson", r#"{"key": "MST_UNIT_NAME_100000102", "v": ["Rain"]}"#);
         put("data/static/text_decoded/F_TEXT_ITEM_EQUIP_NAME.ndjson", "{\"key\": \"MST_EQUIP_ITEM_NAME_302000100\", \"v\": [\"Broadsword\"]}\n{\"key\": \"MST_EQUIP_ITEM_NAME_404000200\", \"v\": [\"Bronze Helm\"]}\n{\"key\": \"MST_EQUIP_ITEM_NAME_302000300\", \"v\": [\"Long Sword\"]}\n");
+        put("data/static/mst_decoded/F_BEAST_STATUS_MST.ndjson", r#"{"Iwfx42Wo": "1", "9fW0TePj": "1", "aU3o2D4t": "30"}"#);
+        put("data/static/text_decoded/F_TEXT_BEAST_NAME.ndjson", r#"{"key": "MST_BEAST_NAME_1", "v": ["Siren"]}"#);
         put("state/campaign.json", r#"{"roster": [{"instance_id": "1", "master_id": "100000102", "level": 6, "equipment": {"1": "302000100", "3": "0"}, "materia": ["0"], "vision_card": "", "shift_equipment": {"1": "302000100", "2": "302000300"}}],
             "party": {"active_deck": 9, "decks": [{"id": 9, "members": [{"member_type": 0, "disp_order": 0, "instance_id": "1"}]}]},
-            "inventory": {"items": [], "equipment": [{"item_id": "404000200", "count": 2}, {"item_id": "301000100", "count": 1}]}, "vision_cards": [], "beasts": [], "beast_decks": {"9": [0]}}"#);
+            "inventory": {"items": [{"item_type": "22", "item_id": "500", "count": 1}], "equipment": [{"item_id": "404000200", "count": 2}, {"item_id": "301000100", "count": 1}]}, "vision_cards": [], "beasts": [], "beast_decks": {"9": [0]}}"#);
         let ask = |q: &str| stats_in(dir.to_str().unwrap(), q);
         let (party, one, def, atk, bad) = (ask(""), ask("rai"), ask("rain +def"), ask("rain +atk"), ask("rain +nope"));
         // The party has its own set of gear.
@@ -1291,14 +1304,26 @@ mod tests {
         let text = std::fs::read_to_string(&save).unwrap();
         std::fs::write(&save, text.replace(r#"{"id": 9, "#, r#"{"id": 9, "loadouts": {"1": {"equipment": {"1": "0", "3": "404000200"}, "materia": ["0"]}}, "#)).unwrap();
         let own_set = ask("");
+        // Dark Visions: party 3 has a set of its own, the chosen party 2 wears the common one.
+        let member = r#""members": [{"member_type": 1, "disp_order": 0, "instance_id": "1"}]"#;
+        let set = |head: &str| format!(r#""loadouts": {{"1": {{"equipment": {{"1": "{head}"}}, "materia": ["0"]}}}}"#);
+        let special = format!(r#""special": {{"8": {{"active_deck": 1, "decks": [{{"id": 1, {member}}}, {{"id": 2, {}, {member}}}], {}, "beast_decks": {{"1": [1]}}}}}}, "active_deck""#, set("302000300"), set("302000100"));
+        std::fs::write(&save, text.replace(r#""active_deck""#, &special).replace(r#""beasts": []"#, r#""beasts": [{"esper_id": 1, "rarity": 1, "level": 1}]"#)).unwrap();
+        let dark = ["dv", "dv2 rain", "dv3", "dv4", "dv0", ""].map(ask);
         std::fs::remove_dir_all(&dir).unwrap();
         let gear = "R Broadsword; L -; head -; body -; acc -; acc -; card -; esper -; materia -";
         assert_eq!(party, format!("1 Rain lv6 leader HP558 MP20 ATK33 DEF17 MAG17 SPR16 | {gear}\n"));
         assert_eq!(one, format!("100000102 Rain 2* lv6/30 leader\n{gear}\nHP558 (508+10%) MP20 (20) ATK33 (18+15) DEF17 (17) MAG17 (17) SPR16 (16)\nstat% (cap 400): hp 10\nBroadsword: sword dmg 105-125%\n"));
+        // The materia for the fifth slot is no help to a unit with one slot.
         assert_eq!(def, format!("Rain def 17\n{gear}\n+7 head Bronze Helm free x2\n"));
         // The sword of the shift set is owned too; the ATK 5 one is worse than the worn one.
         assert_eq!(atk, format!("Rain atk 33\n{gear}\n+6 hand Long Sword [Rain]\nworn +15 hand Broadsword [Rain]\n"));
         assert!(bad.starts_with("!st UNIT +STAT; stats: atk def"));
+        assert!(dark[0].starts_with("1 Rain lv6 HP558 MP20 ATK33 ") && dark[0].contains("| R Broadsword;") && dark[0].contains("esper Siren"), "{}", dark[0]);
+        assert!(dark[1].starts_with("100000102 Rain 2* lv6/30\nR Broadsword;"), "{}", dark[1]);
+        assert!(dark[2].contains("| R Long Sword;") && dark[2].contains("esper -"), "{}", dark[2]);
+        assert_eq!(dark[3..5], ["!no Dark Visions party 4\n", "!no Dark Visions party 0\n"]);
+        assert_eq!(dark[5], party, "the active party stays the normal one");
         assert!(own_set.starts_with("1 Rain lv6 leader HP558 MP20 ATK18 DEF24 MAG17 SPR16 | R -; L -; head Bronze Helm; body -;"), "{own_set}");
     }
 
@@ -1306,7 +1331,7 @@ mod tests {
     fn suggestions_for_the_second_hand_and_a_second_copy() {
         let db = Db::new(String::new());
         let save = r#"{"inventory": {"equipment": [{"item_id": "1", "count": 2}, {"item_id": "2", "count": 1}, {"item_id": "3", "count": 3}]}}"#;
-        let mut w = World::new(&db, save);
+        let mut w = World::new(&db, save, Deck::default());
         let named = |i: Item, name: &str| Item { name: name.into(), ..i };
         w.items = HashMap::from([((0, "1"), named(item(HAND, 2, 100, &[]), "Big")), ((0, "2"), named(item(HAND, 2, 50, &[]), "Small")), ((0, "3"), named(item(5, 60, 10, &[]), "Ring"))]);
         w.skills = Skills::from([("dual".into(), skill(&[(14, "2,3")]))]);
@@ -1323,9 +1348,21 @@ mod tests {
     }
 
     #[test]
+    fn some_materia_fit_the_fifth_slot_only() {
+        let db = Db::new(String::new());
+        let mut w = World::new(&db, r#"{"inventory": {"items": [{"item_type": "22", "item_id": "1", "count": 1}, {"item_type": "22", "item_id": "2", "count": 1}]}}"#, Deck::default());
+        let materia = |name: &str, fifth| Item { name: name.into(), fifth, ..item(MATERIA, 0, 0, &[if fifth { "much" } else { "some" }]) };
+        w.items = HashMap::from([((MATERIA, "1"), materia("Plain", false)), ((MATERIA, "2"), materia("Special", true))]);
+        w.skills = Skills::from([("some".into(), skill(&[(1, "20,0,0,0,0,0")])), ("much".into(), skill(&[(1, "30,0,0,0,0,0")]))]);
+        let ask = |slots: usize| suggest(&w, &unit(&[]), &vec![None; SLOTS.len() + slots], &[FIN], "atk").lines().skip(2).map(String::from).collect::<Vec<_>>();
+        assert_eq!(ask(5), ["+30 fifth materia Special free", "+20 materia Plain free"]);
+        assert_eq!(ask(4), ["+20 materia Plain free"], "a unit without that slot");
+    }
+
+    #[test]
     fn a_suggestion_ends_at_the_cap() {
         let db = Db::new(String::new());
-        let mut w = World::new(&db, r#"{"inventory": {"equipment": [{"item_id": "1", "count": 1}]}}"#);
+        let mut w = World::new(&db, r#"{"inventory": {"equipment": [{"item_id": "1", "count": 1}]}}"#, Deck::default());
         w.items = HashMap::from([((0, "1"), Item { name: "Cape".into(), ..item(5, 60, 0, &["dodge"]) })]);
         w.skills = Skills::from([("dodge".into(), skill(&[(22, "30")])), ("most".into(), skill(&[(22, "90")]))]);
         let ask = |skills: &[&str]| suggest(&w, &Unit { equips: vec![60], ..unit(skills) }, &vec![None; 8], &[EVADE], "evade").lines().nth(2).map(String::from);
