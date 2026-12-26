@@ -330,6 +330,7 @@ directory. This affects all apps. Resizing after launch can crop or freeze the g
   copies: `ROOT=<exvius dir> Q="i rain" cargo test real -- --ignored --nocapture` in `agent/`.
 - `to` (`agent/src/route.rs`) takes the way from the master tables (and the vortex's folders from
   the rule file `event_banner_tree.json`) and finds each place on the screen by its id: every
-  map scene keeps a list of its places, and the node tag of a tile is its position there.
+  map scene keeps a list of its places, and the node tag of a tile is its position there. Only the
+  stages of a Dark Visions domain are found by their names.
 - `st` (`agent/src/stats.rs`) computes stats from the offline save and the master tables. The
   formulas and caps are those of `libgame.so` (`BattleUnitPassive`, `BattleUnit::getTotal*`).

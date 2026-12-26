@@ -1495,12 +1495,14 @@ fn format(scene: &str, w: f32, h: f32, mut els: Vec<El>, all: bool) -> String {
     // Unlabeled touch areas are the units on the field in battle, and invisible helpers on an
     // exploration map.
     let hush = scene.contains("Battle") || scene.ends_with("MapScene");
-    // A stage under a button of the screen cannot be tapped before it is scrolled clear.
-    let under = |i: usize, e: &El| !all && e.k == Kind::Stage && vis[i..].iter().any(|b| matches!(b.k, Kind::Touch | Kind::Off) && area(&b.r) < 0.25 * w * h && contains(&b.r, stage_point(&e.r)));
+    // A stage under a button or the title of the screen cannot be tapped before it is scrolled clear.
+    let covers = |b: &El| matches!(b.k, Kind::Touch | Kind::Off) && area(&b.r) < 0.25 * w * h || b.s == "locationnamebg";
+    let under = |i: usize, e: &El| !all && e.k == Kind::Stage && vis[i..].iter().any(|b| covers(b) && contains(&b.r, stage_point(&e.r)));
+    let hidden: Vec<(usize, [f32; 4], u64)> = vis.iter().enumerate().filter(|(i, e)| under(*i, e)).map(|(i, e)| (i, e.r, parent(e))).collect();
     let mut buttons: Vec<Item> = vis
         .iter()
         .enumerate()
-        .filter(|(i, e)| !under(*i, e))
+        .filter(|(i, _)| !hidden.iter().any(|h| h.0 == *i))
         .map(|(_, e)| e)
         .filter(|e| matches!(e.k, Kind::Touch | Kind::Off | Kind::Talk | Kind::Stage) && area(&e.r) < if e.k == Kind::Talk { 0.5 } else { 0.25 } * w * h)
         .map(|e| Item { r: e.r, tap: Some(tap_point(e)), off: e.k == Kind::Off, talk: matches!(e.k, Kind::Talk | Kind::Stage), dialog: e.k == Kind::Talk, map: (e.k == Kind::Stage).then(|| parent(e)), ..Default::default() })
@@ -1559,6 +1561,8 @@ fn format(scene: &str, w: f32, h: f32, mut els: Vec<El>, all: bool) -> String {
                     b.labels.push(e);
                 }
             }
+            // The name of a stage that cannot be tapped yet: like one that is scrolled out.
+            None if e.k == Kind::Text && hidden.iter().any(|h| contains(&h.1, c) && parent(e) == h.2) => {}
             // Decorative frames never label anything.
             None if e.k != Kind::Anon && !(e.k == Kind::Img && decorative(&e.s)) => loose.push(e),
             None => {}
@@ -2896,6 +2900,10 @@ mod tests {
         let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
         let hud = vec![el(Kind::Stage, [100.0, 100.0, 300.0, 420.0], ""), el(Kind::Touch, [50.0, 150.0, 400.0, 260.0], ""), el(Kind::Text, [120.0, 180.0, 200.0, 210.0], "Quest Report")];
         assert_eq!(format("1AreaScene", 900.0, 1600.0, hud, false), "AreaScene 900 1600\n0 225 205 Quest Report\n");
+        // Nor does one under the title: the map of Dark Visions as it opens.
+        let map = |y: f32| vec![el(Kind::Stage, [270.0, y, 630.0, y + 325.0], ""), el(Kind::Text, [306.0, y + 184.0, 593.0, y + 211.0], "Domain 2"), el(Kind::Img, [0.0, 245.0, 596.0, 347.0], "locationnamebg")];
+        assert_eq!(format("15ParadeAreaScene", 900.0, 1600.0, map(210.0), false), "ParadeAreaScene 900 1600\n");
+        assert_eq!(format("15ParadeAreaScene", 900.0, 1600.0, map(347.0), false), "ParadeAreaScene 900 1600\n0 450 448 Domain 2\n");
     }
 
     #[test]

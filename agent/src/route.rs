@@ -63,10 +63,10 @@ const FOOTER: [&str; 6] = ["home", "unit", "item", "shop", "gacha", "friend"];
 /// What leads out of a page, best first.
 const UP: [&str; 11] = ["return", "close", "Close", "back", "cancel", "no", "home", "menu", "ok", "OK", "Next"];
 /// The scenes that list the quests of a dungeon.
-const QUESTS: [&str; 2] = ["DungeonScene", "GateMissionScene"];
+const QUESTS: [&str; 3] = ["DungeonScene", "GateMissionScene", "ParadeDungeonScene"];
 /// SpDungeonCondMstList::shared(): type and dates of each event.
 const EVENT_CONDITIONS: u64 = 0x3a111e0;
-/// AreaMapManager::shared(): the stages of the area map.
+/// AreaMapManager::shared(): the stages of the area map, also of Dark Visions.
 const AREA_MAP: u64 = 0x3a99310;
 /// cocos2d::Node tag.
 const N_TAG: u64 = 0x1a0;
@@ -143,6 +143,19 @@ impl Folders {
     /// The shortest way to see the tile of a dungeon, or of the first folder about an area.
     fn holding(&self, want: impl Fn(&Tile) -> bool) -> Option<Vec<Step>> {
         self.tiles(want).filter_map(|(folder, _)| self.way(folder, 0)).min_by_key(|w| (w.len(), w[0].id.clone()))
+    }
+
+    /// The way to the map of an area that the tile of another dungeon opens (Dark Visions); its
+    /// dungeons stand in a list that no tile opens.
+    fn mapped(&self, area: &str, dungeon: &str) -> Option<Vec<Step>> {
+        self.tiles(|t| t.dungeon == dungeon && t.opens.is_none()).next()?;
+        let tiles = self.tiles(|t| t.area == area && t.opens.is_none());
+        let ways = tiles.filter_map(|(folder, t)| {
+            let mut way = self.way(folder, 0)?;
+            way.push(Step { kind: "dungeon", id: t.dungeon.clone(), name: t.label.clone().unwrap_or_default(), folder: true });
+            Some(way)
+        });
+        ways.min_by_key(|w| (w.len(), w[w.len() - 1].id.clone()))
     }
 
     /// The folder whose tiles are listed on the screen.
@@ -239,7 +252,7 @@ fn find(db: &Db, only: Option<&str>, want: &str) -> (u8, Vec<Step>) {
         let into = match dungeon {
             "" if f.roots.contains_key(area) => None,
             "" => f.tiles(|t| t.area == area && t.opens.is_some()).find_map(|t| f.way(t.1.opens.as_ref()?, 0)).or_else(|| f.holding(|t| t.area == area)),
-            _ => f.holding(|t| t.dungeon == dungeon && t.opens.is_none()),
+            _ => f.holding(|t| t.dungeon == dungeon && t.opens.is_none()).or_else(|| f.mapped(area, dungeon)),
         };
         way.retain(|s| s.kind != "world" && s.kind != "land" && (into.is_none() || s.kind != "area"));
         (level, vortex(into.unwrap_or_default().into_iter().chain(way).collect()))
@@ -254,7 +267,7 @@ fn tiles() -> Vec<(i32, i32, &'static str, Vec<i32>)> {
     match &*class(s) {
         "10WorldScene" => vec![(10000, 100, "land", column(p(s + 0x5d8), 0x40))],
         "9LandScene" => vec![(10000, 100, "area", column(p(s + 0x5e0), 0x88))],
-        "9AreaScene" => vec![(10000, 1, "dungeon", column(p(base + AREA_MAP + 0x30), 0x24)), (20000, 1, "town", column(p(base + AREA_MAP + 0x38), 0x24))],
+        "9AreaScene" | "15ParadeAreaScene" => vec![(10000, 1, "dungeon", column(p(base + AREA_MAP + 0x30), 0x24)), (20000, 1, "town", column(p(base + AREA_MAP + 0x38), 0x24))],
         "12DungeonScene" => vec![(rd::<i32>(s + 0x470).unwrap_or(0) + 10, 1, "quest", column(p(s + 0x5e8), 0x24))],
         "9GateScene" => vec![(0x6f, 1, "area", column(p(s + 0x658), 0x88))],
         "16GateDungeonScene" => vec![(0x6c, 1, "dungeon", column(p(s + 0x5e8), 0x24))],
@@ -427,7 +440,9 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
         // What lies behind Home's tiles; the bar below them leads to the other pages.
         let carousel = scene == "HomeScene" && !footer;
         let item = |want: &[&str]| item(&screen, want);
-        let next = way.iter().enumerate().rev().find(|(_, s)| s.id.parse().is_ok_and(|id| tiles.iter().any(|t| t.2 == s.kind && t.3.contains(&id))));
+        // A tile of the vortex may have the number of a dungeon on the map that it opens: there it is
+        // another place than the one wanted.
+        let next = way.iter().enumerate().rev().find(|(_, s)| !(s.folder && scene == "ParadeAreaScene") && s.id.parse().is_ok_and(|id| tiles.iter().any(|t| t.2 == s.kind && t.3.contains(&id))));
         let half = item(&[crate::SCORN]).filter(|_| halves && (lost || !left.contains(crate::SCORN)));
         // A map with "skip" is only a scene of the story, which any tap here may start; the button
         // comes after a while. Any other map outside of towns is a quest that is on.
@@ -487,6 +502,20 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
                     left.insert(tab.to_string());
                     p
                 }
+            }
+        } else if scene == "ParadeDungeonScene" && goal.kind == "quest" && tapped.as_ref().is_some_and(|t| t.0 + 2 >= way.len()) {
+            // Dark Visions: a stage is known by its name only.
+            match reach(finger, &|e| (e.k == Kind::Text && e.s == goal.name).then_some(true)).filter(|_| taps < 4) {
+                Some(p) => {
+                    tapped = Some((way.len() - 1, here));
+                    p
+                }
+                None if waits < 4 => {
+                    waits += 1;
+                    screen = crate::stable(500, 3000, 0);
+                    continue;
+                }
+                None => return locked(),
             }
         } else if scene == "WorldScene" && way[0].kind == "world" && !vortex && way[0].id != at[3].to_string() {
             let picture = worlds(&Db::new(package_dir())).into_iter().find(|w| w.0 == way[0].id).map(|w| w.1);
@@ -725,7 +754,7 @@ mod tests {
         text("WORLD_NAME", &[("DUNGEONS_NAME_1", "Lapis"), ("DUNGEONS_NAME_2", "Dimensional Vortex")]);
         text("LAND_NAME", &[("LAND_NAME_11", "Grandshelt")]);
         text("AREA_NAME", &[("AREA_NAME_111", "Grandshelt Isles"), ("AREA_NAME_725", "The Gathering"), ("AREA_NAME_729", "A Promise Beyond Time"), ("AREA_NAME_218", "Cactuar Dunes"), ("AREA_NAME_950", "Daily Challenge"), ("AREA_NAME_1044", "Daily Challenge")]);
-        text("DUNGEON_NAME", &[("DUNGEONS_NAME_72902", "Earth Shrine"), ("DUNGEONS_NAME_11101", "Earth Shrine"), ("DUNGEONS_NAME_21801", "Desert"), ("DUNGEONS_NAME_21802", "Quest of Doom"), ("DUNGEONS_NAME_21803", "Vortex Dungeon 1")]);
+        text("DUNGEON_NAME", &[("DUNGEONS_NAME_72902", "Earth Shrine"), ("DUNGEONS_NAME_11101", "Earth Shrine"), ("DUNGEONS_NAME_21801", "Desert"), ("DUNGEONS_NAME_21802", "Quest of Doom"), ("DUNGEONS_NAME_21803", "Vortex Dungeon 1"), ("DUNGEONS_NAME_95301", "Domain of Fire"), ("DUNGEONS_NAME_95302", "Phantom Domain"), ("DUNGEONS_NAME_96001", "Cruel Creations")]);
         text("TOWN_NAME", &[("TOWN_NAME_1101", "Town of Mitra")]);
         text("MISSION", &[("MISSION_NAME_1110102", "Earth Shrine - Exit"), ("MISSION_NAME_7290201", "Mitra Under Siege")]);
         mst("WORLD", "{\"9Pb24aSy\":\"1\"}\n{\"9Pb24aSy\":\"2\"}\n");
@@ -734,7 +763,7 @@ mod tests {
         g.write("rules/event_archive.json", r#"{"events": [{"area": "1044", "name": "Daily Challenge"}]}"#);
         mst(
             "DUNGEON",
-            "{\"U9iHsau3\":\"72902\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"729\"}\n{\"U9iHsau3\":\"11101\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\"}\n{\"U9iHsau3\":\"21801\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n{\"U9iHsau3\":\"21802\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n{\"U9iHsau3\":\"21803\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n",
+            "{\"U9iHsau3\":\"96001\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"960\"}\n{\"U9iHsau3\":\"95301\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"953\"}\n{\"U9iHsau3\":\"95302\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"953\"}\n{\"U9iHsau3\":\"72902\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"729\"}\n{\"U9iHsau3\":\"11101\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\"}\n{\"U9iHsau3\":\"21801\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n{\"U9iHsau3\":\"21802\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n{\"U9iHsau3\":\"21803\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n",
         );
         mst("TOWN", "{\"Gh92V3Tx\":\"1101\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\"}\n");
         mst(
@@ -743,8 +772,11 @@ mod tests {
         );
         g.write(
             "rules/event_banner_tree.json",
-            r#"{"roots": [{"area_id": "725", "parent_id": "story", "tab": 0}], "parents": {
+            r#"{"roots": [{"area_id": "725", "parent_id": "story", "tab": 0}, {"area_id": "726", "parent_id": "family", "tab": 0}], "parents": {
                 "story": {"area_id": "725", "label": "Story Events", "children": [{"area_id": "729", "dungeon_id": "72901", "parent_id": "campaign_729", "label": "A Promise Beyond Time"}]},
+                "family": {"area_id": "726", "label": "Dark Visions", "children": [{"area_id": "953", "dungeon_id": "95301", "label": "Dark Visions"}, {"area_id": "960", "dungeon_id": "96001", "parent_id": "campaign_960"}]},
+                "campaign_960": {"area_id": "960", "label": "Creations", "children": [{"area_id": "960", "dungeon_id": "96002"}]},
+                "campaign_953": {"area_id": "953", "label": "Visions", "children": [{"area_id": "953", "dungeon_id": "95301"}, {"area_id": "953", "dungeon_id": "95302"}]},
                 "campaign_729": {"area_id": "729", "label": "A Promise Beyond Time", "children": [{"area_id": "729", "dungeon_id": "72901"}, {"area_id": "729", "dungeon_id": "72902"}]}}}"#,
         );
         let db = Db::new(g.to_string());
@@ -764,6 +796,10 @@ mod tests {
         assert_eq!(way("cactuar dunes"), format!("{vortex} > area 218 Cactuar Dunes"), "a tile of the vortex itself");
         assert_eq!(way("story events"), format!("{vortex} > area 725 Story Events"));
         assert_eq!(way("promise beyond"), format!("{vortex} > area 725 Story Events > dungeon 72901 A Promise Beyond Time"));
+        let visions = format!("{vortex} > area 726 Dark Visions");
+        assert_eq!(way("phantom domain"), format!("{visions} > dungeon 95301 Dark Visions > dungeon 95302 Phantom Domain"), "a tile that opens a map");
+        assert_eq!(way("domain of fire"), format!("{visions} > dungeon 95301 Domain of Fire"));
+        assert!(!way("dungeon 96001").contains("96002"), "a tile that opens a folder is no dungeon of a map");
         folders(&db, |f| {
             assert_eq!(f.labels("area", &[725, 218]), [Some("Story Events".into()), None]);
             assert_eq!(f.labels("dungeon", &[72901]), [Some("A Promise Beyond Time".into())], "the folder's tile");
