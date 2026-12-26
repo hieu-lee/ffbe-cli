@@ -141,8 +141,9 @@ items and back. `!.. is used up` means that the limit of the day or week is reac
 
 Travel: `ffbe to earth shrine`, `ffbe to "Dalnakya Cavern - Exit"` or `ffbe to raids` (a folder
 of vortex events) finds the place on the maps, goes back or Home when it is elsewhere, scrolls,
-and changes vortex tabs. Story places win over their copies in the vortex. `!X is not open (way:
-..)` means that the last known step of the way is still locked. `to` never leaves a running quest.
+and changes vortex tabs; where it does not see the place, it sets their season menu to All Events.
+Story places win over their copies in the vortex. `!X is not open (way: ..)` means that the last
+known step of the way is still locked. `to` never leaves a running quest.
 
 Battle: foes are items with their HP; tap one to make it the `+target`. A unit panel reads
 `name LB-gauge hp/max mp cmd=`. Tap the panel to act with its queued command (`cmd=attack` by

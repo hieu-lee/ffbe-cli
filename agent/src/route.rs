@@ -460,6 +460,8 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
             continue;
         } else if let Some(p) = item(&["close"]).filter(|_| scene == "WorldScene" && way[0].id == at[3].to_string()) {
             p // the window that changes the world lies over the lands
+        } else if let Some(p) = unfilter(&screen, next.is_some()).filter(|_| vortex && way.len() > 1 && scene.starts_with("Gate") && taps < 4) {
+            p
         } else if let Some((i, step)) = next {
             let goal = step.id.parse().ok().map(|id| (step.kind, id));
             match reach(finger, &|e| place(&tiles, e).map(|p| Some(p) == goal)) {
@@ -562,6 +564,19 @@ fn item(screen: &str, want: &[&str]) -> Option<(f32, f32)> {
     }).next())
 }
 
+/// Where to tap to choose a season in the menu of the vortex or of the summons, which stays as the
+/// player left it: its entry in the open menu, else the menu's button unless that names it already.
+fn choose(screen: &str, season: &str) -> Option<(f32, f32)> {
+    let menu = || item(screen, &["\u{25bc}*"]).filter(|_| item(screen, &[&format!("{season} \u{25bc}")]).is_none());
+    item(screen, &[&format!("{season} (*")]).or_else(menu)
+}
+
+/// Where to tap so that the vortex lists every event. `listed`: a tile of the way is there already.
+fn unfilter(screen: &str, listed: bool) -> Option<(f32, f32)> {
+    // The open menu lies over the tiles.
+    choose(screen, "All Events").filter(|_| !listed || item(screen, &["All Events (*"]).is_some())
+}
+
 /// `to banner NAME|ID`: open the page of a summon banner.
 fn to_banner(finger: &mut Option<Finger>, q: &str) -> String {
     let Some([id, name, season, tab]) = summon::listed(&Db::new(package_dir()), q) else { return format!("!no banner '{}'\n", q.trim()) };
@@ -579,7 +594,6 @@ fn to_banner(finger: &mut Option<Finger>, q: &str) -> String {
         let banners = banners();
         let is = |b: &(u64, String)| b.1.split(' ').next() == Some(&id);
         let tile = |e: &El| banners.iter().find(|b| b.0 == e.node && e.k == Kind::Touch).map(is);
-        let (menu, entry) = (item(&screen, &["\u{25bc}*"]), format!("{season} (*"));
         let tap = if let Some(p) = reach(finger, &tile) {
             crate::mark();
             return crate::gesture(finger, p, p, 60);
@@ -591,9 +605,7 @@ fn to_banner(finger: &mut Option<Finger>, q: &str) -> String {
                 continue; // drags get lost when the machine is busy
             }
             return format!("!{id} {name} {}\n", if off { "is used up" } else { "is covered: close the window first" });
-        } else if let Some(p) = item(&screen, &[&entry]) {
-            p
-        } else if let Some(p) = menu.filter(|_| item(&screen, &[&format!("{season} \u{25bc}")]).is_none()) {
+        } else if let Some(p) = choose(&screen, &season) {
             p
         } else if let Some(p) = tabs.find_map(|t| item(&screen, &[t])) {
             p
@@ -667,6 +679,17 @@ mod tests {
         let mut els = vec![el(Kind::Touch, ""), el(Kind::Cover, ""), el(Kind::Img, "[event_1]")];
         write_captions(&mut els, |e| (e.k == Kind::Touch).then(|| "1 Raid Summon".into()));
         assert_eq!(els.iter().map(|e| e.s.as_str()).collect::<Vec<_>>(), ["", "", "1 Raid Summon"]);
+    }
+
+    #[test]
+    fn a_season_of_the_vortex_gives_way_to_all_events() {
+        let season = "GateDungeonScene\n0 40 40 return\n1 700 250 Permanent \u{25bc}\n2 450 700 Monthly Fortune Hunt\n";
+        assert_eq!(unfilter(season, false), Some((700.0, 250.0)));
+        assert_eq!(unfilter(season, true), None, "the season has the wanted event");
+        let open = "GateDungeonScene\n0 700 250 Permanent \u{25bc}\n1 700 330 All Events (177)\n2 700 390 Permanent (3)\n";
+        assert_eq!(unfilter(open, false), Some((700.0, 330.0)));
+        assert_eq!(unfilter(open, true), Some((700.0, 330.0)), "the open menu lies over the events");
+        assert_eq!(unfilter(&season.replace("Permanent", "All Events"), false), None);
     }
 
     #[test]
