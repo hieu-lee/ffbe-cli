@@ -279,7 +279,7 @@ fn tiles() -> Vec<(i32, i32, &'static str, Vec<i32>)> {
 /// One number field of each object in a cocos2d::__Array.
 fn column(array: u64, field: u64) -> Vec<i32> {
     let a = p(array + 0x30); // ccArray {count, capacity, items}
-    let (n, items) = (rd::<i64>(a).unwrap_or(0).clamp(0, 5000) as u64, p(a + 0x10));
+    let (n, items) = (rd::<i64>(a).unwrap_or(0).clamp(0, 50_000) as u64, p(a + 0x10)); // the events: 11,557
     (0..n).map(|i| rd(p(items + 8 * i) + field).unwrap_or(0)).collect()
 }
 
@@ -291,6 +291,28 @@ fn tab(area: i32) -> Option<&'static str> {
     let kind = event.and_then(|i| [0, 0, 1, 3, 2, 4].get(usize::try_from(*column(conditions, 0x24).get(i)?).ok()?).copied());
     let tab = kind.or_else(|| folders(&Db::new(package_dir()), |f| Some(f.roots.get(&area.to_string())?.1)))?;
     TABS.get(tab).copied()
+}
+
+/// The page of the vortex lists an open folder without quests of its own (Awakening Quest) only
+/// while it is new: a tap on a tab, and every minute the page itself, lists the rest again without
+/// it. For such a first step of the way: its tab, and the other folders of that tab, as each way
+/// out of a folder makes the page anew.
+fn dropped(way: &[Step], areas: &[i32]) -> Option<(&'static str, Vec<i32>)> {
+    let step = way.get(1).filter(|s| s.kind == "area")?;
+    let area = step.id.parse().ok().filter(|a| !areas.contains(a))?;
+    let (own, doors) = folders(&Db::new(package_dir()), |f| {
+        let own = f.roots.get(&step.id)?.1;
+        Some((own, f.roots.iter().filter(|r| r.1 .1 == own).filter_map(|r| r.0.parse().ok()).filter(|a| areas.contains(a)).collect()))
+    })?;
+    column(game_base()? + EVENT_CONDITIONS, 0x28).contains(&area).then_some((*TABS.get(own)?, doors))
+}
+
+/// Whether a list of dungeons is not that of a folder on a tab of the vortex.
+fn foreign(folder: &Step, dungeons: &[i32]) -> bool {
+    folder.kind == "area" && folders(&Db::new(package_dir()), |f| {
+        let Some((_, own)) = f.roots.get(&folder.id).and_then(|r| f.folders.get(&r.0)) else { return false };
+        dungeons.iter().any(|d| !own.iter().any(|t| t.dungeon.parse() == Ok(*d)))
+    })
 }
 
 /// The place that a drawn element stands for.
@@ -409,6 +431,9 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
     let mut before: Option<(_, u32)> = None;
     // The last dialog tapped: one that stays is no story ("Welcome!" of a shop).
     let mut told = String::new();
+    // How often a folder was opened only to make the vortex's page anew, or by mistake, and whether
+    // it is open.
+    let (mut renewed, mut aside) = (0, false);
     let mut screen = crate::stable(250, 6000, 1500);
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(110) {
@@ -421,6 +446,11 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
             at[3] = world;
         }
         let here = (scene.clone(), at, tiles.iter().flat_map(|t| t.3.clone()).collect::<Vec<_>>());
+        // The page of the vortex may sort its list again under the drawn tiles: then another folder opens.
+        if scene == "GateDungeonScene" && renewed < 5 && tapped.as_ref().is_some_and(|(i, _)| tiles.first().is_some_and(|t| foreign(&way[*i], &t.3))) {
+            (aside, tapped) = (true, None);
+            renewed += 1;
+        }
         let opened = tapped.as_ref().is_some_and(|(step, from)| {
             here != *from
                 && match goal.kind {
@@ -468,6 +498,9 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
             continue; // the game starts
         } else if let Some([w, h]) = crate::frame_size().filter(|_| scene == "TitleScene") {
             (0.5 * w, 0.65 * h) // clear of its buttons
+        } else if let Some(p) = item(&["return"]).filter(|_| aside && scene != "GateScene") {
+            aside = false;
+            p
         } else if waits < 8 && !tiles.is_empty() && !scan(View::All).is_ok_and(|(_, cx)| cx.out.iter().any(|e| place(&tiles, e).is_some())) {
             // The list or map is still being drawn.
             waits += 1;
@@ -480,6 +513,11 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
         } else if let Some((i, step)) = next {
             let goal = step.id.parse().ok().map(|id| (step.kind, id));
             match reach(finger, &|e| place(&tiles, e).map(|p| Some(p) == goal)) {
+                Some(_) if self::tiles() != tiles => {
+                    // The page made or sorted its list anew meanwhile: that tile is another one now.
+                    screen = crate::stable(250, 3000, 0);
+                    continue;
+                }
                 Some(p) => {
                     tapped = Some((i, here));
                     p
@@ -522,6 +560,21 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
             // The picture lies on its button; that of a closed world is not one to tap.
             let tile = |e: &El| if Some(&e.s) == picture.as_ref() { Some(true) } else { (e.k == Kind::Touch).then_some(false) };
             let Some(p) = item(&["worldchoice"]).or_else(|| reach(finger, &tile)).filter(|_| taps < 4) else { return locked() };
+            p
+        } else if let Some((tab, doors)) = tiles.first().filter(|_| scene == "GateScene" && renewed < 5).and_then(|t| dropped(&way, &t.3)) {
+            let door = |e: &El| place(&tiles, e).map(|(_, id)| doors.contains(&id));
+            let on = screen.lines().any(|l| l.ends_with(&format!(" {tab} +selected")));
+            let Some(p) = (if on { reach(finger, &door) } else { item(&[tab]) }).filter(|_| taps < 4 && self::tiles() == tiles) else {
+                if waits < 3 {
+                    // The tiles of the last tab may still be sliding out, or the list is a new one.
+                    waits += 1;
+                    screen = crate::stable(400, 3000, 0);
+                    continue;
+                }
+                return locked();
+            };
+            (aside, tapped) = (on, None);
+            renewed += u32::from(on);
             p
         } else if let Some(p) = item(&["sp_dungeon"]).filter(|_| vortex) {
             p

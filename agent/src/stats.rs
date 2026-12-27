@@ -1135,8 +1135,8 @@ pub fn stats_in(root: &str, q: &str) -> String {
 }
 
 impl<'a> World<'a> {
-    /// Owned units a query names: a party slot 1-6, else by name part or unit id; exact names,
-    /// then party members, then high levels first.
+    /// Owned units a query names: a party slot 1-6, else by name part or unit id; members of
+    /// the party first, then exact names, then high levels.
     fn find(&self, q: &str) -> Vec<(&'a str, bool)> {
         if let Some(p) = q.parse::<usize>().ok().and_then(|n| self.party.get(n.checked_sub(1)?)) {
             return vec![*p];
@@ -1145,7 +1145,7 @@ impl<'a> World<'a> {
         let mut hits: Vec<_> = self.roster.iter().filter_map(|u| {
             let name = self.unit_name(u).to_lowercase();
             let slot = self.party.iter().find(|p| std::ptr::eq(p.0, *u));
-            (name.contains(&q) || raw(u, "master_id") == q).then(|| ((name != q, slot.is_none(), -int(raw(u, "level"))), *u, slot.is_some_and(|s| s.1)))
+            (name.contains(&q) || raw(u, "master_id") == q).then(|| ((slot.is_none(), name != q, -int(raw(u, "level"))), *u, slot.is_some_and(|s| s.1)))
         }).collect();
         hits.sort_by_key(|h| h.0);
         hits.into_iter().map(|h| (h.1, h.2)).collect()
@@ -1310,6 +1310,14 @@ mod tests {
         let special = format!(r#""special": {{"8": {{"active_deck": 1, "decks": [{{"id": 1, {member}}}, {{"id": 2, {}, {member}}}], {}, "beast_decks": {{"1": [1]}}}}}}, "active_deck""#, set("302000300"), set("302000100"));
         std::fs::write(&save, text.replace(r#""active_deck""#, &special).replace(r#""beasts": []"#, r#""beasts": [{"esper_id": 1, "rarity": 1, "level": 1}]"#)).unwrap();
         let dark = ["dv", "dv2 rain", "dv3", "dv4", "dv0", ""].map(ask);
+        // A member of the party comes before a unit outside of it with exactly the name.
+        for (file, one, other) in [("mst_decoded/F_UNIT_MST", "100000102", "100000202"), ("text_decoded/F_TEXT_UNITS_NAME", "100000102\", \"v\": [\"Rain", "100000202\", \"v\": [\"Crimson Rain")] {
+            let file = dir.join(format!("data/static/{file}.ndjson"));
+            let row = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(&file, format!("{row}\n{}\n", row.replace(one, other))).unwrap();
+        }
+        std::fs::write(&save, text.replace(r#""roster": ["#, r#""roster": [{"instance_id": "2", "master_id": "100000202", "level": 6}, "#).replace(r#""instance_id": "1"}]}]"#, r#""instance_id": "2"}]}]"#)).unwrap();
+        let member = ask("rain");
         std::fs::remove_dir_all(&dir).unwrap();
         let gear = "R Broadsword; L -; head -; body -; acc -; acc -; card -; esper -; materia -";
         assert_eq!(party, format!("1 Rain lv6 leader HP558 MP20 ATK33 DEF17 MAG17 SPR16 | {gear}\n"));
@@ -1324,6 +1332,7 @@ mod tests {
         assert!(dark[2].contains("| R Long Sword;") && dark[2].contains("esper -"), "{}", dark[2]);
         assert_eq!(dark[3..5], ["!no Dark Visions party 4\n", "!no Dark Visions party 0\n"]);
         assert_eq!(dark[5], party, "the active party stays the normal one");
+        assert!(member.starts_with("also: #2 Rain lv6\n100000202 Crimson Rain "), "{member}");
         assert!(own_set.starts_with("1 Rain lv6 leader HP558 MP20 ATK18 DEF24 MAG17 SPR16 | R -; L -; head Bronze Helm; body -;"), "{own_set}");
     }
 

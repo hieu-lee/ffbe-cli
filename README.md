@@ -143,6 +143,8 @@ items and back. `!.. is used up` means that the limit of the day or week is reac
 Travel: `ffbe to earth shrine`, `ffbe to "Dalnakya Cavern - Exit"` or `ffbe to raids` (a folder
 of vortex events) finds the place on the maps, goes back or Home when it is elsewhere, scrolls,
 and changes vortex tabs; where it does not see the place, it sets their season menu to All Events.
+The vortex lists the folder Awakening Quest only while its page is new; `to` then opens another
+folder and comes back.
 Story places win over their copies in the vortex. `!X is not open (way: ..)` means that the last
 known step of the way is still locked. `to` never leaves a running quest.
 
@@ -213,8 +215,8 @@ ellesperis`, `ffbe i life orb /drop`.
 - `x9` before a mission line counts equal missions. Long lists end with `+N more`; with a
   `/TEXT` they are complete.
 - `own trust evade` lists the trust rewards (TMR and STMR) of the owned units that say `evade`, with
-  the progress of each; before them stand the trust moogles you have. `(from 7*)` = the unit
-  has to be 7* or Neo Vision first.
+  the progress of each; before them stand the trust moogles you have, with `only for X` where they
+  work for one reward. `(from 7*)` = the unit has to be 7* or Neo Vision first.
 - `own gear sword` lists what the save has. `(2 worn)` counts equipped copies, also of materia,
   vision cards, and the espers of the active party. Each party keeps its own gear, so `own`
   and `st` tell what the units wear in the active one; the rest is free there. The parties of

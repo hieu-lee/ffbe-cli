@@ -39,6 +39,8 @@ enum F {
     Made(&'static str, &'static str),
     Ref(&'static str, &'static str, &'static str),
     Rule(&'static str, &'static str),
+    /// Who may join the party of a quest, or what its entry costs.
+    Party(&'static str),
     Names(&'static str, &'static str),
     /// The units that can wear a piece of gear.
     Wearers(&'static str),
@@ -194,7 +196,7 @@ const KINDS: &[Kind] = &[
     ] },
     Kind { tag: "quest", num: "", name: ("DUNGEON_NAME", "MST_DUNGEONS_NAME_"), mst: ("DUNGEON", "U9iHsau3"), fields: &[
         rows("MISSION", "qo3PECw6", "U9iHsau3", "", &[
-            Text("{}:", "qo3PECw6", "MISSION", "MST_MISSION_NAME_"), V("{}NRG", "B6kyCQ9M"), V("{} rank exp", "B6H34Mea"), V("{} gil", "7UR4J2SE"),
+            Text("{}:", "qo3PECw6", "MISSION", "MST_MISSION_NAME_"), V("{}NRG", "B6kyCQ9M"), V("{} rank exp", "B6H34Mea"), V("{} unit exp (shared)", "C2Hani5g"), V("{} gil", "7UR4J2SE"), Party("Kn03YQLk"),
             list("objectives: {}", "CHALLENGE", "V36ygRYs", "qo3PECw6", "", &[
                 Text("{}", "V36ygRYs", "CHALLENGE_NAME", "MST_CHALLENGE_NAME_"), Goods("= {}", "dX6cor8j"),
             ]),
@@ -592,6 +594,33 @@ impl Db {
         String::new()
     }
 
+    /// The rule of a quest "TYPE:x:VALUE:..,TYPE:..": the units it takes, a party of its own, or what
+    /// each entry costs. Empty for a rule of another kind.
+    fn party_rule(&self, id: &str) -> String {
+        let rule = field(&self.mst("RULE", "Nd1B6ioG").get(id), "Pzn5h0Ga").unwrap_or_default();
+        let one = |part: &str| {
+            let v: Vec<&str> = part.split(':').collect();
+            let names = |name: &dyn Fn(&str) -> String| {
+                // The forms of a unit share its name; some categories have none.
+                let mut all: Vec<String> = Vec::new();
+                v[2..].iter().map(|id| Some(name(id)).filter(|n| !n.is_empty()).unwrap_or(format!("category {id}"))).for_each(|n| if !all.contains(&n) { all.push(n) });
+                all.join("/")
+            };
+            let (head, list) = match v[..] {
+                ["1001", "1", _, ..] => ("party with", names(&|id| self.name("unit", id))),
+                ["1001", _, _, ..] => ("party only of", names(&|id| self.name("unit", id))),
+                ["1003", _, _, ..] => ("party only of", names(&|id| self.text("GAME_TITLE_NAME", "MST_GAME_TITLE_NAME_", id)) + " units"),
+                ["1021", _, _, ..] => ("party only of", names(&|id| self.rule(id)) + " units"),
+                ["1013", _, stars, ..] => ("party only of", format!("units that start with {stars}*")),
+                ["1014", ..] => ("party", "given by the quest".into()),
+                ["12001" | "12002", num, id, n, ..] => ("costs", self.goods(&format!("{num}:{id}:{n}"))),
+                _ => return None,
+            };
+            Some(format!("{head} {list}"))
+        };
+        rule.split(',').filter_map(one).collect::<Vec<_>>().join(", ")
+    }
+
     /// Kind and row of a skill id: an ability, magic, LB or ("b" + id) esper skill.
     pub fn skill_row(&self, id: &str) -> Option<(&'static str, String)> {
         if let Some(id) = id.strip_prefix('b') {
@@ -718,6 +747,7 @@ impl Show<'_> {
                     let v = v.split(',').filter(|r| !r.starts_with("2000000")).map(|r| db.rule(r)).filter(|r| !r.is_empty());
                     (*p, v.collect::<Vec<_>>().join(", "))
                 }
+                Party(k) => ("{}", db.party_rule(&get(k))),
                 Wearers(k) => ("only for {}", self.wearers(&get(k))),
                 Names(p, k) => (*p, get(k).split(',').map(|i| db.skill_name(i)).collect::<Vec<_>>().join(", ")),
                 Text(p, k, table, prefix) => (*p, clean(&db.text(table, prefix, &get(k)))),
@@ -1296,15 +1326,22 @@ fn own_in(root: &str, q: &str) -> String {
 /// `want` (lower case) in the line; before them the moogles that raise trust.
 fn trust(db: &Db, save: &str, want: &str) -> String {
     let percent = |points: &str| points.trim_matches('"').parse::<u32>().unwrap_or(0) / 10;
-    // Trust moogles by what they give; the best progress of each unit, with the number of them.
-    let mut moogles: [BTreeMap<u32, u32>; 2] = Default::default();
+    // Trust moogles by the only reward they work for ("" = any) and by what they give; the best
+    // progress of each unit, with the number of them.
+    let mut moogles: [BTreeMap<String, BTreeMap<u32, u32>>; 2] = Default::default();
     let mut units: BTreeMap<String, (u32, [u32; 2])> = BTreeMap::new();
     for u in members(part(save, "roster")) {
         let id = field(u, "master_id").unwrap_or_default();
         let points = members(part(u, "affinity_points"));
         let points = [0, 1].map(|i| points.get(i).map_or(0, |p| percent(p)));
         if let Some(i) = ["904", "906"].iter().position(|p| id.starts_with(p)) {
-            *moogles[i].entry(points[i]).or_default() += 1;
+            // "70:0:0:.." or nothing: for every unit.
+            let only = members(part(u, "affinity_info")).iter().find_map(|x| {
+                let (num, rest) = x.trim_matches('"').split_once(':')?;
+                let id = rest.split(':').next()?;
+                (num != "70").then(|| db.goods_name(num, id))
+            });
+            *moogles[i].entry(only.unwrap_or_default()).or_default().entry(points[i]).or_default() += 1;
             continue;
         }
         let e = units.entry(id).or_default();
@@ -1312,8 +1349,10 @@ fn trust(db: &Db, save: &str, want: &str) -> String {
     }
     let mut o = String::new();
     for (name, m) in ["trust moogles", "super trust moogles"].iter().zip(&moogles) {
-        let m: Vec<String> = m.iter().rev().map(|(percent, n)| format!("{percent}% x{n}")).collect();
-        let _ = writeln!(o, "{name}: {}", if m.is_empty() { "none".into() } else { m.join(", ") });
+        let list = |m: &BTreeMap<u32, u32>| m.iter().rev().map(|(percent, n)| format!("{percent}% x{n}")).collect::<Vec<_>>().join(", ");
+        let any = m.get("").map_or("none".into(), list);
+        let only: String = m.iter().filter(|m| !m.0.is_empty()).map(|(reward, m)| format!("; only for {reward}: {}", list(m))).collect();
+        let _ = writeln!(o, "{name}: {any}{only}");
     }
     // What players call an effect may also stand in a name.
     let has = |line: &str, word: &str| line.contains(word) || match word {
@@ -1801,8 +1840,9 @@ pub mod tests {
         let g = game("trust");
         g.write("data/static/mst_decoded/F_UNIT_MST.ndjson", "{\"3HriTp6B\":\"100000202\",\"9fW0TePj\":\"5\",\"9mu4boy7\":\"21:302000100:1:1000:10:30:50\",\"C74EmZ1I\":\"21:302000100:1:1000:0:0:500\"}\n");
         g.write("state/campaign.json", r#"{"roster":[{"master_id":"100000202","affinity_points":["","0"]},{"master_id":"100000202","affinity_points":["130",""]},
-            {"master_id":"904000105","affinity_points":["1000",""]},{"master_id":"904000105","affinity_points":["500",""]},{"master_id":"904000105","affinity_points":["1000",""]}]}"#);
-        let moogles = "trust moogles: 100% x2, 50% x1\nsuper trust moogles: none\n";
+            {"master_id":"904000105","affinity_points":["1000",""]},{"master_id":"904000105","affinity_points":["500",""]},{"master_id":"904000105","affinity_points":["1000",""],"affinity_info":["70:0:0:1000:0:0:0",""]},
+            {"master_id":"904000103","affinity_points":["50",""],"affinity_info":["21:302000100:1:1000:10:30:50",""]}]}"#);
+        let moogles = "trust moogles: 100% x2, 50% x1; only for Broadsword: 5% x1\nsuper trust moogles: none\n";
         assert_eq!(own_in(&g, "trust mastery sword"), format!("{moogles}STMR 0% Lasswell x2 (from 7*): 302000100 gear Broadsword sword atk12; Edge Mastery: LB dmg+50%\nTMR 13% Lasswell x2: 302000100 gear Broadsword sword atk12; Edge Mastery: LB dmg+50%\n"));
         g.write("data/static/mst_decoded/F_EQUIP_ITEM_MST.ndjson", "{\"J1YX9kmM\":\"302000100\",\"zPu2iUK8\":\"1\"}\n");
         assert_eq!(own_in(&g, "trust death lasswell").matches("KO immune").count(), 2);
@@ -1921,6 +1961,28 @@ pub mod tests {
         assert_eq!(info_in(&g, "quest 33"), o, "the number of a level shows its quest");
         assert_eq!(info_in(&g, "33"), "!no match\n", "only when asked for a quest");
         assert!(info_in(&g, "quest chamber /room").ends_with("Room 33: 5NRG\n"), "a filter leaves nothing out");
+    }
+
+    #[test]
+    fn a_quest_tells_who_may_join() {
+        let g = game("party-rule");
+        g.write("data/static/text_decoded/F_TEXT_DUNGEON_NAME.ndjson", "{\"key\":\"MST_DUNGEONS_NAME_1\",\"v\":[\"Raid\"]}\n");
+        g.write("data/static/text_decoded/F_TEXT_GAME_TITLE_NAME.ndjson", "{\"key\":\"MST_GAME_TITLE_NAME_10006\",\"v\":[\"FFVI\"]}\n");
+        g.write("data/static/text_decoded/F_TEXT_UNIT_SUB_CATEGORY_NAME.ndjson", "{\"key\":\"MST_UNIT_SUB_CATEGORY_NAME_5\",\"v\":[\"Wind\"]}\n{\"key\":\"MST_UNIT_SUB_CATEGORY_NAME_6\",\"v\":[\"Dark\"]}\n");
+        g.write("data/static/text_decoded/F_TEXT_MISSION.ndjson", "{\"key\":\"MST_MISSION_NAME_9\",\"v\":[\"Lv1\"]}\n");
+        g.write("data/static/mst_decoded/F_MISSION_MST.ndjson", "{\"qo3PECw6\":\"9\",\"U9iHsau3\":\"1\",\"B6kyCQ9M\":\"5\",\"Kn03YQLk\":\"7\"}\n");
+        for (rule, told) in [
+            ("1003:0:10006", " party only of FFVI units"),
+            ("1021:0:5:6", " party only of Wind/Dark units"),
+            ("1021:0:7:5", " party only of category 7/Wind units"),
+            ("1001:1:100000202,1001:0:100000202:100000202", " party with Lasswell, party only of Lasswell"),
+            ("1014:2022", " party given by the quest"),
+            ("12001:21:302000100:2", " costs Broadsword x2"),
+            ("13001:167:300501:7000", ""),
+        ] {
+            g.write("data/static/mst_decoded/F_RULE_MST.ndjson", &format!("{{\"Nd1B6ioG\":\"7\",\"Pzn5h0Ga\":\"{rule}\"}}\n"));
+            assert_eq!(info_in(&g, "quest raid"), format!("1 quest Raid\nLv1: 5NRG{told}\n"));
+        }
     }
 
     /// Manual run on real tables: `ROOT=<exvius dir> Q="i rain" cargo test real -- --ignored --nocapture`.
