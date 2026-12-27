@@ -200,6 +200,7 @@ const KINDS: &[Kind] = &[
             list("objectives: {}", "CHALLENGE", "V36ygRYs", "qo3PECw6", "", &[
                 Text("{}", "V36ygRYs", "CHALLENGE_NAME", "MST_CHALLENGE_NAME_"), Goods("= {}", "dX6cor8j"),
             ]),
+            list("hints: {}", "CAPTURE", "1tA8EWxe", "qo3PECw6", "", &[Text("{}", "1tA8EWxe", "CAPTURE_INFO", "MST_CAPTURE_INFO_")]),
         ]),
     ] },
     Kind { tag: "shop", num: "", name: ("TOWN_STORE", "MST_TOWNSTORE_NAME_"), mst: ("TOWN_STORE", "Z20mNDvL"), fields: &[
@@ -722,9 +723,12 @@ pub fn shorten(names: &mut Vec<String>, all: bool) {
     }
 }
 
+/// The start of the line with the hints of the game, the last one of a mission.
+const HINTS: &str = "\nhints: ";
+
 /// Text on one line, without markup.
 pub fn clean(s: &str) -> String {
-    strip(&s.replace("<br>", " ")).split_whitespace().collect::<Vec<_>>().join(" ")
+    strip(&s.replace("<br>", " ").replace("<br/>", " ")).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Details of one row while its fields are written.
@@ -839,7 +843,8 @@ impl Show<'_> {
                         rows.retain(|l| field(l, "Q1n9iYgz").is_some_and(|to| !from.contains(&to)));
                     }
                     let mut joined: Vec<String> = Vec::new();
-                    let mut blocks: Vec<(String, usize)> = Vec::new();
+                    // Equal blocks are counted; one without hints is equal to one with them.
+                    let mut blocks: Vec<(String, String, usize)> = Vec::new();
                     for l in rows {
                         let row_id = field(&l, r.key).unwrap_or_default();
                         let n = self.lines.len();
@@ -848,9 +853,15 @@ impl Show<'_> {
                             // A row with skills has its parts on the skill lines.
                             if !parts.is_empty() && !r.fields.iter().any(|f| matches!(f, Skills(..))) {
                                 let block = std::iter::once(parts).chain(self.lines.drain(n..)).collect::<Vec<_>>().join("\n");
-                                match blocks.iter_mut().find(|b| b.0 == block) {
-                                    Some(b) => b.1 += 1,
-                                    None => blocks.push((block, 1)),
+                                let (block, hints) = block.find(HINTS).map_or((block.as_str(), ""), |i| block.split_at(i));
+                                match blocks.iter_mut().find(|b| b.0 == block && (b.1 == hints || b.1.is_empty() || hints.is_empty())) {
+                                    Some(b) => {
+                                        b.2 += 1;
+                                        if b.1.is_empty() {
+                                            b.1 = hints.into();
+                                        }
+                                    }
+                                    None => blocks.push((block.into(), hints.into(), 1)),
                                 }
                             }
                         } else if !parts.is_empty() && !joined.contains(&parts) {
@@ -858,11 +869,26 @@ impl Show<'_> {
                         }
                     }
                     self.cut(&mut joined, r.fields.iter().any(|f| matches!(f, Offer | Product | Made(..))));
-                    let mut blocks = blocks.into_iter().map(|(b, n)| if n > 1 { format!("x{n} {b}") } else { b }).collect();
+                    // The levels of one fight often share their hints: these get a number and stand only
+                    // once, unless a filter may hide that place.
+                    let shared = |hints: &str| self.filter.is_empty() && !hints.is_empty() && blocks.iter().filter(|b| b.1 == hints).count() > 1;
+                    let mut told: Vec<&str> = Vec::new();
+                    let mut blocks = blocks.iter().map(|(b, hints, n)| {
+                        let hints = match told.iter().position(|t| t == hints) {
+                            Some(i) => format!("{HINTS}as {}", i + 1),
+                            None if shared(hints) => {
+                                told.push(hints);
+                                hints.replacen(':', &format!(" {}:", told.len()), 1)
+                            }
+                            None => hints.clone(),
+                        };
+                        if *n > 1 { format!("x{n} {b}{hints}") } else { format!("{b}{hints}") }
+                    }).collect();
                     shorten(&mut blocks, !self.filter.is_empty());
                     self.lines.extend(blocks.iter().flat_map(|b| b.split('\n')).map(String::from));
                     if !joined.is_empty() {
-                        self.lines.push(r.join.replace("{}", &joined.join(", ")));
+                        let between = if r.table == "CAPTURE" { " " } else { ", " }; // hints are sentences
+                        self.lines.push(r.join.replace("{}", &joined.join(between)));
                     }
                     continue;
                 }
@@ -1202,7 +1228,7 @@ fn search(db: &Db, q: &str, only: Option<&'static Kind>, owned: &dyn Fn(&str) ->
 }
 
 /// `i [KIND] NAME|ID [/TEXT]`: details of the best match and a list of the others. `/TEXT`
-/// keeps only the lines with that text.
+/// keeps only the lines with that text, of a quest whole missions.
 pub fn info(q: &str) -> String {
     info_in(&package_dir(), q)
 }
@@ -1295,8 +1321,10 @@ fn info_in(root: &str, q: &str) -> String {
         let _ = write!(o, " {}", head.join(" "));
     }
     o.push('\n');
-    for l in show.lines.iter().filter(|l| l.to_lowercase().contains(&show.filter)) {
-        o.push_str(l);
+    // The objectives and hints of a mission go with its name.
+    let more = |l: &String| k.tag == "quest" && ["objectives: ", "hints"].iter().any(|p| l.starts_with(p));
+    for lines in show.lines.chunk_by(|_, next| more(next)).filter(|lines| lines.iter().any(|l| l.to_lowercase().contains(&show.filter))) {
+        o.push_str(&lines.join("\n"));
         o.push('\n');
     }
     if filter.is_empty() {
@@ -2048,10 +2076,11 @@ pub mod tests {
         assert_eq!(info_in(&g, "quest 33"), o, "the number of a level shows its quest");
         assert_eq!(info_in(&g, "33"), "!no match\n", "only when asked for a quest");
         assert!(info_in(&g, "quest chamber /room").ends_with("Room 33: 5NRG\n"), "a filter leaves nothing out");
+        assert_eq!(info_in(&g, "quest chamber /room 12"), "1 quest Chamber\nx3 Room 12: 5NRG\nobjectives: No items = lapis x20\n", "a mission stays whole");
     }
 
     #[test]
-    fn a_quest_tells_who_may_join() {
+    fn a_quest_tells_who_may_join_and_the_hints_of_the_game() {
         let g = game("party-rule");
         g.write("data/static/text_decoded/F_TEXT_DUNGEON_NAME.ndjson", "{\"key\":\"MST_DUNGEONS_NAME_1\",\"v\":[\"Raid\"]}\n");
         g.write("data/static/text_decoded/F_TEXT_GAME_TITLE_NAME.ndjson", "{\"key\":\"MST_GAME_TITLE_NAME_10006\",\"v\":[\"FFVI\"]}\n");
@@ -2070,6 +2099,17 @@ pub mod tests {
             g.write("data/static/mst_decoded/F_RULE_MST.ndjson", &format!("{{\"Nd1B6ioG\":\"7\",\"Pzn5h0Ga\":\"{rule}\"}}\n"));
             assert_eq!(info_in(&g, "quest raid"), format!("1 quest Raid\nLv1: 5NRG{told}\n"));
         }
+        // The hints of the game about the fight; an equal mission without them is counted with it.
+        let capture = |id: u32, quest: u32| format!("{{\"1tA8EWxe\":\"{id}\",\"qo3PECw6\":\"{quest}\"}}\n");
+        let text = |id: u32, text: &str| format!("{{\"key\":\"MST_CAPTURE_INFO_{id}\",\"v\":[\"{text}\"]}}\n");
+        g.write("data/static/mst_decoded/F_CAPTURE_MST.ndjson", &(capture(91, 9) + &capture(92, 9) + &capture(93, 11) + &capture(93, 12)));
+        g.write("data/static/text_decoded/F_TEXT_CAPTURE_INFO.ndjson", &(text(91, "Weakness: <color=255:0:0>Light</color><br/>Clear at 50% HP.") + &text(92, "Fast.") + &text(93, "Slow.")));
+        g.write("data/static/text_decoded/F_TEXT_MISSION.ndjson", &[8, 9, 10, 11, 12].map(|id| format!("{{\"key\":\"MST_MISSION_NAME_{id}\",\"v\":[\"Lv{}\"]}}\n", id / 12 + 1)).concat());
+        g.write("data/static/mst_decoded/F_MISSION_MST.ndjson", &[8, 9, 10, 11, 12].map(|id| format!("{{\"qo3PECw6\":\"{id}\",\"U9iHsau3\":\"1\",\"B6kyCQ9M\":\"5\"}}\n")).concat());
+        assert_eq!(info_in(&g, "quest raid"), "1 quest Raid\nx3 Lv1: 5NRG\nhints: Weakness: Light Clear at 50% HP. Fast.\nLv1: 5NRG\nhints 1: Slow.\nLv2: 5NRG\nhints: as 1\n");
+        // A filter keeps the whole of a mission.
+        assert_eq!(info_in(&g, "quest raid /fast"), "1 quest Raid\nx3 Lv1: 5NRG\nhints: Weakness: Light Clear at 50% HP. Fast.\n");
+        assert_eq!(info_in(&g, "quest raid /lv2"), "1 quest Raid\nLv2: 5NRG\nhints: Slow.\n");
     }
 
     #[test]

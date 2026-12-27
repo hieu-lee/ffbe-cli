@@ -50,7 +50,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               banner NAME|ID = the page of a summon banner;
               other commands may follow; quote a name that holds a command word (map)
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
-              as 'id kind name'; /TEXT = only lines with that text (/from, /chain, /drop;
+              as 'id kind name'; /TEXT = only lines with that text, of a quest whole missions
+              (/from, /chain, /drop;
               /new = quest objectives with this reward that you have not met yet, /new all;
               /ai = the rules a monster follows, /hp9000 = its version with that HP;
               /board = the way to the killers on an esper's board, /board atk+ = to other nodes)
@@ -219,8 +220,9 @@ ellesperis`, `ffbe i life orb /drop`.
   locked; `ffbe to ID` tells.
 - Drops need slow tables: they show with `/drop`, or when nothing else gives the item. A
   banner that has a unit in its pool but does not feature it is not listed.
-- `x9` before a mission line counts equal missions. Long lists end with `+N more`; with a
-  `/TEXT` they are complete.
+- `x9` before a mission line counts equal missions. `hints:` is what the game itself says about the
+  fight, such as a weakness or an early end; `hints: as 2` = the text at `hints 2:`. Long lists end
+  with `+N more`; with a `/TEXT` they are complete, and of a quest it keeps whole missions.
 - `own trust evade` lists the trust rewards (TMR and STMR) of the owned units that say `evade`, with
   the progress of each; before them stand the trust moogles you have, with `only for X` where they
   work for one reward. `(from 7*)` = the unit has to be 7* or Neo Vision first.

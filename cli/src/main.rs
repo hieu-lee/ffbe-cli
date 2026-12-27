@@ -36,7 +36,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               banner NAME|ID = the page of a summon banner;
               other commands may follow; quote a name that holds a command word (map)
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
-              as 'id kind name'; /TEXT = only lines with that text (/from, /chain, /drop;
+              as 'id kind name'; /TEXT = only lines with that text, of a quest whole missions
+              (/from, /chain, /drop;
               /new = quest objectives with this reward that you have not met yet, /new all;
               /ai = the rules a monster follows, /hp9000 = its version with that HP;
               /board = the way to the killers on an esper's board, /board atk+ = to other nodes)
