@@ -43,7 +43,7 @@ file tells how to use them to play well. Read it once in full, then act.
 | --- | --- |
 | Any quest, dungeon, town, event, page | `ffbe to NAME`, from anywhere outside a quest |
 | What does this place give? | `ffbe i quest NAME` (energy, EXP, who may join, objectives, lapis) |
-| Where is this monster, item, or material? | `ffbe i NAME /fought`, `/from`, `/drop` |
+| Where is this monster, item, or material? | `ffbe i NAME /fought`, `/from`, `/drop`; `/new` = quest objectives not met yet that give it |
 | What do I have? | `ffbe own unit`, `own gear`, `own card`, `own esper`, `own item NAME` |
 | How strong is my party? | `ffbe st` |
 

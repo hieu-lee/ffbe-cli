@@ -51,6 +51,7 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               other commands may follow; quote a name that holds a command word (map)
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
               as 'id kind name'; /TEXT = only lines with that text (/from, /chain, /drop;
+              /new = quest objectives with this reward that you have not met yet, /new all;
               /ai = the rules a monster follows, /hp9000 = its version with that HP;
               /board = the way to the killers on an esper's board, /board atk+ = to other nodes)
               KIND = unit gear materia card esper item key magic abi lb recipe quest shop
@@ -130,7 +131,8 @@ Options: `(on)` and `(off)` before a line are marks to tap, and `+unselected` is
 On the start page of a quest, `ffbe t repeatsetting t ON num max t OK t departure` lets the game repeat
 the quest by itself, until `t repeatswitch` in a battle.
 
-Gear: `ffbe t unit t Rain t equip t "lhand Empty" t "Leather Shield"` puts on one piece; `st rain +def`
+Gear: `ffbe t unit t Rain t equip t "lhand Empty" t "Leather Shield"` puts on one piece (`(worn by X)`
+in the list = another unit has it; of the copies on the screen `t` takes a free one first); `st rain +def`
 tells which. The esper slot is under the unit on the `UnitTop` screen (`no esper`). `ffbe to craft t
 createequip` lists what can be forged, one recipe per line.
 
@@ -210,6 +212,11 @@ ellesperis`, `ffbe i life orb /drop`.
   to all nodes with that text instead. `(1,-2)` is the place of a node; the board on the screen
   names its nodes in the same way, so that `ffbe t "(1,-2)"` taps it. It drags the
   board there first when the node is out of sight.
+- `ffbe i super trust moogle /new` reads the save: the objectives left with this reward, the biggest
+  first, as `x5 QUEST-ID QUEST: objective; energy`; 20 of them, or all with `/new all`. Behind the
+  energy stands how much a trust moogle gives (`50%`) or the one unit that it works for (`only for
+  X`), and who may join or what the entry costs, if there is such a rule. The quest may still be
+  locked; `ffbe to ID` tells.
 - Drops need slow tables: they show with `/drop`, or when nothing else gives the item. A
   banner that has a unit in its pool but does not feature it is not listed.
 - `x9` before a mission line counts equal missions. Long lists end with `+N more`; with a

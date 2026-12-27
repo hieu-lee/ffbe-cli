@@ -263,7 +263,7 @@ fn text(json: &str) -> Option<String> {
         match c {
             '"' => return Some(out),
             '\\' => match it.next()? {
-                'n' => out.push(' '),
+                'n' | 't' => out.push(' '),
                 'u' => {
                     let hex = |it: &mut std::str::Chars| u32::from_str_radix(&it.take(4).collect::<String>(), 16).ok();
                     let mut c = hex(&mut it)?;
@@ -570,11 +570,33 @@ impl Db {
         }
     }
 
+    /// What a trust moogle among the goods gives, and in words: "10:904000105:1:100:1:0:PATTERN" and
+    /// "10:906000105:1:100:1:0:0:0:1PATTERN" so much trust ("50%"); with a unit in place of the
+    /// pattern "only for UNIT", by an amount that no table has.
+    fn moogle(&self, goods: &[&str]) -> Option<(u32, String)> {
+        if goods[0] != "10" || !goods.get(1)?.starts_with("90") {
+            return None;
+        }
+        let what = goods.get(6..)?.last()?;
+        let what = what.strip_prefix('1').filter(|_| what.len() == 10).unwrap_or(what);
+        // As the shops that sell them say.
+        let patterns = [("100000001", 5), ("100000002", 10), ("100000005", 1), ("100000006", 100), ("100000008", 50), ("100000050", 50), ("100000100", 100)];
+        if let Some((_, percent)) = patterns.iter().find(|p| p.0 == what) {
+            return Some((*percent, format!("{percent}%")));
+        }
+        // The unit may be given in a rarity that it does not have, the last digit.
+        let group = what.get(..8)?;
+        let rarities = (1..=7).map(|rarity| format!("{group}{rarity}"));
+        let (unit, _) = std::iter::once(what.to_string()).chain(rarities).map(|id| (self.name("unit", &id), id)).find(|(name, id)| name != id)?;
+        Some((1, format!("only for {unit}")))
+    }
+
     /// Goods list "kind:id:count,..." as "Name x3, ...".
     pub fn goods(&self, csv: &str) -> String {
         let one = |g: &str| {
-            let v: Vec<&str> = g.trim().split(':').collect();
-            let n = self.goods_name(v[0], v.get(1)?);
+            let v: Vec<&str> = g.split(':').map(str::trim).collect();
+            let moogle = self.moogle(&v).map(|m| format!(" ({})", m.1)).unwrap_or_default();
+            let n = self.goods_name(v[0], v.get(1)?) + &moogle;
             Some(match v.get(2) {
                 None | Some(&"1") => n,
                 Some(c) => format!("{n} x{c}"),
@@ -680,6 +702,17 @@ pub fn card_ids(worn: &str) -> (&str, &str) {
     worn.trim_matches('"').split_once('-').unwrap_or_else(|| (worn.trim_matches('"'), worn.trim_matches('"')))
 }
 
+/// The ids of a thing of the kind `num`: for a unit, also those of its base and shifted form.
+fn forms(num: &str, id: &str, row: &str) -> Vec<String> {
+    let mut ids = vec![id.to_string()];
+    if num == "10" {
+        ids.extend(["JPW8Vs40", "woghJa61"].iter().filter_map(|k| field(row, k)).filter(|v| v != "0"));
+        ids.sort();
+        ids.dedup();
+    }
+    ids
+}
+
 /// Keep the first 20 names and count the others, unless `all`.
 pub fn shorten(names: &mut Vec<String>, all: bool) {
     let more = names.len().saturating_sub(20);
@@ -704,6 +737,8 @@ struct Show<'a> {
     /// Kind of the thing shown; look for drops; the currency written last.
     num: &'static str,
     drops: bool,
+    /// Asked with "/new": other sources, slow to find, are not shown.
+    new: bool,
     /// The `/TEXT` filter (lower case): long lists keep what has it, others are complete.
     filter: String,
     currency: String,
@@ -777,7 +812,9 @@ impl Show<'_> {
                     ("at shop {}", shop.and_then(|l| field(&l, "Z20mNDvL")).map(|s| format!("{s}{}", self.closed(&s))).unwrap_or_default())
                 }
                 From => {
-                    self.from(id, row);
+                    if !self.new {
+                        self.from(id, row);
+                    }
                     continue;
                 }
                 Node => {
@@ -876,12 +913,7 @@ impl Show<'_> {
 
     /// Everything that gives this thing; for a unit, also as its base and shifted form.
     fn from(&mut self, id: &str, row: &str) {
-        let mut ids = vec![id.to_string()];
-        if self.num == "10" {
-            ids.extend(["JPW8Vs40", "woghJa61"].iter().filter_map(|k| field(row, k)).filter(|v| v != "0"));
-            ids.sort();
-            ids.dedup();
-        }
+        let ids = forms(self.num, id, row);
         // Units a ticket buys: their banners may give the ticket.
         let mut buys: Vec<String> = Vec::new();
         if self.num == "20" {
@@ -1226,8 +1258,11 @@ fn info_in(root: &str, q: &str) -> String {
     }
     let Some(best) = found.first() else { return "!no match\n".into() };
     let k = best.kind;
-    let mut show = Show { db: &db, lines: Vec::new(), seen: HashSet::new(), refs: Vec::new(), num: k.num, drops: filter.starts_with("drop"), filter: filter.to_lowercase(), currency: String::new() };
-    let head = show.row(&best.id, &db.mst(k.mst.0, k.mst.1).get(&best.id), k.fields, false);
+    let mut show = Show { db: &db, lines: Vec::new(), seen: HashSet::new(), refs: Vec::new(), num: k.num, drops: filter.starts_with("drop"), new: !k.num.is_empty() && ["new", "new all"].contains(&filter.to_lowercase().as_str()), filter: filter.to_lowercase(), currency: String::new() };
+    let row = db.mst(k.mst.0, k.mst.1).get(&best.id);
+    let head = show.row(&best.id, &row, k.fields, false);
+    // Things of one name are often one thing for a player: the rarities of a unit, the moogles.
+    let same_name = || found.iter().filter(|m| m.kind.tag == k.tag && m.name == best.name).map(|m| m.id.clone());
     if k.tag == "banner" {
         show.lines = summon::banner(&db, &best.id, !filter.is_empty());
     }
@@ -1244,9 +1279,15 @@ fn info_in(root: &str, q: &str) -> String {
             show.lines.extend(monster::esper(&db, &best.name).map(|f| f.clone() + &crate::route::hidden(&f)));
         }
     }
+    if show.new {
+        let mut ids = forms(k.num, &best.id, &row);
+        ids.extend(same_name());
+        show.lines = unearned(&db, k.num, &ids, show.filter == "new all");
+        show.filter.clear();
+        show.refs.clear();
+    }
     if k.tag == "monster" {
-        let ids: Vec<String> = found.iter().filter(|m| m.kind.tag == k.tag && m.name == best.name).map(|m| m.id.clone()).collect();
-        show.monster(&ids, &best.name);
+        show.monster(&same_name().collect::<Vec<_>>(), &best.name);
     }
     show.unlocked();
     let mut o = format!("{} {} {}", best.id, k.tag, best.name);
@@ -1262,6 +1303,52 @@ fn info_in(root: &str, q: &str) -> String {
         o.push_str(&others(&found));
     }
     o
+}
+
+/// The quest objectives that give one of these things of the kind `num` and that the save has not
+/// met yet, those that give most first, 20 of them or `all`; whether a quest is open is another question.
+fn unearned(db: &Db, num: &str, ids: &[String], all: bool) -> Vec<String> {
+    let save = std::fs::read_to_string(format!("{}/state/campaign.json", db.root)).unwrap_or_default();
+    let done = part(part(&save, "progress"), "cleared_challenges"); // {"quest": ["objective", ..]}
+    let mut found: Vec<(u32, u32, String)> = Vec::new();
+    db.mst("CHALLENGE", "V36ygRYs").each(|row| {
+        // "kind:id:count,..", some with spaces in it.
+        let goods = field(row, "dX6cor8j").unwrap_or_default();
+        let goods: Vec<Vec<&str>> = goods.split(',').map(|g| g.split(':').map(str::trim).collect::<Vec<_>>()).filter(|g| g[0] == num && g.get(1).is_some_and(|id| ids.iter().any(|i| i == id))).collect();
+        if goods.is_empty() {
+            return;
+        }
+        let moogle = goods.iter().find_map(|g| db.moogle(g));
+        let count: u32 = goods.iter().map(|g| g.get(2).and_then(|n| n.parse().ok()).unwrap_or(1)).sum();
+        let get = |k: &str| field(row, k).unwrap_or_default();
+        let (id, quest) = (get("V36ygRYs"), get("qo3PECw6"));
+        if members(part(done, &quest)).iter().any(|c| c.trim_matches('"') == id) {
+            return;
+        }
+        let mission = db.mst("MISSION", "qo3PECw6").get(&quest);
+        if mission.is_empty() {
+            return; // left over from a quest that the game does not have
+        }
+        let energy = field(&mission, "B6kyCQ9M").and_then(|e| e.parse().ok()).unwrap_or(0);
+        let name = clean(&db.text("MISSION", "MST_MISSION_NAME_", &quest));
+        let goal = clean(&db.text("CHALLENGE_NAME", "MST_CHALLENGE_NAME_", &id));
+        let mut line = format!("x{count} {quest} {name}: {goal}; {energy}NRG");
+        if let Some((_, what)) = &moogle {
+            let _ = write!(line, "; {what}");
+        }
+        let rule = db.party_rule(&field(&mission, "Kn03YQLk").unwrap_or_default());
+        if !rule.is_empty() {
+            let _ = write!(line, "; {rule}");
+        }
+        found.push((count * moogle.map_or(1, |m| m.0), energy, line));
+    });
+    found.sort_by_key(|f| (std::cmp::Reverse(f.0), f.1));
+    if found.is_empty() {
+        return vec!["no quest objective left that gives it".into()];
+    }
+    let mut lines = found.into_iter().map(|f| f.2).collect();
+    shorten(&mut lines, all);
+    lines
 }
 
 /// The attack that a name or id stands for, as `decode` reads it from its row: an ability,
@@ -1375,7 +1462,7 @@ fn trust(db: &Db, save: &str, want: &str) -> String {
             let (Some(k), Some(thing)) = (part.next().and_then(|num| KINDS.iter().find(|k| k.num == num)), part.next()) else { continue };
             // Its effects, without where it comes from.
             let end = k.fields.iter().position(|f| matches!(f, Rows(r) if matches!(r.table, "RECIPE" | "UNIT"))).unwrap_or(k.fields.len());
-            let mut show = Show { db, lines: Vec::new(), seen: HashSet::new(), refs: Vec::new(), num: k.num, drops: false, filter: String::new(), currency: String::new() };
+            let mut show = Show { db, lines: Vec::new(), seen: HashSet::new(), refs: Vec::new(), num: k.num, drops: false, new: false, filter: String::new(), currency: String::new() };
             let head = show.row(thing, &db.mst(k.mst.0, k.mst.1).get(thing), &k.fields[..end], false);
             show.unlocked();
             let many = if *count > 1 { format!(" x{count}") } else { String::new() };
@@ -1805,7 +1892,7 @@ pub mod tests {
     fn long_lists_are_cut_or_filtered_by_entry() {
         let db = Db::new(String::new());
         let cut = |filter: &str| {
-            let show = Show { db: &db, lines: Vec::new(), seen: HashSet::new(), refs: Vec::new(), num: "", drops: false, filter: filter.into(), currency: String::new() };
+            let show = Show { db: &db, lines: Vec::new(), seen: HashSet::new(), refs: Vec::new(), num: "", drops: false, new: false, filter: filter.into(), currency: String::new() };
             let mut v: Vec<String> = (1..=30).map(|i| format!("Potion {i}")).collect();
             show.cut(&mut v, false);
             (v.len(), v.pop().unwrap())
@@ -1983,6 +2070,61 @@ pub mod tests {
             g.write("data/static/mst_decoded/F_RULE_MST.ndjson", &format!("{{\"Nd1B6ioG\":\"7\",\"Pzn5h0Ga\":\"{rule}\"}}\n"));
             assert_eq!(info_in(&g, "quest raid"), format!("1 quest Raid\nLv1: 5NRG{told}\n"));
         }
+    }
+
+    #[test]
+    fn objectives_that_are_left_are_listed_by_what_they_give() {
+        let g = game("new");
+        g.write("data/static/text_decoded/F_TEXT_MISSION.ndjson", "{\"key\":\"MST_MISSION_NAME_8\",\"v\":[\"Cave\"]}\n{\"key\":\"MST_MISSION_NAME_9\",\"v\":[\"Peak\"]}\n");
+        g.write("data/static/text_decoded/F_TEXT_CHALLENGE_NAME.ndjson", "{\"key\":\"MST_CHALLENGE_NAME_81\",\"v\":[\"No items\"]}\n{\"key\":\"MST_CHALLENGE_NAME_91\",\"v\":[\"No KOs\"]}\n");
+        g.write("data/static/mst_decoded/F_MISSION_MST.ndjson", "{\"qo3PECw6\":\"8\",\"B6kyCQ9M\":\"5\"}\n{\"qo3PECw6\":\"9\",\"B6kyCQ9M\":\"6\",\"Kn03YQLk\":\"7\"}\n");
+        g.write("data/static/mst_decoded/F_RULE_MST.ndjson", "{\"Nd1B6ioG\":\"7\",\"Pzn5h0Ga\":\"1013:0:3\"}\n");
+        let row = |id: u32, quest: u32, goods: &str| format!("{{\"V36ygRYs\":\"{id}\",\"qo3PECw6\":\"{quest}\",\"dX6cor8j\":\"{goods}\"}}\n");
+        g.write("data/static/mst_decoded/F_CHALLENGE_MST.ndjson", &(row(81, 8, "21:302000100:2") + &row(82, 8, "21:302000100:9") + &row(91, 9, "50:1:20,\\t21:302000100 :5") + &row(71, 7, "21:302000100:9") + &row(92, 9, "21:3020001000:7")));
+        g.write("state/campaign.json", r#"{"roster":[],"progress":{"cleared_challenges":{"8":["82"]}}}"#);
+        let list = info_in(&g, "broadsword /new");
+        assert_eq!(list.lines().skip(1).collect::<Vec<_>>(), ["x5 9 Peak: No KOs; 6NRG; party only of units that start with 3*", "x2 8 Cave: No items; 5NRG"], "{list}");
+        g.write("state/campaign.json", r#"{"roster":[],"progress":{"cleared_challenges":{"8":["81","82"],"9":["91"]}}}"#);
+        assert!(info_in(&g, "broadsword /new").ends_with("\nno quest objective left that gives it\n"));
+        // A quest gives a unit in its lowest form; a long list is cut.
+        g.write("data/static/text_decoded/F_TEXT_UNITS_NAME.ndjson", "{\"key\":\"MST_UNIT_NAME_100000202\",\"v\":[\"Lasswell\"]}\n{\"key\":\"MST_UNIT_NAME_100000203\",\"v\":[\"Lasswell\"]}\n");
+        g.write("data/static/mst_decoded/F_CHALLENGE_MST.ndjson", &(row(81, 8, "10:100000202:1") + &row(91, 9, "10:100000203:1")));
+        g.write("state/campaign.json", r#"{"roster":[{"master_id":"100000203"}]}"#);
+        g.write("data/static/mst_decoded/F_UNIT_MST.ndjson", "{\"3HriTp6B\":\"100000203\",\"woghJa61\":\"100000202\"}\n");
+        assert_eq!(["lasswell /new", "100000203 /new"].map(|q| info_in(&g, q).lines().filter(|l| l.starts_with("x1 ")).count()), [2, 2], "by name or number");
+        g.write("data/static/mst_decoded/F_CHALLENGE_MST.ndjson", &(0..25).map(|i| row(100 + i, 8, "10:100000202:1")).collect::<String>());
+        let count = |q: &str| info_in(&g, q).lines().filter(|l| l.starts_with("x1 ")).count();
+        assert_eq!((count("lasswell /new"), count("lasswell /new all")), (20, 25));
+        assert!(info_in(&g, "lasswell /new").ends_with("\n+5 more\n"));
+    }
+
+    #[test]
+    fn a_trust_moogle_tells_how_much_it_gives_or_for_whom() {
+        let g = game("moogle");
+        let name = |id: &str, name: &str| format!("{{\"key\":\"MST_UNIT_NAME_{id}\",\"v\":[\"{name}\"]}}\n");
+        g.write("data/static/text_decoded/F_TEXT_UNITS_NAME.ndjson", &(name("904000103", "Trust Moogle") + &name("100000202", "Lasswell") + &name("100000215", "Dark Lasswell") + &name("100000264", "Precis")));
+        g.write("data/static/text_decoded/F_TEXT_MISSION.ndjson", "{\"key\":\"MST_MISSION_NAME_8\",\"v\":[\"Cave\"]}\n");
+        g.write("data/static/text_decoded/F_TEXT_CHALLENGE_NAME.ndjson", "{\"key\":\"MST_CHALLENGE_NAME_81\",\"v\":[\"No items\"]}\n");
+        g.write("data/static/mst_decoded/F_MISSION_MST.ndjson", "{\"qo3PECw6\":\"8\",\"B6kyCQ9M\":\"5\"}\n");
+        // The unit may be given in a rarity without a name; numbers near each other may be different units.
+        let row = |goods: &str| format!("{{\"V36ygRYs\":\"81\",\"qo3PECw6\":\"8\",\"dX6cor8j\":\"10:904000103:{goods}\"}}\n");
+        for (goods, what) in [
+            ("1:100:1:0:100000202", "only for Lasswell"),
+            ("1:100:1:0:100000201", "only for Lasswell"),
+            ("1:100:1:0:0:0:1100000201", "only for Lasswell"),
+            ("1:100:1:0:100000214", "only for Dark Lasswell"),
+            ("1:100:1:0:0:0:1100000264", "only for Precis"),
+            ("1:100:1:0:100000005", "1%"),
+            ("1:100:1:0:0:0:1100000100", "100%"),
+        ] {
+            g.write("data/static/mst_decoded/F_CHALLENGE_MST.ndjson", &row(goods));
+            assert_eq!(info_in(&g, "trust moogle /new").lines().last(), Some(format!("x1 8 Cave: No items; 5NRG; {what}").as_str()));
+            assert_eq!(Db::new(g.to_string()).goods(&format!("10:904000103:{goods}")), format!("Trust Moogle ({what})"));
+        }
+        assert_eq!(Db::new(g.to_string()).goods("10:904000103:2,10:100000202:1"), "Trust Moogle x2, Lasswell");
+        g.write("data/static/mst_decoded/F_CHALLENGE_MST.ndjson", &(row("2:100:1:0:100000002") + &row("1:100:1:0:100000008")));
+        let list = info_in(&g, "trust moogle /new");
+        assert_eq!(list.lines().skip(1).collect::<Vec<_>>(), ["x1 8 Cave: No items; 5NRG; 50%", "x2 8 Cave: No items; 5NRG; 10%"], "the most trust first");
     }
 
     /// Manual run on real tables: `ROOT=<exvius dir> Q="i rain" cargo test real -- --ignored --nocapture`.

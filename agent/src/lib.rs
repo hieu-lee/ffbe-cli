@@ -1429,8 +1429,8 @@ impl Item<'_> {
         let stems: Vec<String> = l.iter().filter(|e| e.k == Kind::Text).map(|e| stem(e)).filter(|s| s.len() == 4).collect();
         l.retain(|e| e.k != Kind::Cap || e.s.starts_with("cmd=") || !stems.iter().any(|s| e.s.to_lowercase().contains(s)));
         let mut l: Vec<&str> = reading_order(l).iter().map(|e| e.s.as_str()).collect();
-        // Queued battle commands ("cmd=attack") go last so the name leads.
-        l.sort_by_key(|t| t.starts_with("cmd="));
+        // Queued battle commands ("cmd=attack") and who wears it go last so the name leads.
+        l.sort_by_key(|t| t.starts_with("cmd=") || t.starts_with("(worn by "));
         // Mission stars read as a count.
         let star = |t: &str| t == "★" || t == "☆";
         let (won, all) = (l.iter().filter(|t| **t == "★").count(), l.iter().filter(|t| star(t)).count());
@@ -1462,6 +1462,15 @@ fn format(scene: &str, w: f32, h: f32, mut els: Vec<El>, all: bool) -> String {
                 badges.push(c);
             } else if e.k == Kind::Text && badges.iter().any(|b| (b.0 - c.0).abs() < 6.0 && (b.1 - c.1).abs() < 20.0) {
                 e.s = format!("+pick{}", e.s);
+            }
+        }
+    }
+    // The lists to choose gear, materia and cards from show a small face on what a unit wears.
+    if scene.ends_with("EquipListScene") || scene.ends_with("MateriaListScene") {
+        for e in &mut els {
+            if let Some(id) = e.s.strip_prefix("[unit_icon_").and_then(|s| s.strip_suffix(']')) {
+                e.s = format!("(worn by {})", data::unit_name(id).as_deref().unwrap_or(id));
+                e.k = Kind::Text;
             }
         }
     }
@@ -2774,6 +2783,19 @@ mod tests {
             false,
         );
         assert_eq!(out, "S 900 1600\n0 400 531 A vortex between dimensions reachable only by visions.\n1 200 715 Tower of Earth\n");
+    }
+
+    #[test]
+    fn a_list_to_equip_from_tells_who_wears_a_piece() {
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let row = || vec![
+            el(Kind::Touch, [450.0, 700.0, 880.0, 850.0], ""),
+            el(Kind::Anon, [810.0, 715.0, 865.0, 755.0], "[unit_icon_7]"),
+            el(Kind::Text, [560.0, 730.0, 780.0, 760.0], "Celestite Rod"),
+            el(Kind::Text, [560.0, 790.0, 700.0, 820.0], "MAG +190"),
+        ];
+        assert_eq!(format("15ChangeEquipListScene", 900.0, 1600.0, row(), false), "ChangeEquipListScene 900 1600\n0 665 775 Celestite Rod MAG +190 (worn by 7)\n");
+        assert_eq!(format("8UnitList", 900.0, 1600.0, row(), false), "UnitList 900 1600\n0 665 775 Celestite Rod MAG +190\n");
     }
 
     #[test]

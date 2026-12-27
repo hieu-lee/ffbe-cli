@@ -826,10 +826,13 @@ impl<'a> World<'a> {
             if self.party.iter().any(|p| std::ptr::eq(p.0, *u)) {
                 x.lead = leader_bonus(&col(&lead, "SVT5aU9n"), &col(&bonus, "2kq0BpnD"), &col(&bonus, "Ha9G5sCS"), &x.cats);
             }
-            // Pots, limit-break doors, EX bonus and NV EX levels are separate parts of the base.
+            // Over-levels (1% of the unit's own stats each), pots (with what the doors allow), EX bonus
+            // and NV EX levels are separate parts of the base.
             let ex = int(raw(u, "nv_ex_level"));
+            let over = int(raw(u, "limit_ex_level"));
+            x.base.iter_mut().for_each(|b| *b += *b * over / 100);
             let mut add = |v: &[i32]| HMADMS.iter().zip(v).for_each(|(s, v)| x.base[*s] += v);
-            for k in ["stat_pots", "stat_doors", "exbonus_stats"] {
+            for k in ["stat_pots", "exbonus_stats"] {
                 add(&members(part(u, k)).into_iter().map(int).collect::<Vec<_>>());
             }
             if ex > 0 {
@@ -1310,6 +1313,9 @@ mod tests {
         let special = format!(r#""special": {{"8": {{"active_deck": 1, "decks": [{{"id": 1, {member}}}, {{"id": 2, {}, {member}}}], {}, "beast_decks": {{"1": [1]}}}}}}, "active_deck""#, set("302000300"), set("302000100"));
         std::fs::write(&save, text.replace(r#""active_deck""#, &special).replace(r#""beasts": []"#, r#""beasts": [{"esper_id": 1, "rarity": 1, "level": 1}]"#)).unwrap();
         let dark = ["dv", "dv2 rain", "dv3", "dv4", "dv0", ""].map(ask);
+        // Over-levels raise the unit's own stats; the pots already hold what the doors allow.
+        std::fs::write(&save, text.replace(r#""level": 6,"#, r#""level": 6, "limit_ex_level": 10, "stat_pots": [5, 0, 3, 0, 0, 0], "stat_doors": [2, 0, 1, 0, 0, 0],"#)).unwrap();
+        let trained = ask("");
         // A member of the party comes before a unit outside of it with exactly the name.
         for (file, one, other) in [("mst_decoded/F_UNIT_MST", "100000102", "100000202"), ("text_decoded/F_TEXT_UNITS_NAME", "100000102\", \"v\": [\"Rain", "100000202\", \"v\": [\"Crimson Rain")] {
             let file = dir.join(format!("data/static/{file}.ndjson"));
@@ -1332,6 +1338,7 @@ mod tests {
         assert!(dark[2].contains("| R Long Sword;") && dark[2].contains("esper -"), "{}", dark[2]);
         assert_eq!(dark[3..5], ["!no Dark Visions party 4\n", "!no Dark Visions party 0\n"]);
         assert_eq!(dark[5], party, "the active party stays the normal one");
+        assert!(trained.starts_with("1 Rain lv6 leader HP619 MP22 ATK37 "), "{trained}"); // 508 + 50 + 5, 18 + 1 + 3
         assert!(member.starts_with("also: #2 Rain lv6\n100000202 Crimson Rain "), "{member}");
         assert!(own_set.starts_with("1 Rain lv6 leader HP558 MP20 ATK18 DEF24 MAG17 SPR16 | R -; L -; head Bronze Helm; body -;"), "{own_set}");
     }

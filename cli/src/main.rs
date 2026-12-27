@@ -37,6 +37,7 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               other commands may follow; quote a name that holds a command word (map)
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
               as 'id kind name'; /TEXT = only lines with that text (/from, /chain, /drop;
+              /new = quest objectives with this reward that you have not met yet, /new all;
               /ai = the rules a monster follows, /hp9000 = its version with that HP;
               /board = the way to the killers on an esper's board, /board atk+ = to other nodes)
               KIND = unit gear materia card esper item key magic abi lb recipe quest shop
@@ -234,18 +235,39 @@ fn frame(s: &str) -> Option<(f32, f32)> {
 
 /// Label lookup, case-insensitive: exact match, then the name before a number, then
 /// prefix, then substring (plain labels before [pictures]), and of equal ones a ~disabled or
-/// covered item last. `sure` takes whole words only: not "Curada" for "Cura", which may be further
+/// covered item last. Of a piece that a unit wears, a free copy is taken if one shows. `sure` takes whole words only: not "Curada" for "Cura", which may be further
 /// up or down.
 fn find_label(items: &Items, t: &str, sure: bool) -> Option<(f32, f32)> {
     let t = t.to_lowercase();
-    items.iter().filter_map(|i| Some(((rank(&i.3, &t, sure)?, i.3.starts_with('~')), i))).min_by_key(|x| x.0).map(|(_, i)| (i.1, i.2))
+    let best = items.iter().filter_map(|i| Some(((rank(&i.3, &t, sure)?, i.3.starts_with('~')), i))).min_by_key(|x| x.0)?.1;
+    let free = best.3.split_once(WORN).filter(|_| !t.contains(WORN)).and_then(|(worn, _)| items.iter().find(|i| same_piece(&i.3, worn)));
+    Some(free.unwrap_or(best)).map(|i| (i.1, i.2))
+}
+
+/// Before the name of the unit that wears a piece, at the end of its label.
+const WORN: &str = " (worn by ";
+
+/// Is this the label of a free copy of a worn piece? Only a free one shows its type ("accessory"),
+/// and how many there are ("X2") may differ.
+fn same_piece(free: &str, worn: &str) -> bool {
+    let count = |w: &&str| w.strip_prefix('X').is_some_and(|n| n.parse::<u32>().is_ok());
+    let words = |l| str::split_whitespace(l).filter(move |w| !count(w));
+    let (mut worn, mut types) = (words(worn).peekable(), 0);
+    for w in words(free) {
+        if worn.next_if_eq(&w).is_none() {
+            types += if w.chars().all(|c| c.is_ascii_lowercase()) { 1 } else { 2 };
+        }
+    }
+    worn.next().is_none() && types < 2
 }
 
 /// How well a label fits the text `t` (lowercase): the lower, the better.
 fn rank(l: &str, t: &str, sure: bool) -> Option<u8> {
     let word = |c: Option<char>| c.is_some_and(char::is_alphabetic);
     let l = l.trim_start_matches(['~', '»']);
-    let l = l.strip_prefix("(on) ").or(l.strip_prefix("(off) ")).unwrap_or(l).to_lowercase();
+    let l = l.strip_prefix("(on) ").or(l.strip_prefix("(off) ")).unwrap_or(l);
+    // Who wears a piece is no part of its name.
+    let l = if t.contains(WORN) { l } else { l.split_once(WORN).map_or(l, |s| s.0) }.to_lowercase();
     let whole = |i: usize| !word(l[..i].chars().next_back()) && !word(l[i + t.len()..].chars().next());
     let at = l.match_indices(t).map(|m| m.0).find(|i| whole(*i)).or_else(|| l.find(t).filter(|_| !sure))?;
     Some(match at {
@@ -941,6 +963,14 @@ mod tests {
         let pics = parse_screen("S 1 1\n0 1 1 [big Ochu]\n1 2 2 Defeat Ochu\n");
         assert_eq!(find_label(&pics, "ochu", false), Some((2.0, 2.0)), "plain labels before pictures");
         assert_eq!(find_label(&items, "nope", false), None);
+        let gear = parse_screen("S 1 1\n0 1 1 Celestite Rod MAG +190 (worn by Hero Maria)\n1 2 2 Celestite Rod+ rod MAG +200\n2 3 3 Celestite Rod rod MAG +190\n3 4 4 Pendant DEF +5 (worn by Rain)\n4 5 5 Pendant+ accessory DEF +8\n5 6 6 Pendant (FFI) DEF +5\n");
+        assert_eq!(find_label(&gear, "celestite rod", true), Some((3.0, 3.0)), "the copy that nobody wears");
+        assert_eq!(find_label(&gear, "Celestite Rod MAG +190 (worn by Hero Maria)", true), Some((1.0, 1.0)), "unless the worn one is meant");
+        assert_eq!(find_label(&gear, "pendant", true), Some((4.0, 4.0)), "another piece is no copy");
+        let materia = parse_screen("S 1 1\n0 1 1 United As One Boost ATK X1 and MAG (worn by Rain)\n1 2 2 United As One Boost ATK X2 and MAG\n");
+        assert_eq!(find_label(&materia, "united as one", true), Some((2.0, 2.0)), "however many are free");
+        assert_eq!(find_label(&gear, "hero", true), None, "the wearer is no part of the name");
+        assert_eq!(only(&gear, "Pendant DEF +5 (worn by Rain)"), Some((4.0, 4.0)));
         let skills = parse_screen("S 1 1\n0 1 1 Curada Restore HP\n1 2 2 Cura Restore HP\n");
         assert_eq!(find_label(&skills, "cura", false), Some((2.0, 2.0)));
         assert_eq!((find_label(&skills, "cur", true), find_label(&skills, "cur", false)), (None, Some((1.0, 1.0))));
