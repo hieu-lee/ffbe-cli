@@ -1424,10 +1424,15 @@ impl Item<'_> {
     /// Labels in reading order, space separated.
     fn text(&self) -> String {
         let mut l = self.labels.clone();
-        // An icon named like the text beside it ("itemList" "Items") only repeats it.
-        let stem = |e: &El| e.s.to_lowercase().chars().take(4).collect::<String>();
-        let stems: Vec<String> = l.iter().filter(|e| e.k == Kind::Text).map(|e| stem(e)).filter(|s| s.len() == 4).collect();
-        l.retain(|e| e.k != Kind::Cap || e.s.starts_with("cmd=") || !stems.iter().any(|s| e.s.to_lowercase().contains(s)));
+        // An icon named like the text beside it ("itemList" "Items") only repeats it. A name of several
+        // words has to stand whole at the start of the text, as a unit can share a word with its reward
+        // ("Umbral Dragon Dark Fina" "Dark Empress Birch").
+        let texts: Vec<String> = l.iter().filter(|e| e.k == Kind::Text && e.s.chars().count() >= 4).map(|e| e.s.to_lowercase()).collect();
+        let repeats = |cap: &str| texts.iter().any(|t| {
+            let stem: String = t.chars().take(4).collect();
+            if cap.trim_end_matches(" +selected").contains(' ') { t.starts_with(cap) } else { cap.contains(&stem) }
+        });
+        l.retain(|e| e.k != Kind::Cap || e.s.starts_with("cmd=") || !repeats(&e.s.to_lowercase()));
         let mut l: Vec<&str> = reading_order(l).iter().map(|e| e.s.as_str()).collect();
         // Queued battle commands ("cmd=attack") and who wears it go last so the name leads.
         l.sort_by_key(|t| t.starts_with("cmd=") || t.starts_with("(worn by "));
@@ -2783,6 +2788,22 @@ mod tests {
             false,
         );
         assert_eq!(out, "S 900 1600\n0 400 531 A vortex between dimensions reachable only by visions.\n1 200 715 Tower of Earth\n");
+    }
+
+    #[test]
+    fn a_unit_keeps_its_name_beside_a_reward_with_the_same_word() {
+        let shown = |cap: &str, text: &str| {
+            let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+            let row = vec![el(Kind::Touch, [43.0, 961.0, 251.0, 1197.0], ""), el(Kind::Cap, [-11.0, 906.0, 332.0, 1174.0], cap), el(Kind::Text, [78.0, 1112.0, 217.0, 1134.0], text)];
+            format("1S", 900.0, 1600.0, row, false).lines().nth(1).unwrap().to_string()
+        };
+        assert_eq!(shown("Umbral Dragon Dark Fina", "Dark Empress Birch"), "0 147 1079 Umbral Dragon Dark Fina Dark Empress Birch");
+        // The same name twice is still one, however it is written.
+        assert_eq!(shown("Dark Fina", "DARK FINA"), "0 147 1079 DARK FINA");
+        // A count is written on the picture only.
+        assert_eq!(shown("VIP Coin x50", "VIP Coin"), "0 147 1079 VIP Coin x50 VIP Coin");
+        assert_eq!(shown("vision card", "Vision Cards"), "0 147 1079 Vision Cards");
+        assert_eq!(shown("itemList +selected", "Items"), "0 147 1079 Items");
     }
 
     #[test]
