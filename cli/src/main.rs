@@ -47,6 +47,7 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               has its own gear)
  own trust TEXT   the trust rewards (TMR, STMR) of your units with TEXT in what they do (evade,
               provoke, stop, death, chain cap, a name), your progress, and your trust moogles
+ opt RACES UNIT / UNIT / ...   best owned gear for 5-6 maxed units; opt help for constraints
  st           effective stats and gear of the active party
  st UNIT      all totals of an owned unit (party slot 1-6, name part, or NAME#2 for the
               second match; 'NAME shift' = Brave Shift form)
@@ -143,6 +144,7 @@ fn limit(cmd: &str) -> u32 {
         match (v[0], v.len()) {
             ("t", 4) | ("s", 6) => v.last()?.parse::<f32>().ok(),
             ("x", _) => Some(v.iter().skip(3).step_by(3).filter_map(|f| f.parse().ok()).fold(0.0, f32::max) * 50.0 + 20000.0), // may stand still for a cut-in
+            ("opt", _) => Some(90000.0),
             ("g", _) => Some(300000.0), // a walk across a big map, on a slow device
             ("to", _) => Some(120000.0), // many screens
             ("num" | "pan", _) => Some(60000.0), // a pan drags across up to 40 screens
@@ -385,7 +387,7 @@ fn is_move(m: &str) -> bool {
 
 /// The words of a name, up to the next command; a quoted name may hold any word.
 fn name<'a>(cmd: &str, a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
-    const COMMANDS: [&str; 19] = ["s", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "chain", "map", "mv", "go", "raw"];
+    const COMMANDS: [&str; 20] = ["s", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
     let mut words = vec![need(cmd, a.next())];
     while let Some(w) = a.next_if(|w| !COMMANDS.contains(w)) {
         words.push(w);
@@ -779,7 +781,7 @@ fn main() {
                 print!("{}", s.dev.agent("r"));
                 return;
             }
-            "i" | "own" | "st" | "chain" => {
+            "i" | "own" | "st" | "opt" | "chain" => {
                 // ';' separates agent commands.
                 let q = a.by_ref().collect::<Vec<_>>().join(" ").replace(';', " ");
                 if q.trim().is_empty() && matches!(cmd, "i" | "chain") {
@@ -1079,8 +1081,8 @@ mod tests {
 
     #[test]
     fn agent_timeouts_cover_long_steps() {
-        let limits = ["t 1 2", "t 1 2 5000;s 1 2 3 4 2000", "mv u3 r5", "x 1 2 400 3 4 0", "num 300", "m;pan 450 9000;d 200 3000 400", "g 3 4"].map(limit);
-        assert_eq!(limits, [30, 37, 90, 70, 90, 90, 330]);
+        let limits = ["t 1 2", "t 1 2 5000;s 1 2 3 4 2000", "mv u3 r5", "x 1 2 400 3 4 0", "num 300", "m;pan 450 9000;d 200 3000 400", "g 3 4", "opt stone ..."].map(limit);
+        assert_eq!(limits, [30, 37, 90, 70, 90, 90, 330, 120]);
     }
 
     #[test]

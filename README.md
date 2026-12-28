@@ -65,6 +65,7 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               unit's normal attack; x2 = cast twice), with hits and damage multipliers;
               `finish C +200` = C has to land on the top of the chain, its chaincap is 200;
               `C @566` = its first hit comes 566 frames after the tap (from `hits`), for a `~`
+ opt RACES UNIT / UNIT / ...   burst setups and gear from inventory for 5-6 maxed units (opt help)
  st           effective stats and gear of the active party, one line per unit
  st UNIT      all totals of an owned unit: party slot 1-6, name part, or NAME#2 for the second
               match; `NAME shift` = its Brave Shift form
@@ -89,7 +90,7 @@ T = id from the last printed screen | x,y | label text (case-insensitive; exact,
 Any command first launches the game if it is not running and starts or
 replaces the agent when needed. Errors print one `!message` line and exit with status 1. When the run fetched a
 live screen (for example after earlier steps, or while looking up a text target), that
-screen follows and becomes the one ids refer to. `i`, `own`, `st`, `chain`, `hits`,
+screen follows and becomes the one ids refer to. `i`, `own`, `st`, `opt`, `chain`, `hits`,
 `map`, `raw` and `pull` print other output and
 end the run; if steps ran before them, the screen comes first.
 
@@ -250,6 +251,34 @@ one, tap it to talk or open it; from farther away `go` to it, which walks next t
 (or within 2 tiles if nothing nearer is reachable) and taps it, or bumps into it when the
 tap has no effect. Conversations then show as
 `»` dialog (`n` to advance), and choices as plain items to tap.
+
+### Optimize burst gear
+
+`opt` reads one save snapshot and prints a plan. It never equips, spends, or changes a party.
+Pass five or six names separated by `/`, or space-separated unit IDs. Use the max-form catalog ID
+or an unambiguous name. Units can be hypothetical, so a missing unit's STMR is unavailable until you own it.
+
+```sh
+ffbe opt stone 810004627 / 810003827 / Phantom Thief Xon / Blade Breaker Esther / Ultimate Regina / 891000001 +3:esper=Lakshmi +dv=ice
+ffbe opt stone,human,beast 100045027 100044827 401016307 401016727 810005027 331001527 +element=light +leader=1 +fire=50 +1:petrify
+ffbe opt stone Dark Knight Duane / Azure Knight Lasswell / Phantom Thief Xon / Blade Breaker Esther / Ultimate Regina / Crimson Knight Rain +enemy-lightning=200
+```
+
+- Use 1–3 different races from `beast avian aquatic demon human machina dragon fairy insect stone plant reaper`. Killers average over these races.
+- `+charm +petrify +fire=100 +dark=50` sets unbuffed minimums for everyone. `+2:sleep +2:ice=80` adds requirements for slot 2. An ailment defaults to 100%. Use the names in `st`. The stricter minimum wins. `+3:esper=Golem` locks slot 3 to an owned esper by name or ID.
+- Default search compares leaders and elemental setups. `+enemy-fire=80` gives the target 80% base fire resistance. Omitted resistances are zero. `+dv=ice` adds the matching Dark Visions slot bonus. `+element=light` forces pure light and assumes an external imbue if the team lacks one. `+leader=1`, `+2:form=shift` (base, shift, slb), or `+5:move=Regina Cannon - Final` constrain individual choices.
+- Optional floors for active support are `+buff=500 +killer=300 +lb=300 +amp=200 +field=50 +weapon=25`. These are percentages. Prefix any with a slot, e.g. `+4:amp=300`. The stat floor covers ATK, DEF, MAG and SPR. Weapon means weapon imperil.
+- `+runs=3` is the default. Try 1 for speed or up to 24 for more search orders. `!opt no feasible build found` reports shortfalls from the best attempt. It does not prove impossibility.
+
+The first line gives a **relative damage index** in quadrillions at equal effective DEF and SPR of 1, average variance and capped chains. Use it to compare plans on the same assumptions. It omits breaks, overdrive, boss-specific reductions, chain ramp, damage caps and setup hits. Slot numbers label casters and targets. The element beside each move is the intended final mix. Resistance drops are regular then field. Stats include leadership, then show the active buff separately. `eq` is TDH or TDW, `ramp` is chain / elemental chain speed, `EVO` is EVO MAG / evoke damage. Killer, LB and amp pairs are passive + active, passive + active and active + field respectively.
+
+The search uses maximum upgrades and the actual equipment, materia, card levels and esper boards in your inventory. Each build describes the attacking form. Only one copy of an item is allocated per owned copy. The solver prioritizes hard constraints and high damage, tries alternate orders and exchanges gear across the team. It checks the result with the `st` evaluator. It is a heuristic, so the best found plan can change with search depth.
+
+Setup is a burst potential estimate. The planner compares a party imbue or none, individual imbues, elemental weapons, innate elements and one field per side. It assigns single-target buffs by estimated gain. With Phantom Thief, Mastermind or Christmas Thief Xon it models sharing stat buffs and killers, including a one-turn buff copied before expiry. It does not spread amps. Check action order and availability in battle. The planner does not schedule cooldowns, gauges, survival, every skill unlock, or mutually exclusive casts. Modifiers use the fully raised kit, so verify conditional actions and gear-specific move changes. Units with no modeled damaging action show a basic attack estimate.
+
+The generated tables in `agent/src` require no runtime download. Regenerate with `tools/bursts.py` and the [Offline tools](https://github.com/hieu-lee/ffbe-offline-tools) as described in the script.
+
+### Check one unit
 
 Gearing: `ffbe st rain` prints what the unit really has with its present gear:
 

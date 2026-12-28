@@ -2104,6 +2104,7 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         ("chain", _) => {
             chain::command(cmd[5..].trim(), battle_speed().unwrap_or(1))
         }
+        ("opt", _) => stats::opt::optimize(&host::package_dir(), cmd[3..].trim()),
         ("st", _) => stats::stats(cmd[2..].trim()),
         // Tap / hold at a point, swipe between two.
         ("t", [x, y]) => gesture(finger, (*x, *y), (*x, *y), 60),

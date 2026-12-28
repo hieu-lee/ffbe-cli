@@ -1,6 +1,9 @@
 //! Effective stats of owned units: save + master tables, with the formulas and caps of the
 //! shipped libgame.so (`BattleUnitPassive`, `BattleUnit::getTotal*`, `RateUpLimitUtil`).
 
+#[path = "opt.rs"]
+pub mod opt;
+
 use crate::host::package_dir;
 use crate::esper::{board_bit, board_mask};
 use crate::data::{card_ids, deck, wear, Deck, field, members, part, Db, BAD, ELEM, EQUIP, TRIBE};
@@ -419,8 +422,6 @@ fn percent(v: i32, pct: i32) -> i32 {
 
 /// Everything a unit has with this gear (`BattleUnit::getTotal*`).
 fn totals(u: &Unit, gear: &[Option<&Item>], skills: &Skills) -> Totals {
-    let equip: Vec<&Item> = gear.iter().take(6).flatten().copied().collect();
-    let (card, esper) = (gear.get(6).copied().flatten(), gear.get(7).copied().flatten());
     // An ability that does not stack counts once.
     let mut ids: Vec<&String> = Vec::new();
     for id in u.skills.iter().chain(gear.iter().flatten().flat_map(|i| &i.skills)) {
@@ -428,21 +429,30 @@ fn totals(u: &Unit, gear: &[Option<&Item>], skills: &Skills) -> Totals {
             ids.push(id);
         }
     }
+    let effects: Vec<_> = ids.iter().map(|id| (id.as_str(), skills[*id].fx.as_slice())).collect();
+    finish(u, gear, &effects, vec![0; N], true)
+}
+
+type Effects<'a> = (&'a str, &'a [(i32, String)]);
+
+fn finish(u: &Unit, gear: &[Option<&Item>], effects: &[Effects], v: Vec<i32>, details: bool) -> Totals {
+    let equip: Vec<&Item> = gear.iter().take(6).flatten().copied().collect();
+    let (card, esper) = (gear.get(6).copied().flatten(), gear.get(7).copied().flatten());
     let two = [0, 1].iter().all(|i| Hands::weapon(gear.get(*i).copied().flatten()).is_some());
     // A dual wield ability may name weapon categories.
     let allows = |f: &(i32, String)| f.0 == 81 || f.0 == 106 || f.0 == 14 && (f.1 == "none" || gear.iter().take(2).flatten().all(|i| ints(&f.1, ',').contains(&i.cat)));
-    let overarmed = two && !ids.iter().any(|id| skills[*id].fx.iter().any(allows));
+    let overarmed = two && !effects.iter().any(|(_, fx)| fx.iter().any(allows));
     let hands = Hands {
         right: gear.first().copied().flatten(),
         left: gear.get(1).copied().flatten(),
         dual: two && !overarmed,
         worn: equip.clone(),
     };
-    let mut t = Totals { v: vec![0; N], overarmed, ..Default::default() };
+    let mut t = Totals { v, overarmed, ..Default::default() };
     let (mut chain_sum, mut chain_max, mut unarmed) = (0, 0, 0);
     let (mut true_dual, mut master_dual) = (false, false);
-    for id in &ids {
-        for (ty, params) in &skills[*id].fx {
+    for &(id, fx) in effects {
+        for (ty, params) in fx {
             let p = P(params.split(',').collect());
             let mut known = false;
             for (_, first, n, start, add) in FX.iter().filter(|f| f.0 == *ty) {
@@ -462,7 +472,7 @@ fn totals(u: &Unit, gear: &[Option<&Item>], skills: &Skills) -> Totals {
                         v += p.n(1) * if each { n } else { 1 };
                     }
                 }
-                if v == 0 {
+                if details && v == 0 {
                     *t.off.entry(cat_names(&cats)).or_default().entry(CHAIN).or_default() += p.n(1);
                 }
                 chain_max = v.max(chain_max);
@@ -474,10 +484,11 @@ fn totals(u: &Unit, gear: &[Option<&Item>], skills: &Skills) -> Totals {
                     match &on {
                         Ok(()) if *ty == 19 => unarmed += v,
                         Ok(()) => t.v[i] += v,
+                        Err(_) if !details => (),
                         Err(label) => *t.off.entry(label.clone()).or_default().entry(i).or_default() += v,
                     }
                 }
-            } else if !known {
+            } else if details && !known {
                 t.other.extend(describe(*ty, &p, id));
             }
         }
@@ -730,8 +741,8 @@ impl<'a> World<'a> {
         self.items = items;
     }
 
-    fn load_skills(&mut self, units: &[Unit]) {
-        let want: HashSet<&String> = units.iter().flat_map(|u| &u.skills).chain(self.items.values().flat_map(|i| &i.skills)).collect();
+    fn load_skills<'u>(&mut self, units: impl IntoIterator<Item = &'u Unit>) {
+        let want: HashSet<&String> = units.into_iter().flat_map(|u| &u.skills).chain(self.items.values().flat_map(|i| &i.skills)).collect();
         let rules = |ids: &str| ids.split([',', '@']).map(|r| self.rule(r)).filter(|r| !r.is_empty()).collect::<Vec<_>>().join(",");
         let mut skills = Skills::new();
         for id in want {
@@ -877,14 +888,14 @@ impl<'a> World<'a> {
     }
 }
 
-/// Leader skill % by stat. Effect i applies to units of category list i ("a:b&c" = a, or b
+/// Leader skill % by stat. Effect i applies to units of category list i ("a:b&c" = (a or b)
 /// and c). Type 1001: the best counts; type 20001 adds, and needs its own category list too.
 fn leader_bonus(cats: &str, types: &str, params: &str, unit: &[String]) -> [i32; 6] {
     let has = |c: &str| unit.iter().any(|u| u == c);
     let (mut best, mut sum) = ([0; 6], [0; 6]);
     for ((c, ty), p) in cats.split('@').zip(types.split('@')).zip(params.split('@')) {
         let p = P(p.split(',').collect());
-        if !c.split(':').any(|c| c.split('&').all(has)) {
+        if !c.split('&').all(|c| c.split(':').any(has)) {
             continue;
         }
         for s in 0..6 {
@@ -905,7 +916,7 @@ fn main_stats(t: &Totals) -> String {
     HMADMS.iter().map(|s| format!("{}{}", ST[*s].to_uppercase(), t.v[FIN + s])).collect::<Vec<_>>().join(" ")
 }
 
-fn gear_line(g: &Gear) -> String {
+fn gear_line(g: &[Option<&Item>]) -> String {
     let name = |i: usize| g[i].map_or("-", |x| x.name.as_str());
     let mut o: Vec<String> = SLOTS.iter().enumerate().map(|(i, s)| format!("{} {}", s.0, name(i))).collect();
     if g.len() > 8 {
@@ -1054,8 +1065,8 @@ fn suggest(w: &World, u: &Unit, g: &Gear, want: &[usize], q: &str) -> String {
 }
 
 impl<'a> World<'a> {
-    /// Everything owned: count and the names of the units that wear it.
-    fn owners(&self) -> HashMap<Key<'a>, (i32, Vec<String>)> {
+    /// Stock only. Stored parties may reference the same copy.
+    fn inventory(&self) -> HashMap<Key<'a>, (i32, Vec<String>)> {
         let mut m: HashMap<Key<'a>, (i32, Vec<String>)> = HashMap::new();
         let mut own = |kind: u8, id: &'a str, n: i32| m.entry((kind, id)).or_default().0 += n;
         let inv = part(self.save, "inventory");
@@ -1063,6 +1074,11 @@ impl<'a> World<'a> {
         members(part(inv, "items")).iter().filter(|i| raw(i, "item_type") == "22").for_each(|i| own(MATERIA, raw(i, "item_id"), int(raw(i, "count"))));
         members(part(self.save, "vision_cards")).iter().for_each(|c| own(CARD, raw(c, "user_vc_id"), 1));
         members(part(self.save, "beasts")).iter().for_each(|b| own(ESPER, raw(b, "esper_id"), 1));
+        m
+    }
+
+    fn owners(&self) -> HashMap<Key<'a>, (i32, Vec<String>)> {
+        let mut m = self.inventory();
         for u in &self.roster {
             let name = self.unit_name(u);
             let mut set: Vec<Key> = self.worn(u, false).into_iter().flatten().collect();
@@ -1272,6 +1288,7 @@ mod tests {
     #[test]
     fn board_and_leader_conditions() {
         assert!(!board_bit("78", 0) && board_bit("78", 1) && board_bit("78", 4) && !board_bit("78", 5) && !board_bit("78", 99));
+        assert_eq!(leader_bonus("10:20&30", "1001", "1500", &["10".into()]), [0; 6]);
         let cats = ["10".to_string(), "20".to_string()];
         assert_eq!(leader_bonus("10@30:10&20@30", "1001@1001@1001", "100,0,50@80,60@900", &cats), [100, 60, 50, 0, 0, 0]);
     }

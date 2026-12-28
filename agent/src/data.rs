@@ -2177,6 +2177,7 @@ pub mod tests {
             let (cmd, rest) = q.trim().split_once(' ').unwrap_or((q.trim(), ""));
             let o = match cmd {
                 "own" => own_in(&root, rest),
+                "opt" => crate::stats::opt::optimize(&root, rest),
                 "st" => crate::stats::stats_in(&root, rest),
                 _ => info_in(&root, rest),
             };
