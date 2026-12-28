@@ -1876,10 +1876,11 @@ fn waiting(states: &[i32]) -> usize {
 }
 
 /// A screen with nothing but pictures (or nothing at all) is still loading; so is a list of
-/// companions without any, and a battle in which not every one of the `waiting` units shows its
-/// command yet.
+/// companions with neither a friend nor "Depart without companion" (a tab without friends shows
+/// that at once, a long list only at its end), and a battle in which not every one of the
+/// `waiting` units shows its command yet.
 fn loading(s: &str, waiting: usize) -> bool {
-    s.matches(" cmd=").count() < waiting || (s.starts_with("SupportSelect") && !s.contains(" friend ")) || s.lines().skip(1).all(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with('[')))
+    s.matches(" cmd=").count() < waiting || (s.starts_with("SupportSelect") && ![" friend ", " Depart without companion"].iter().any(|t| s.contains(t))) || s.lines().skip(1).all(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with('[')))
 }
 
 /// Whether two screens list the same items at the same places, but for the few pixels that a
@@ -2523,6 +2524,7 @@ mod tests {
         assert!(loading("LoginScene 900 1600\n", 0) && loading("LoginScene 900 1600\n0 450 775 [common_animation]\n", 0));
         assert!(!loading("PictureTutoScene 900 1600\n0 855 261 [tuto_close_btn]\n1 32 775 arrow_large_l\n", 0));
         assert!(loading("SupportSelectScene 900 1600\n0 89 56 return\n", 0) && !loading("SupportSelectScene 900 1600\n0 89 56 friend Lan 200\n", 0));
+        assert!(!loading("SupportSelectScene 1800 1013\n0 119 56 return\n1 900 700 Depart without companion\n", 0));
         assert!(loading("WaveBattleScene 900 1600\n0 9 900 Rain LB5% 9/9 20 cmd=attack\n1 9 990 Lan LB5% 9/9 20\n", 2));
         assert!(!loading("WaveBattleScene 900 1600\n0 9 900 Rain LB5% 9/9 20\n1 9 990 Lan LB5% 9/9 20 cmd=attack\n", 1));
     }
