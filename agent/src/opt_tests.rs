@@ -177,3 +177,29 @@ fn optimize_fixture() {
     assert_eq!(std::fs::read_to_string(root.join("state/campaign.json")).unwrap(), save);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn conditional_subtotals_distinguish_same_category_items_and_espers() {
+    let skill = Skill {
+        owner: String::new(),
+        cond: String::new(),
+        stacks: false,
+        fx: vec![(74, "101,100,0,0,0,0,0".into()), (63, "100,0,0,0,0,0,5".into())],
+    };
+    let skills = HashMap::from([("passive".to_string(), skill)]);
+    let u = Unit { base: [100; 6], skills: vec!["passive".to_string()], ..Default::default() };
+    let ring = |mst| Item { mst, kind: 5, cat: 60, ..Default::default() };
+    let esper = |mst| Item { mst, kind: ESPER, stats: [10000; 6], ..Default::default() };
+    let items = [ring(101), ring(102), esper(5), esper(6)];
+    let stock = Stock { items: items.iter().collect(), count: vec![1; 5], limits: vec![vec![]; 5], skills: &skills };
+    let mut prepared = Prepared::new(&u, &stock);
+    for (ring, esper, atk) in [(1, 3, 400), (2, 3, 300), (2, 4, 200), (1, 3, 400)] {
+        let mut set = [0; 13];
+        set[4] = ring;
+        set[7] = esper;
+        let g = stock.gear(set);
+        let t = prepared.totals(&u, &set, &g);
+        assert_eq!(t.v[FIN], atk);
+        assert_eq!(t.v, totals(&u, &g, &skills).v);
+    }
+}

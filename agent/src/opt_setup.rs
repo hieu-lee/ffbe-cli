@@ -1,7 +1,7 @@
 //! Evaluate shared leaders, fields, elemental setups and single-target support.
 use super::*;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct Aura {
     pub(super) lead: [i32; 6],
     pub(super) stats: [i32; 4],
@@ -221,6 +221,72 @@ pub(super) fn leaders(db: &Db, ids: &[&str]) -> Vec<Vec<[i32; 6]>> {
         .collect()
 }
 
+// A targeted cast can have several effects. Keep them on the same recipient.
+// Within each small group, evaluate all subsets per recipient, then partition
+// the casts across members. Leaving a cast unused is always legal.
+fn target_group(
+    slots: &mut [Request],
+    casts: &[&[EffectRow]],
+    estimate: &impl Fn(usize, &Request) -> f64,
+    weights: &mut [f64],
+    targets: &mut Vec<String>,
+) {
+    let end = 1 << casts.len();
+    let mut dp = [(f64::NEG_INFINITY, [0u8; 6]); 16];
+    dp[0].0 = 0.;
+    let apply = |i, mask: usize, s: &mut Request| {
+        for (j, rows) in casts.iter().enumerate() {
+            if mask & (1 << j) == 0 {
+                continue;
+            }
+            for x in *rows {
+                if !x.who.starts_with('x') || x.source != i {
+                    x.apply(&mut s.aura)
+                }
+            }
+        }
+    };
+    for (i, s) in slots.iter_mut().enumerate() {
+        let mut gain = [0.; 16];
+        for (mask, g) in gain.iter_mut().enumerate().take(end).skip(1) {
+            let before = s.aura.clone();
+            apply(i, mask, s);
+            *g = estimate(i, s) - weights[i];
+            s.aura = before;
+        }
+        for union in (1..end).rev() {
+            let mut subset = union;
+            while subset > 0 {
+                let (base, mut assignment) = dp[union ^ subset];
+                if base + gain[subset] > dp[union].0 {
+                    assignment[i] = subset as u8;
+                    dp[union] = (base + gain[subset], assignment);
+                }
+                subset = (subset - 1) & union;
+            }
+        }
+    }
+    let mut best = 0;
+    for mask in 1..end {
+        if dp[mask].0 > dp[best].0 || dp[mask].0 == dp[best].0 && mask.count_ones() < best.count_ones() {
+            best = mask;
+        }
+    }
+    for (i, s) in slots.iter_mut().enumerate() {
+        let mask = dp[best].1[i] as usize;
+        if mask == 0 {
+            continue;
+        }
+        apply(i, mask, s);
+        weights[i] = estimate(i, s);
+        for (j, rows) in casts.iter().enumerate() {
+            if mask & (1 << j) != 0 {
+                targets.push(format!("{}→{}", rows[0].label(), i + 1));
+            }
+        }
+    }
+}
+
 pub(super) fn configure(
     p: &Plan,
     kit: &Kit,
@@ -228,7 +294,7 @@ pub(super) fn configure(
     forms: &[Vec<Form>],
     stock: &Stock,
     team: Option<&[Build]>,
-) -> (Plan, String, Vec<usize>) {
+) -> (Plan, String, Vec<usize>, f64) {
     let samples: Vec<Vec<_>> = forms
         .iter()
         .enumerate()
@@ -244,6 +310,18 @@ pub(super) fn configure(
     let estimate =
         |i: usize, r: &Request| samples[i].iter().filter_map(|(f, g, t)| f.score(t, g, p, r)).map(|s| s.damage).fold(0., f64::max);
     let mut best = -1.;
+    let targets: Vec<_> = kit.targets.values().map(Vec::as_slice).collect();
+    // Give every member every targeted cast for a cheap upper bound.
+    let mut ceiling = p.clone();
+    for (i, s) in ceiling.slots.iter_mut().enumerate() {
+        for &rows in &targets {
+            for x in rows {
+                if !x.who.starts_with('x') || x.source != i {
+                    x.apply(&mut s.aura)
+                }
+            }
+        }
+    }
     let mut chosen = p.clone();
     let mut setup = String::new();
     let mut ally = vec![EffectRow::default()];
@@ -280,38 +358,34 @@ pub(super) fn configure(
                     if !covers(a, b) && kit.enemy.iter().any(|x| covers(x, a)) && kit.ally.iter().any(|x| covers(x, b)) {
                         continue;
                     }
-                    let mut trial = p.clone();
-                    trial.leader = leader;
-                    for (i, s) in trial.slots.iter_mut().enumerate() {
+                    let install = |i: usize, s: &mut Request| {
                         s.aura.lead = bonus[i];
                         s.aura.party = imbue.mask();
                         a.apply(&mut s.aura);
                         b.apply(&mut s.aura);
+                    };
+                    let bound = ceiling
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| {
+                            let mut slot = s.clone();
+                            install(i, &mut slot);
+                            estimate(i, &slot)
+                        })
+                        .sum::<f64>();
+                    if bound <= best {
+                        continue;
+                    }
+                    let mut trial = p.clone();
+                    trial.leader = leader;
+                    for (i, s) in trial.slots.iter_mut().enumerate() {
+                        install(i, s)
                     }
                     let mut weights: Vec<_> = trial.slots.iter().enumerate().map(|(i, s)| estimate(i, s)).collect();
-                    let mut targets = Vec::new();
-                    for rows in kit.targets.values() {
-                        let mut pick = None;
-                        let mut best_gain = 0.;
-                        for (i, s) in trial.slots.iter_mut().enumerate() {
-                            let old = s.aura.clone();
-                            for x in rows {
-                                if !x.who.starts_with('x') || x.source != i {
-                                    x.apply(&mut s.aura)
-                                }
-                            }
-                            let gain = estimate(i, s) - weights[i];
-                            if gain > best_gain {
-                                best_gain = gain;
-                                pick = Some((i, s.aura.clone()))
-                            }
-                            s.aura = old;
-                        }
-                        if let Some((i, buffs)) = pick {
-                            trial.slots[i].aura = buffs;
-                            weights[i] += best_gain;
-                            targets.push(format!("{}→{}", rows[0].label(), i + 1));
-                        }
+                    let mut actions_for_targets = Vec::new();
+                    for group in targets.chunks(4) {
+                        target_group(&mut trial.slots, group, &estimate, &mut weights, &mut actions_for_targets);
                     }
                     let total = weights.iter().sum::<f64>();
                     if total > best {
@@ -324,14 +398,48 @@ pub(super) fn configure(
                                 actions.push(format!("{tag} {from}"))
                             }
                         }
-                        actions.extend(targets);
+                        actions.extend(actions_for_targets);
                         setup = actions.join("; ");
                     }
                 }
             }
         }
     }
-    let mut order: Vec<_> = (0..forms.len()).collect();
-    order.sort_by(|&i, &j| estimate(j, &chosen.slots[j]).total_cmp(&estimate(i, &chosen.slots[i])));
-    (chosen, setup, order)
+    let mut order = vec![];
+    if team.is_none() {
+        order.extend(0..forms.len());
+        let values: Vec<_> = chosen.slots.iter().enumerate().map(|(i, r)| estimate(i, r)).collect();
+        order.sort_by(|&i, &j| values[j].total_cmp(&values[i]));
+    }
+    (chosen, setup, order, best)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stronger_single_target_buff_frees_the_first_for_another_member() {
+        // A broad 200% buff gains most on A. A later fire-only 300% buff
+        // makes that first pick redundant. The broad cast belongs on B.
+        let mut p = parse("human a/b/c/d/e").unwrap();
+        let broad = EffectRow { kind: "amp", name: "broad", v: [200; 16], ..Default::default() };
+        let mut fire = EffectRow { kind: "amp", name: "fire", ..Default::default() };
+        fire.v[0] = 300;
+        let mut weights = vec![0.; 5];
+        let mut out = vec![];
+        target_group(
+            &mut p.slots,
+            &[&[broad], &[fire]],
+            &|i, s| match i {
+                0 => s.aura.amp[0] as f64 * 2.,
+                1 => s.aura.amp[1] as f64,
+                _ => 0.,
+            },
+            &mut weights,
+            &mut out,
+        );
+        assert_eq!(weights, [600., 200., 0., 0., 0.]);
+        assert_eq!(out, ["1 fire→1", "1 broad→2"]);
+    }
 }

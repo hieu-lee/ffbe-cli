@@ -240,14 +240,15 @@ fn forms(w: &World, rows: &[&'static str], req: &Request, element: Option<usize>
             out[0].attacks.extend(moves);
             continue;
         }
-        let synthetic = format!(r#"{{"master_id":"{}","level":{},"nv_ex_level":3}}"#, a[2], a[4]);
-        let mut unit = w.units(&[(&synthetic, false)], false).pop().ok_or_else(|| format!("missing unit {}", a[2]))?;
-        unit.base = array(a[5]);
+        let row = w.db.mst("UNIT", "3HriTp6B").get(a[2]);
+        if row.is_empty() {
+            return Err(format!("missing unit {}", a[2]));
+        }
+        let mut unit = Unit::from_row(&row, a[2], a[1].into(), int(a[4]), array(a[5]), false);
         if unit.materia > 5 {
             return Err(format!("unsupported slots for {}", a[1]));
         }
         unit.skills = a[6].split(',').filter(|v| !v.is_empty()).map(String::from).collect();
-        unit.name = a[1].to_string();
         out.push(Form { unit, attacks: moves });
     }
     if !has_attack && req.attack.is_none() && req.form.is_none() {
@@ -487,9 +488,11 @@ fn run(root: &str, q: &str) -> Result<String, String> {
     }
     let kit = support(&ids, &mut p);
     let leaders = leaders(&db, &ids);
-    let (first, _, order) = configure(&p, &kit, &leaders, &forms, &stock, None);
-    let team = search(&first, &forms, &stock, &fixed, order);
-    let (chosen, setup, _) = configure(&p, &kit, &leaders, &forms, &stock, Some(&team));
+    let (first, _, order, _) = configure(&p, &kit, &leaders, &forms, &stock, None);
+    let (team, chosen, setup) = search(&first, &forms, &stock, &fixed, order, |team| {
+        let (chosen, setup, _, damage) = configure(&p, &kit, &leaders, &forms, &stock, Some(team));
+        (chosen, setup, damage)
+    });
     let mut used = 0u8;
     let mut lines = String::new();
     let mut total = 0.;

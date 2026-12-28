@@ -72,12 +72,34 @@ const FX: &[(i32, usize, usize, usize, Add)] = &[
     (43, 0, 1, ONE + 27, Sum), (9, 0, 1, ONE + 28, Sum),
 ];
 
-fn cap(i: usize, nvp: bool) -> i32 {
-    match i {
-        FLAT..DH => 10000,
-        ONE..FIN => SINGLE[i - ONE].1,
-        _ => GROUPS.iter().find(|g| (g.0..g.0 + g.1.len()).contains(&i)).map_or(NONE, |g| g.2 + if i < FLAT && nvp { 200 } else { 0 }),
+// The optimizer consults all six stat caps for every gear candidate.
+const CAPS: [i32; N] = {
+    let mut caps = [NONE; N];
+    let mut j = 0;
+    while j < GROUPS.len() {
+        let (start, labels, limit, _) = GROUPS[j];
+        let mut i = 0;
+        while i < labels.len() {
+            caps[start + i] = limit;
+            i += 1;
+        }
+        j += 1;
     }
+    let mut i = FLAT;
+    while i < DH {
+        caps[i] = 10000;
+        i += 1;
+    }
+    i = ONE;
+    while i < FIN {
+        caps[i] = SINGLE[i - ONE].1;
+        i += 1;
+    }
+    caps
+};
+
+fn cap(i: usize, nvp: bool) -> i32 {
+    CAPS[i] + if i < FLAT && nvp { 200 } else { 0 }
 }
 
 /// Name of a total, with its group where the bare name is not enough.
@@ -225,6 +247,33 @@ struct Unit {
     skills: Vec<String>,
     lead: [i32; 6],
     leader: bool,
+}
+
+impl Unit {
+    fn from_row(l: &str, id: &str, name: String, lv: i32, base: [i32; 6], leader: bool) -> Self {
+        Unit {
+            iid: id.into(),
+            name,
+            base,
+            lv,
+            max: col(l, "aU3o2D4t"),
+            rarity: int(&col(l, "9fW0TePj")),
+            nv: int(&col(l, "5Mgpv8hJ")),
+            series: col(l, "woghJa61"),
+            sex: col(l, "UbSL8C7i"),
+            chara: col(l, "IWv3u1xX"),
+            game: col(l, "taQ69cIx"),
+            tribes: ints(&col(l, "a9qg8vnP"), ','),
+            cats: list(l, "GPUkhv72"),
+            subcats: list(l, "27GkYdEu"),
+            equips: ints(&col(l, "yY7U9TsP"), ','),
+            materia: int(&col(l, "19ykfMgL")) as usize,
+            res: array(&col(l, "hn42BL3Q")),
+            ail: array(&col(l, "D9Nb7jgd")),
+            leader,
+            ..Default::default()
+        }
+    }
 }
 
 /// Slots: right hand, left hand, head, body, accessory x2, card, esper, then materia.
@@ -430,14 +479,15 @@ fn totals(u: &Unit, gear: &[Option<&Item>], skills: &Skills) -> Totals {
         }
     }
     let effects: Vec<_> = ids.iter().map(|id| (id.as_str(), skills[*id].fx.as_slice())).collect();
-    finish(u, gear, &effects, vec![0; N], true)
+    let (t, unarmed) = passive_totals(u, gear, &effects, true);
+    finish(u, gear, t, unarmed)
 }
 
 type Effects<'a> = (&'a str, &'a [(i32, String)]);
 
-fn finish(u: &Unit, gear: &[Option<&Item>], effects: &[Effects], v: Vec<i32>, details: bool) -> Totals {
+fn passive_totals(u: &Unit, gear: &[Option<&Item>], effects: &[Effects], details: bool) -> (Totals, i32) {
     let equip: Vec<&Item> = gear.iter().take(6).flatten().copied().collect();
-    let (card, esper) = (gear.get(6).copied().flatten(), gear.get(7).copied().flatten());
+    let esper = gear.get(7).copied().flatten();
     let two = [0, 1].iter().all(|i| Hands::weapon(gear.get(*i).copied().flatten()).is_some());
     // A dual wield ability may name weapon categories.
     let allows = |f: &(i32, String)| f.0 == 81 || f.0 == 106 || f.0 == 14 && (f.1 == "none" || gear.iter().take(2).flatten().all(|i| ints(&f.1, ',').contains(&i.cat)));
@@ -446,9 +496,9 @@ fn finish(u: &Unit, gear: &[Option<&Item>], effects: &[Effects], v: Vec<i32>, de
         right: gear.first().copied().flatten(),
         left: gear.get(1).copied().flatten(),
         dual: two && !overarmed,
-        worn: equip.clone(),
+        worn: equip,
     };
-    let mut t = Totals { v, overarmed, ..Default::default() };
+    let mut t = Totals { v: vec![0; N], overarmed, ..Default::default() };
     let (mut chain_sum, mut chain_max, mut unarmed) = (0, 0, 0);
     let (mut true_dual, mut master_dual) = (false, false);
     for &(id, fx) in effects {
@@ -502,24 +552,30 @@ fn finish(u: &Unit, gear: &[Option<&Item>], effects: &[Effects], v: Vec<i32>, de
         (false, true) => 200,
         _ => chain,
     };
-    for i in equip.iter().chain(card.iter()).chain(esper.iter()) {
+    (t, unarmed)
+}
+
+fn finish(u: &Unit, gear: &[Option<&Item>], mut t: Totals, unarmed: i32) -> Totals {
+    let (card, esper) = (gear.get(6).copied().flatten(), gear.get(7).copied().flatten());
+    for i in gear.iter().take(8).flatten() {
         (0..8).for_each(|e| (t.v[RES + e] += i.res[e], t.v[AILS + e] += i.ail[e]).0);
         t.v[AILS + 11] += i.death;
         t.v[HIT] += i.hit;
     }
     (0..8).for_each(|e| (t.v[RES + e] += u.res[e], t.v[AILS + e] += u.ail[e]).0);
-    let v = t.v.clone();
-    let raw = |i: usize| v[i].min(cap(i, u.nv == 2));
-    for s in 0..6 {
+    let raw = |i: usize| t.v[i].min(cap(i, u.nv == 2));
+    let mut stats = [0; 6];
+    for (s, stat) in stats.iter_mut().enumerate() {
         let base = u.base[s] + card.map_or(0, |c| c.stats[s]);
         let pct = raw(PCT + s) + u.lead[s] + if s == 0 { unarmed } else { 0 };
-        let mut eq: i32 = equip.iter().map(|i| i.stats[s]).sum();
+        let mut eq: i32 = gear.iter().take(6).flatten().map(|i| i.stats[s]).sum();
         eq = percent(eq, raw(DH + s).max(0));
         eq = percent(eq, raw(DW + s).max(0));
         let grant = (100 + raw(ESP + s)).clamp(0, 300);
         let total = percent(base, pct) + eq + raw(FLAT + s) + esper.map_or(0, |e| e.stats[s] * grant / 10000);
-        t.v[FIN + s] = total.max(1);
+        *stat = total.max(1);
     }
+    t.v[FIN..].copy_from_slice(&stats);
     t.v[PCT] += unarmed;
     t
 }
@@ -812,28 +868,8 @@ impl<'a> World<'a> {
             let name = self.unit_name(u) + if form.is_some() { " (shift)" } else { "" };
             l = form.unwrap_or(l);
             let lv = int(raw(u, "level"));
-            let mut x = Unit {
-                iid: id.into(),
-                name,
-                base: grown(&l, growth(db, "UNIT_GROW", &l, lv)),
-                lv,
-                max: col(&l, "aU3o2D4t"),
-                rarity: int(&col(&l, "9fW0TePj")),
-                nv: int(&col(&l, "5Mgpv8hJ")),
-                series: col(&l, "woghJa61"),
-                sex: col(&l, "UbSL8C7i"),
-                chara: col(&l, "IWv3u1xX"),
-                game: col(&l, "taQ69cIx"),
-                tribes: ints(&col(&l, "a9qg8vnP"), ','),
-                cats: list(&l, "GPUkhv72"),
-                subcats: list(&l, "27GkYdEu"),
-                equips: ints(&col(&l, "yY7U9TsP"), ','),
-                materia: int(&col(&l, "19ykfMgL")) as usize,
-                res: array(&col(&l, "hn42BL3Q")),
-                ail: array(&col(&l, "D9Nb7jgd")),
-                leader: *leader,
-                ..Default::default()
-            };
+            let base = grown(&l, growth(db, "UNIT_GROW", &l, lv));
+            let mut x = Unit::from_row(&l, id, name, lv, base, *leader);
             if self.party.iter().any(|p| std::ptr::eq(p.0, *u)) {
                 x.lead = leader_bonus(&col(&lead, "SVT5aU9n"), &col(&bonus, "2kq0BpnD"), &col(&bonus, "Ha9G5sCS"), &x.cats);
             }
