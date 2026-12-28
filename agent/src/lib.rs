@@ -1821,8 +1821,15 @@ fn scene() -> u64 {
     game_base().map_or(0, |b| p(p(b + DIRECTOR) + 0x160))
 }
 
+/// A limit burst, brave shift or overdrive that plays on its own and then ends: the page of a
+/// banner shows them one after the other.
+fn film(scene: &str) -> bool {
+    scene.contains("LibraryUnit") && (scene.ends_with("MovieScene") || scene.ends_with("CutinScene"))
+}
+
 /// Whether the game takes input now, as its GameScene::isTouchEnable() decides: no scene
 /// change pending or running, no server call, no touch lock, no layer sliding in or out.
+/// Our own addition: no `film` runs, as it covers the page that takes the input.
 fn accepts_input() -> bool {
     let scene = scene();
     let name = class(scene);
@@ -1831,6 +1838,7 @@ fn accepts_input() -> bool {
         || rd::<[u8; 2]>(scene + 0x379) != Some([0; 2])
         || (rd::<u8>(scene + 0x37c) == Some(1) && p(connecting + 0x28) != p(connecting + 0x30))
         || ["9BaseScene", "9StepScene", "17MissionStartScene", "12ConnectScene", "21DownloadSequencePopup"].contains(&&*name)
+        || film(&name)
     {
         return false;
     }
@@ -1899,8 +1907,8 @@ fn plays() -> bool {
 
 /// Wait up to `react` ms for the marked screen to react (it changes, or the game stops taking
 /// input), then until the game takes input and the screen is unchanged for `settle` ms, both
-/// for a few drawn frames at least; at most `max` ms, or 15 s more while the game is busy after
-/// an input. Returns the screen.
+/// for a few drawn frames at least; at most `max` ms, or 20 s more while the game is busy after
+/// an input or shows a film (one takes some 15 s). Returns the screen.
 fn stable(settle: u64, max: u64, react: u64) -> String {
     const SCENE: Duration = Duration::from_secs(4);
     let ms = Duration::from_millis;
@@ -1937,7 +1945,7 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
         // banners a while after it opens.
         let empty = last.starts_with("GachaTopScene") && !last.lines().any(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit()) && t.contains(' ')));
         let settling = if reacted { !since.over(ms(if empty { settle * 6 } else if opened { settle * 2 } else { settle }), 4) } else { !t0.over(ms(react), 6) };
-        if !settling || t0.0.elapsed() >= ms(if idle || react == 0 { max } else { max + 15_000 }) {
+        if !settling || t0.0.elapsed() >= ms(if idle || (react == 0 && !film(&class(scene()))) { max } else { max + 20_000 }) {
             // `last` may be older than the busy phase.
             return if idle && !last.is_empty() { last } else { snapshot(View::Screen) };
         }
@@ -2231,6 +2239,10 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
             _ => "!bad copy\n".into(),
         },
         ("m", _) => {
+            // The input that comes next is meant for the page below a film.
+            if film(&class(scene())) {
+                stable(0, 0, 0);
+            }
             mark();
             String::new()
         }
@@ -2302,6 +2314,12 @@ mod tests {
         assert_eq!(running([-240.0, 269.0, 382.0, 310.0], &clip), [177.0, 269.0, 382.0, 310.0]);
         let as_is = [[20.0, 269.0, 200.0, 310.0], [-500.0, 269.0, 122.0, 310.0]];
         assert_eq!(as_is.map(|r| running(r, &clip)), as_is, "short, out of view");
+    }
+
+    #[test]
+    fn films_of_units_are_told_from_pages() {
+        assert!(["31LibraryUnitLimitBurstMovieScene", "31LibraryUnitBraveShiftCutinScene", "33LibraryUnitOverDriveDotCutinScene", "35LibraryUnitOverDriveMovieCutinScene"].iter().all(|s| film(s)));
+        assert!(["16LibraryUnitScene", "22LibraryUnitDetailScene", "17LibraryMovieScene", "19GachaPayDetailScene"].iter().all(|s| !film(s)));
     }
 
     #[test]

@@ -122,15 +122,15 @@ fn wslpath(form: &str, p: &str) -> String {
     w.ok().filter(|o| o.status.success()).map_or(p.into(), |o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-/// Run a program, with this text as its input. WSL sometimes fails to start a Windows program;
-/// nothing has run then, so it is tried again.
+/// Run a program, with this text as its input. WSL gives up on a Windows program that
+/// does not start within 10 seconds, as on a busy PC; nothing has run then, so it is tried again.
 fn run(c: &mut Command, input: &str) -> std::io::Result<Output> {
-    for last in [false, false, true] {
+    for left in (0..6).rev() {
         let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
         // An error here is one of the program, which tells it itself.
         let _ = child.stdin.take().map_or(Ok(()), |mut i| i.write_all(input.as_bytes()));
         let o = child.wait_with_output()?;
-        if last || o.status.success() || !String::from_utf8_lossy(&o.stderr).contains("UtilAcceptVsock") {
+        if left == 0 || o.status.success() || !String::from_utf8_lossy(&o.stderr).contains("UtilAcceptVsock") {
             return Ok(o);
         }
     }
@@ -138,7 +138,7 @@ fn run(c: &mut Command, input: &str) -> std::io::Result<Output> {
 }
 
 /// Seconds that the agent may take for a request, with its gestures (`t x y ms`, `s x y ex ey ms`)
-/// and settle wait.
+/// and settle wait (up to 26 s, see `stable` of the agent).
 fn limit(cmd: &str) -> u32 {
     let step_ms = |c: &str| {
         let v: Vec<&str> = c.split(' ').collect();
@@ -149,12 +149,13 @@ fn limit(cmd: &str) -> u32 {
             ("g", _) => Some(300000.0), // a walk across a big map, on a slow device
             ("to", _) => Some(120000.0), // many screens
             ("num" | "pan", _) => Some(60000.0), // a pan drags across up to 40 screens
+            ("m", _) => Some(20000.0), // a film may have to end first
             ("mv", n) => Some(30000.0 * (n - 1) as f32),
             _ => None,
         }
     };
     let ms: f32 = cmd.split(';').filter_map(step_ms).sum();
-    30 + (ms / 1000.0) as u32
+    40 + (ms / 1000.0) as u32
 }
 
 /// Where the game runs.
@@ -1083,7 +1084,7 @@ mod tests {
     #[test]
     fn agent_timeouts_cover_long_steps() {
         let limits = ["t 1 2", "t 1 2 5000;s 1 2 3 4 2000", "mv u3 r5", "x 1 2 400 3 4 0", "num 300", "m;pan 450 9000;d 200 3000 400", "g 3 4", "opt stone ..."].map(limit);
-        assert_eq!(limits, [30, 37, 90, 70, 90, 90, 330, 120]);
+        assert_eq!(limits, [40, 47, 100, 80, 100, 120, 340, 130]);
     }
 
     #[test]

@@ -111,6 +111,8 @@ Steps run in order:
 
 - After the last step the CLI waits until the game takes input again: scene changes, server
   calls, sliding layers, and in battle running attacks and the foes' turn. No `w` is needed.
+  It also waits, before it reads a page, for the end of a limit burst film, brave shift or
+  overdrive that the page of a banner plays by itself (a film takes some 15 seconds).
 - Input steps are queued and sent in one round trip. Ids refer to the last printed screen,
   so on the screen above `ffbe t 3 t 4 t 5` sends three units in one call.
 - A text target first runs and settles the earlier steps, then searches the live screen.
