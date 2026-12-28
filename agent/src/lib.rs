@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 
 const VERSION: &str = match option_env!("FFBE_AGENT_VER") { Some(v) => v, None => "dev" };
 const DIRECTOR: u64 = 0x3efd320; // &Director::s_SharedDirector
+const LAYERS: u64 = 0x3a50700; // GameLayer::shared() instance
 const BATTLE_STATE: u64 = 0x39f0868; // BattleState::shared() instance
 const USER_STATE: u64 = 0x3a26b80; // UserState::shared() instance
 const BATTLE_SPEED: u64 = 0x4710000; // 1-3, set by the speed button
@@ -130,9 +131,9 @@ fn class(o: u64) -> std::sync::Arc<str> {
 /// title pictures, the icons of buffs over a battle and empty party slots. (Large mission stars repeat the plate's "+clear".)
 fn decor(n: &str) -> bool {
     const STARTS: [&str; 7] = ["commonR_AreaTitle", "battle_unit_", "battle_bg_", "battle_icon_buff_", "battle_icon_debuff_", "common_tabNavi", "common_ability_gd"];
-    const ENDS: [&str; 24] = [
+    const ENDS: [&str; 25] = [
         "gradation", "line_basic", "status_bonus", "DecoFrame", "frame_bottom", "_separate", "exp_gauge", "status_up_mini", "_bg_black", "tab_bg", "effect_tab_on", "spotLight", "unit_icon_on", "statusbg", "missionstar", "missionstar_frame",
-        "missionstar_silver", "backing_text", "unit_exp", "unit_limit_exp", "unit_magic_lv", "num_slider_bg", "drop_bonus", "TitleSub_Plate",
+        "missionstar_silver", "backing_text", "unit_exp", "unit_limit_exp", "unit_magic_lv", "num_slider_bg", "drop_bonus", "TitleSub_Plate", "orbBackground",
     ];
     STARTS.iter().any(|d| n.starts_with(d)) || ENDS.iter().any(|d| n.ends_with(d))
 }
@@ -194,6 +195,10 @@ fn choice(n: &str) -> Option<String> {
     };
     Some(name + chosen(state))
 }
+/// The pictures that the PC version adds to its wide picture, which only decorate.
+const WIDE: &str = "assets/wide/";
+/// Marks the touch area of a list row that is partly scrolled out of view: its name may be there.
+const CUT: &str = "cut";
 /// Ends the name of the black copy that the game draws over a skill that cannot be chosen now.
 const DIM: &str = "_dim";
 /// The button in the Chamber of the Fallen that turns its list to the Scorn trials and back.
@@ -311,7 +316,7 @@ fn list_textures(cache: u64) {
 /// it (map stages marked "@").
 #[derive(Clone, Copy, PartialEq)]
 enum View { Screen, Raw, All }
-struct Ctx { view: View, scale: f32, vp: [f32; 16], fw: f32, fh: f32, vpr: [f32; 4], out: Vec<El>, owned: Vec<u64>, list: bool, scroll: Option<[f32; 4]>, player: Option<((f32, f32), usize)> }
+struct Ctx { view: View, scale: f32, vp: [f32; 16], fw: f32, fh: f32, vpr: [f32; 4], out: Vec<El>, owned: Vec<u64>, list: bool, idle: Vec<u64>, scroll: Option<([f32; 4], u64)>, player: Option<((f32, f32), usize)> }
 
 impl Ctx {
     /// Screen rect (points, top-left origin) of a node's content box.
@@ -363,7 +368,7 @@ impl Ctx {
     fn translucent(&self, n: u64) -> bool {
         let name = self.name(n);
         // The frame of a window with only its corners painted lies over what the window holds.
-        ["monster_anime_", "unit_anime_", "battle_bg_", "gradation", "gradient", "shadow", "glow", "light", "effect", "fade", "frame_cornerdot", "bg_cornerDot"].iter().any(|k| name.contains(k))
+        ["monster_anime_", "unit_anime_", "battle_bg_", "gradation", "gradient", "shadow", "glow", "light", "effect", "fade", "frame_cornerdot", "bg_cornerDot", WIDE].iter().any(|k| name.contains(k))
     }
 
     fn element(&mut self, n: u64, info: &ClassInfo, r: [f32; 4]) -> Option<(Kind, String, [f32; 4])> {
@@ -386,6 +391,9 @@ impl Ctx {
             if self.view == View::Raw {
                 return Some((Kind::Img, format!("{path}@{},{},{},{} {}", rc[0], rc[1], rc[2], rc[3], frame(path, rc).unwrap_or("")), r));
             }
+            if path.starts_with(WIDE) {
+                return None;
+            }
             self.list |= path.contains("window/scroll_b") || path.contains("window/scroll2_b");
             // The offline build's battle speed toggle uses an uncached 118x80 texture.
             if path.is_empty() && rc == [0.0, 0.0, 118.0, 80.0] {
@@ -399,7 +407,8 @@ impl Ctx {
             return match frame(path, rc) {
                 Some(_) if path.starts_with("font/itemrarity") => None,
                 Some(f) if path.starts_with("font/") => Some((Kind::Glyph, f.to_string(), r)),
-                Some(f) if ["talk_window", "message_window", "cinema_window"].iter().any(|w| f.contains(w)) => Some((Kind::Talk, String::new(), r)),
+                // The one of the wide picture goes on below the screen.
+                Some(f) if ["talk_window", "message_window", "cinema_window"].iter().any(|w| f.contains(w)) => Some((Kind::Talk, String::new(), overlap(&r, &[0.0, 0.0, self.fw, self.fh]))),
                 // Limit burst gauge: the bar is scaled to the fill ratio of its texture width
                 // (the "full" overlay blinks, so the bar alone decides).
                 Some(f) if f.ends_with("limit_bar_full") => None,
@@ -476,7 +485,7 @@ impl Ctx {
                         return Some((Kind::Cap, "bundles".into(), r));
                     }
                     // Animation parts only name a button that has nothing else.
-                    let k = if area(&r) > 0.05 * self.fw * self.fh && !path.starts_with("spritestudio/") { Kind::Img } else { Kind::Anon };
+                    let k = if area(&r) > 0.05 * page(self.fw, self.fh) && !path.starts_with("spritestudio/") { Kind::Img } else { Kind::Anon };
                     // Map tiles, ambient effects, sparkling stars and the Home backdrop are scenery.
                     let scenery = ["mapchip", "map_effect", "battle_bg", "loginbonus_st"].iter().any(|p| stem.starts_with(p));
                     (!scenery && !matches!(stem, "" | "fill" | "cc_2x2_white_image")).then(|| (k, format!("[{stem}]"), r))
@@ -504,19 +513,23 @@ impl Ctx {
             let Some(h) = rd::<[u8; HDR_LEN]>(n + HDR) else { continue };
             let f32at = |o: u64| f32::from_ne_bytes(h[(o - HDR) as usize..][..4].try_into().unwrap_or_default());
             let u64at = |o: u64| u64::from_ne_bytes(h[(o - HDR) as usize..][..8].try_into().unwrap_or_default());
+            if depth < 3 && self.idle.contains(&n) {
+                continue;
+            }
             if depth > 48 || h[(N_VIS - HDR) as usize] != 1 || h[(N_OPA - HDR) as usize] < 8 {
                 continue;
             }
             let mut tf: [f32; 16] = std::array::from_fn(|i| f32at(N_TF + 4 * i as u64));
+            // Scale and place as drawing would make them now.
+            let at = |i: usize| {
+                let o = 4 * i as u64;
+                let (scale, anchor) = (f32at(N_SCALE + o), f32at(N_ANCHOR + o));
+                let free = if h[(N_FREE - HDR) as usize] != 0 { anchor } else { 0.0 };
+                (scale, f32at(N_POS + o) + free - anchor * scale)
+            };
             if tf == ID {
                 // Maybe not drawn yet, like the numbers of the header, which are made anew all
-                // the time: place it as drawing will.
-                let at = |i: usize| {
-                    let o = 4 * i as u64;
-                    let (scale, anchor) = (f32at(N_SCALE + o), f32at(N_ANCHOR + o));
-                    let free = if h[(N_FREE - HDR) as usize] != 0 { anchor } else { 0.0 };
-                    (scale, f32at(N_POS + o) + free - anchor * scale)
-                };
+                // the time.
                 ((tf[0], tf[12]), (tf[5], tf[13])) = (at(0), at(1));
             }
             let m = mul(&parent, &tf);
@@ -528,13 +541,23 @@ impl Ctx {
                 if let Some([x, y, w, h]) = rd::<[f32; 4]>(n + SCRL_CLIP).filter(|c| c[2] > 1.0 && c[3] > 1.0 && c.iter().all(|v| v.is_finite())) {
                     let mut t = ID;
                     (t[12], t[13]) = (x, y);
+                    let whole = w * self.scale > self.fw - 2.0 && h * self.scale > self.fh - 2.0;
+                    if is_wide(self.fw, self.fh) && !whole {
+                        // The wide picture moves and shrinks some windows only while it draws them:
+                        // their clip areas have to follow.
+                        for (i, scale, place) in [(0, tf[0], tf[12]), (1, tf[5], tf[13])] {
+                            let (now, before) = at(i);
+                            let k = if now == 0.0 { 1.0 } else { scale / now };
+                            (t[5 * i], t[12 + i]) = (k, place + (t[12 + i] - before) * k);
+                        }
+                    }
                     let c = self.rect(&t, w, h);
                     let c = [clip[0].max(c[0]), clip[1].max(c[1]), clip[2].min(c[2]), clip[3].min(c[3])];
                     let seen = overlap(&c, &[0.0, 0.0, self.fw, self.fh]);
                     // Most of them fill the screen and hold no list, some hold one long line.
-                    let part = area(&seen) / (self.fw * self.fh);
-                    if (0.1..0.9).contains(&part) && self.scroll.is_none_or(|s| area(&s) < area(&seen)) {
-                        self.scroll = Some(seen);
+                    let lists = 0.1 * page(self.fw, self.fh)..0.9 * self.fw * self.fh;
+                    if lists.contains(&area(&seen)) && self.scroll.is_none_or(|s| area(&s.0) < area(&seen)) {
+                        self.scroll = Some((seen, n));
                     }
                     if self.view != View::All {
                         clip = c;
@@ -544,9 +567,11 @@ impl Ctx {
             let shown = contains(&clip, center(&r));
             // Big sprites (windows, dim layers, backgrounds) hide whatever was drawn before
             // them; translucent overlays (gradients, glows) do not.
-            if shown && area(&r) > 0.12 * self.fw * self.fh && info.0.contains("Sprite") && !info.0.contains("Button") && !self.translucent(n) {
-                // The base of a window has its frame as separate sprites around it.
-                let edge = if self.name(n).trim_end_matches(".png").ends_with("_base") { 40.0 * self.scale } else { 0.0 };
+            if shown && area(&r) > 0.12 * page(self.fw, self.fh) && info.0.contains("Sprite") && !info.0.contains("Button") && !self.translucent(n) {
+                // The base of a window has its frame as separate sprites around it. Wide pages have
+                // buttons closer to it.
+                let border = if is_wide(self.fw, self.fh) { 24.0 } else { 40.0 };
+                let edge = if self.name(n).trim_end_matches(".png").ends_with("_base") { border * self.scale } else { 0.0 };
                 let r = [r[0] - edge, r[1] - edge, r[2] + edge, r[3] + edge];
                 self.out.push(El { k: Kind::Cover, r: overlap(&r, &clip), s: String::new(), node: n });
             }
@@ -566,6 +591,9 @@ impl Ctx {
                     let v = overlap(&r, &clip);
                     let part = if s.starts_with("button_") { 0.2 } else { 0.4 };
                     if v[2] - v[0] > 0.4 * (r[2] - r[0]) && v[3] - v[1] > part * (r[3] - r[1]) {
+                        if s.is_empty() && area(&v) < 0.9 * area(&r) {
+                            s = CUT.into();
+                        }
                         r = v;
                     }
                 }
@@ -667,8 +695,16 @@ fn scrolled() -> Option<[f32; 4]> {
         return None;
     }
     let [w, h] = frame_size()?;
-    let list = scan(View::Screen).ok().and_then(|(_, cx)| cx.scroll);
-    Some(list.unwrap_or([0.0, 0.25 * h, w, 0.85 * h]))
+    let (_, cx) = scan(View::Screen).ok()?;
+    let Some((mut list, node)) = cx.scroll else { return Some([0.0, 0.25 * h, w, 0.85 * h]) };
+    if is_wide(w, h) && cx.list {
+        // The area of a wide list can go on beside it, where a drag would not reach its rows.
+        let rows: Vec<[f32; 4]> = cx.out.iter().filter(|e| matches!(e.k, Kind::Touch | Kind::Off | Kind::Img) && layer(e.node) == node).map(|e| overlap(&e.r, &list)).collect();
+        if let Some(all) = rows.into_iter().filter(|r| r[0] < r[2] && r[1] < r[3]).reduce(|mut a, b| { union(&mut a, &b); a }) {
+            (list[0], list[2]) = (all[0], all[2]);
+        }
+    }
+    Some(list)
 }
 
 /// Move the list or map shown in `at` by (dx, dy), in drags that stay inside of it. A hold at
@@ -945,15 +981,18 @@ fn ailments(unit: u64) -> String {
 
 /// Write a unit's ailments after its HP: the panel shows "353" "/" "581" as three texts, or
 /// "7669/" "7669" when the digits stand close. (The unit itself knows its maximum only without
-/// gear.) The panels stand in party order, down the left column and then the right one: `nth`
-/// counts those with the same HP.
-fn suffer(els: &mut [El], hp: i64, nth: usize, ailments: &str) {
+/// gear.) The panels stand in party order, down the left column and then the right one, or in the
+/// `wide` picture along the upper row and then the lower one: `nth` counts those with the same HP.
+fn suffer(els: &mut [El], hp: i64, nth: usize, ailments: &str, wide: bool) {
     let hp = hp.to_string();
     let beside = |m: &El| els.iter().any(|e| e.s.trim_end_matches('/') == hp && e.r[0] < m.r[0] && m.r[0] - e.r[2] < 60.0 && (center(&e.r).1 - center(&m.r).1).abs() < 30.0);
     // An ailment may stand there already.
     let number = |s: &str| s.split(' ').next().is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
     let mut at: Vec<usize> = (0..els.len()).filter(|&i| els[i].k == Kind::Text && number(&els[i].s) && beside(&els[i])).collect();
-    at.sort_by_key(|&i| ((els[i].r[0] / 300.0) as i32, els[i].r[1] as i32));
+    at.sort_by_key(|&i| {
+        let [x, y, ..] = els[i].r;
+        if wide { ((y / 100.0) as i32, x as i32) } else { ((x / 300.0) as i32, y as i32) }
+    });
     if let Some(&m) = at.get(nth).filter(|_| !ailments.is_empty()) {
         els[m].s += ailments;
     }
@@ -996,7 +1035,9 @@ fn battle(els: &mut Vec<El>, foes: Vec<Foe>, field: bool, mid: f32) {
     let sprite = |e: &El| e.k == Kind::Anon && e.s.starts_with('[');
     // Not a skill's "LB, abilities, and magic ..".
     let gauge = |e: &El| e.s.starts_with("LB") && e.s.ends_with('%');
-    let panels: Vec<[f32; 4]> = els.iter().filter(|e| e.k == Kind::Touch && els.iter().any(|l| gauge(l) && contains(&e.r, center(&l.r)))).map(|e| e.r).collect();
+    // The smallest area around a gauge: that of the whole field can reach over the units.
+    let around = |l: &El| els.iter().filter(|e| e.k == Kind::Touch && contains(&e.r, center(&l.r))).map(|e| e.r).min_by(|a, b| area(a).total_cmp(&area(b)));
+    let panels: Vec<[f32; 4]> = els.iter().filter(|l| gauge(l)).filter_map(around).collect();
     let panel = |e: &El| panels.iter().any(|p| contains(p, center(&e.r)));
     // The target's label is on the left; a unit of the same name has it in its panel, and on
     // the right of its skill menu.
@@ -1036,7 +1077,8 @@ fn battle(els: &mut Vec<El>, foes: Vec<Foe>, field: bool, mid: f32) {
         els.retain(|e| {
             i += 1;
             let shown = match e.k {
-                Kind::Touch | Kind::Off => i > buttons,
+                // The fighters on the field can stand behind the texts of a wide menu.
+                Kind::Touch | Kind::Off => i > buttons && (i > head || panels.contains(&e.r)),
                 _ => i > head || Some(i - 1) == target || panel(e),
             };
             shown && !NOISE.contains(&&*e.s) && !e.s.starts_with("evoke gauge")
@@ -1099,9 +1141,10 @@ pub(crate) fn game_base() -> Option<u64> {
     Some(b)
 }
 
-/// All points are in a surface 900 wide, so that sizes hold for a game window of any size.
+/// All points are in a surface 900 wide, or 1800 for the wide picture of the PC version, so that
+/// sizes hold for a game window of any size.
 fn frame_size() -> Option<[f32; 2]> {
-    surface().map(|[w, h]| [900.0, (h * 900.0 / w).round()])
+    surface().map(|s| s.map(|v| (v * points(s)).round()))
 }
 
 /// Size of the game's surface in pixels.
@@ -1109,9 +1152,26 @@ fn surface() -> Option<[f32; 2]> {
     rd(p(p(game_base()? + DIRECTOR) + 0x110) + 0x24).filter(|s: &[f32; 2]| s[0] > 0.0)
 }
 
+/// Whether the game shows its wide picture.
+fn is_wide(w: f32, h: f32) -> bool {
+    w > h
+}
+
+/// The area of a page, by which things count as small or large: in the wide picture that of an
+/// upright one, as they have the same size there.
+fn page(w: f32, h: f32) -> f32 {
+    if is_wide(w, h) { 900.0 * 1600.0 } else { w * h }
+}
+
 /// Points for one pixel of the surface.
 fn zoom() -> f32 {
-    surface().map_or(1.0, |s| 900.0 / s[0])
+    surface().map_or(1.0, points)
+}
+
+/// Points for one pixel of a surface: the wide picture shows two upright pages side by side, each
+/// thing as large as on one of them.
+fn points([w, h]: [f32; 2]) -> f32 {
+    if is_wide(w, h) { 1800.0 / w } else { 900.0 / w }
 }
 
 /// How long the game has not drawn a frame: it notes the time of each (`Director::_lastUpdate`).
@@ -1145,6 +1205,25 @@ fn frozen() -> bool {
     undrawn() > Duration::from_secs(10)
 }
 
+/// The layers that show in the wide picture and take no touches. An upright window covers the pages
+/// below it; here they stay in sight on both sides. (The menus of a battle need the units below them.)
+/// The header bar, which only Home uses, can have a window over it.
+fn idle_layers(dir: u64, scene: &str) -> Vec<u64> {
+    let [first, end] = rd::<[u64; 2]>(dir + 0x178).unwrap_or_default(); // Director::_scenesStack
+    let window = end >= first + 16 && !scene.contains("Battle");
+    // The first layer of the page in front.
+    let base = if window { rd::<i32>(p(end - 8) + 0x46c).unwrap_or(0).clamp(0, 186) as u64 } else { 0 };
+    let all = p(p(p(game_base().unwrap_or(0) + LAYERS + 0x28) + 0x30) + 0x10);
+    idle_numbers(base, scene.ends_with("HomeScene")).map(|n| p(all + 8 * n)).filter(|l| *l != 0).collect()
+}
+
+/// Their numbers for a page that begins at layer `base`.
+fn idle_numbers(base: u64, home: bool) -> impl Iterator<Item = u64> {
+    const HEADER: u64 = 104;
+    // 100 to 107 are the bars above and below all pages.
+    (0..base).filter(|n| !(100..108).contains(n)).chain((!home).then_some(HEADER))
+}
+
 /// Walk the running scene: its class name and the walk state (raw elements).
 fn scan(view: View) -> Result<(String, Ctx), &'static str> {
     let base = game_base().ok_or("nogame")?;
@@ -1154,7 +1233,7 @@ fn scan(view: View) -> Result<(String, Ctx), &'static str> {
         return Err("loading");
     }
     let ([fw, fh], zoom) = (frame_size().unwrap_or([0.0; 2]), zoom());
-    let mut cx = Ctx { view, scale: rd(gl + 0x60).unwrap_or(1.0) * zoom, vp: [0.0; 16], fw, fh, vpr: rd(gl + 0x34).unwrap_or([0.0; 4]).map(|v| v * zoom), out: Vec::new(), owned: Vec::new(), list: false, scroll: None, player: None };
+    let mut cx = Ctx { view, scale: rd(gl + 0x60).unwrap_or(1.0) * zoom, vp: [0.0; 16], fw, fh, vpr: rd(gl + 0x34).unwrap_or([0.0; 4]).map(|v| v * zoom), out: Vec::new(), owned: Vec::new(), list: false, idle: if is_wide(fw, fh) { idle_layers(dir, &class(scene)) } else { Vec::new() }, scroll: None, player: None };
     let (mut a, e) = (p(scene + N_CHILD), p(scene + N_CHILD + 8));
     while a < e && a != 0 && e - a <= 8 * 4096 {
         let c = p(a);
@@ -1179,8 +1258,9 @@ fn flush(run: &mut Vec<El>, out: &mut Vec<El>) {
     for g in run.drain(..) {
         let fresh = out.len() > start;
         match out.last_mut() {
-            // Not over the gap that a "/" of another font fills ("2" "50").
-            Some(t) if fresh && g.r[0] - t.r[2] < 0.6 * (g.r[2] - g.r[0]) && (center(&g.r).1 - center(&t.r).1).abs() < 0.5 * (t.r[3] - t.r[1]) => {
+            // Not over the gap that a "/" of another font fills ("2" "50"), nor to one further left,
+            // as the badges of two buttons can be glyphs of one parent.
+            Some(t) if fresh && (g.r[0] - t.r[2]).abs() < 0.6 * (g.r[2] - g.r[0]) && (center(&g.r).1 - center(&t.r).1).abs() < 0.5 * (t.r[3] - t.r[1]) => {
                 t.s += &g.s;
                 union(&mut t.r, &g.r);
             }
@@ -1219,7 +1299,8 @@ fn snapshot(view: View) -> String {
     if scene.contains("Beast") {
         espers(&mut cx.out, view == View::All);
     }
-    if scene.contains("Battle") {
+    // The menu of a battle is a page of its own, over all of the field.
+    if scene.contains("Battle") && !scene.ends_with("BattleMenuScene") {
         // A big foe reaches over the edge: tap it on its visible part.
         let screen = [0.0, 0.0, cx.fw, cx.fh];
         let mut foes = foes();
@@ -1229,14 +1310,16 @@ fn snapshot(view: View) -> String {
         }
         let units: Vec<(i64, String)> = party(0x310).into_iter().map(|u| (cipher(u + 0x6c0), ailments(u))).collect();
         for (i, (hp, bad)) in units.iter().enumerate() {
-            suffer(&mut cx.out, *hp, units[..i].iter().filter(|u| u.0 == *hp).count(), bad);
+            suffer(&mut cx.out, *hp, units[..i].iter().filter(|u| u.0 == *hp).count(), bad, is_wide(cx.fw, cx.fh));
         }
-        battle(&mut cx.out, foes, scene.ends_with("BattleScene"), cx.fw / 2.0);
+        // The wide menus have the target between the skills and the unit.
+        let mid = if is_wide(cx.fw, cx.fh) { 0.72 * cx.fw } else { cx.fw / 2.0 };
+        battle(&mut cx.out, foes, scene.ends_with("BattleScene"), mid);
         cx.out.iter_mut().for_each(|e| data::fill_monster_name(&mut e.s));
     }
     let s = format(&scene, cx.fw, cx.fh, cx.out, view == View::All);
     // Tells the CLI that there may be more rows than drawn, and between which heights they show.
-    let [_, y0, _, y1] = cx.scroll.unwrap_or_default();
+    let ([_, y0, _, y1], _) = cx.scroll.unwrap_or_default();
     if view == View::All && cx.list { s.replacen('\n', &format!(" list {y0} {y1}\n"), 1) } else { s }
 }
 
@@ -1352,6 +1435,13 @@ fn collapsed(r: &[f32; 4], s: &str) -> bool {
 fn parent(e: &El) -> u64 {
     p(e.node + N_PARENT)
 }
+/// The numbered layer of the game that a node lies in (all of them can scroll), 0 for none.
+fn layer(mut n: u64) -> u64 {
+    while n != 0 && &*class(n) != "9ScrlLayer" {
+        n = p(n + N_PARENT);
+    }
+    n
+}
 /// A map stage is tapped on its icon, the upper part of its rect.
 fn stage_point(r: &[f32; 4]) -> (f32, f32) {
     (center(r).0, r[1] + (r[3] - r[1]) / 3.2)
@@ -1398,9 +1488,9 @@ fn state(name: &str) -> String {
 /// One output line: tap rect, the elements labeling it, disabled flag; `talk` items (dialog
 /// windows, map stage icons) take the texts inside them first, `dialog` ones print "»"; `map`
 /// is the map layer of a stage, which takes its name from there only. `tap`: where to tap, when
-/// that is not the middle; `row`: the frame of a list row.
+/// that is not the middle; `row`: the frame of a list row; `cut`: partly scrolled out of view.
 #[derive(Default)]
-struct Item<'a> { row: bool, r: [f32; 4], tap: Option<(f32, f32)>, labels: Vec<&'a El>, off: bool, pics: bool, talk: bool, dialog: bool, map: Option<u64>, state: String }
+struct Item<'a> { row: bool, r: [f32; 4], tap: Option<(f32, f32)>, labels: Vec<&'a El>, off: bool, pics: bool, talk: bool, dialog: bool, cut: bool, map: Option<u64>, state: String }
 
 /// Line by line, left to right: an element starts a new line when it is centered below the
 /// current one.
@@ -1510,7 +1600,7 @@ fn format(scene: &str, w: f32, h: f32, mut els: Vec<El>, all: bool) -> String {
     // exploration map.
     let hush = scene.contains("Battle") || scene.ends_with("MapScene");
     // A stage under a button or the title of the screen cannot be tapped before it is scrolled clear.
-    let covers = |b: &El| matches!(b.k, Kind::Touch | Kind::Off) && area(&b.r) < 0.25 * w * h || b.s == "locationnamebg";
+    let covers = |b: &El| matches!(b.k, Kind::Touch | Kind::Off) && area(&b.r) < 0.25 * page(w, h) || b.s == "locationnamebg";
     let under = |i: usize, e: &El| !all && e.k == Kind::Stage && vis[i..].iter().any(|b| covers(b) && contains(&b.r, stage_point(&e.r)));
     let hidden: Vec<(usize, [f32; 4], u64)> = vis.iter().enumerate().filter(|(i, e)| under(*i, e)).map(|(i, e)| (i, e.r, parent(e))).collect();
     let mut buttons: Vec<Item> = vis
@@ -1518,8 +1608,8 @@ fn format(scene: &str, w: f32, h: f32, mut els: Vec<El>, all: bool) -> String {
         .enumerate()
         .filter(|(i, _)| !hidden.iter().any(|h| h.0 == *i))
         .map(|(_, e)| e)
-        .filter(|e| matches!(e.k, Kind::Touch | Kind::Off | Kind::Talk | Kind::Stage) && area(&e.r) < if e.k == Kind::Talk { 0.5 } else { 0.25 } * w * h)
-        .map(|e| Item { r: e.r, tap: Some(tap_point(e)), off: e.k == Kind::Off, talk: matches!(e.k, Kind::Talk | Kind::Stage), dialog: e.k == Kind::Talk, map: (e.k == Kind::Stage).then(|| parent(e)), ..Default::default() })
+        .filter(|e| matches!(e.k, Kind::Touch | Kind::Off | Kind::Talk | Kind::Stage) && area(&e.r) < if e.k == Kind::Talk { 0.5 } else { 0.25 } * page(w, h))
+        .map(|e| Item { r: e.r, tap: Some(tap_point(e)), off: e.k == Kind::Off, talk: matches!(e.k, Kind::Talk | Kind::Stage), dialog: e.k == Kind::Talk, cut: e.s == CUT, map: (e.k == Kind::Stage).then(|| parent(e)), ..Default::default() })
         .collect();
     // A smaller button over the middle of another takes the tap: tap beside it.
     let small: Vec<[f32; 4]> = buttons.iter().filter(|b| !b.talk).map(|b| b.r).collect();
@@ -1541,7 +1631,7 @@ fn format(scene: &str, w: f32, h: f32, mut els: Vec<El>, all: bool) -> String {
     let panels = buttons.len();
     buttons.extend(
         vis.iter()
-            .filter(|e| matches!(e.k, Kind::Img | Kind::Pic) && !e.s.starts_with('[') && (0.01..if list_row(e) { 0.2 } else { 0.125 }).contains(&(area(&e.r) / (w * h))))
+            .filter(|e| matches!(e.k, Kind::Img | Kind::Pic) && !e.s.starts_with('[') && (0.01..if list_row(e) { 0.2 } else { 0.125 }).contains(&(area(&e.r) / page(w, h))))
             .map(|e| Item { r: e.r, state: state(&e.s), off: dim.contains(&e.r), row: list_row(e), ..Default::default() }),
     );
     // The brave shift button has a face of its own: the third role of a unit, drawn over its edge, is no name for it.
@@ -1622,7 +1712,7 @@ fn format(scene: &str, w: f32, h: f32, mut els: Vec<El>, all: bool) -> String {
         // A disabled button that only a picture names says nothing an agent can act on, nor does
         // an empty slot that shows its background.
         let dead = b.labels.iter().all(|l| matches!(l.k, Kind::Img | Kind::Pic | Kind::Anon) && (b.off || l.s.ends_with("_bg"))) && (b.off || !b.labels.is_empty());
-        let keep = !dead && if b.labels.is_empty() { i < panels && !hush && area(&b.r) < 0.1 * w * h && !over(&named, f32::MAX) } else { !b.pics || !over(&texted, 4.0) };
+        let keep = !dead && if b.labels.is_empty() { i < panels && !hush && !b.cut && area(&b.r) < 0.1 * page(w, h) && !over(&named, f32::MAX) } else { !b.pics || !over(&texted, 4.0) };
         i += 1;
         keep
     });
@@ -1668,7 +1758,7 @@ fn format(scene: &str, w: f32, h: f32, mut els: Vec<El>, all: bool) -> String {
     for (row, _) in rows.into_iter().filter(|r| r.1 || !plain(&r.0)) {
         let text = row.labels.iter().all(|e| e.k == Kind::Text);
         let follows = |p: &&mut Item| {
-            text && p.labels.last().is_some_and(|l| l.r[2] - p.r[0] > 0.3 * w) && p.labels.iter().all(|e| e.k == Kind::Text) && (row.r[0] - p.r[0]).abs() < 8.0 && row.r[1] - p.r[3] < 0.6 * (row.r[3] - row.r[1]) && row.r[1] >= p.r[1]
+            text && p.labels.last().is_some_and(|l| l.r[2] - p.r[0] > 270.0) && p.labels.iter().all(|e| e.k == Kind::Text) && (row.r[0] - p.r[0]).abs() < 8.0 && row.r[1] - p.r[3] < 0.6 * (row.r[3] - row.r[1]) && row.r[1] >= p.r[1]
         };
         match para.iter_mut().rev().take(4).find(follows) {
             Some(p) => {
@@ -2239,6 +2329,7 @@ mod tests {
             el(Kind::Text, [500.0, 600.0, 520.0, 620.0], "5", 10),
             el(Kind::Img, [700.0, 45.0, 795.0, 80.0], "turn", 11),
             el(Kind::Text, [825.0, 44.0, 853.0, 78.0], "2", 12),
+            el(Kind::Touch, [0.0, 150.0, 450.0, 830.0], "", 13), // the field, which reaches over a panel
         ];
         battle(&mut els, foes(), true, 450.0);
         assert_eq!(format("15WaveBattleScene", 900.0, 1600.0, els, false), "WaveBattleScene 900 1600\n0 776 62 turn 2\n1 150 250 Ochu 340/850 sleep 2t +target\n2 350 250 Hornet 9/9\n3 225 860 Hornet LB5% 20\n");
@@ -2270,6 +2361,19 @@ mod tests {
         let mut boxed = vec![el(Kind::Anon, [100.0, 200.0, 200.0, 300.0], "[monster_anime_1]", 1), el(Kind::Cover, [0.0, 0.0, 280.0, 900.0], "", 2)];
         battle(&mut boxed, foes(), true, 450.0);
         assert_eq!(format("15WaveBattleScene", 900.0, 1600.0, boxed, false), "WaveBattleScene 900 1600\n0 350 250 Hornet 9/9\n");
+
+        // To choose a unit for a skill, the state of the target stands over the fighters.
+        let mut choose = vec![
+            el(Kind::Touch, [1064.0, 393.0, 1162.0, 528.0], "", 1),
+            el(Kind::Touch, [16.0, 688.0, 461.0, 845.0], "", 2),
+            el(Kind::Text, [300.0, 750.0, 400.0, 780.0], "LB5%", 3),
+            el(Kind::Text, [996.0, 136.0, 1243.0, 161.0], "Monster Elemental Resistance", 4),
+        ];
+        for (y, name, value) in [(384.0, "Wind Resistance", "-80%"), (429.0, "Earth Resistance", "-130%")] {
+            choose.extend([el(Kind::Text, [966.0, y, 1102.0, y + 25.0], name, 5), el(Kind::Text, [1168.0, y, 1252.0, y + 23.0], value, 6)]);
+        }
+        battle(&mut choose, foes(), false, 1296.0);
+        assert_eq!(format("28BattleMagicTargetSelectScene", 1800.0, 1013.0, choose, false), "BattleMagicTargetSelectScene 1800 1013\n0 1109 396 res Wind -80%\n1 1109 441 res Earth -130%\n2 238 766 LB5%\n");
 
         let mut menu = vec![
             el(Kind::Touch, [50.0, 240.0, 330.0, 420.0], "", 11),
@@ -2675,6 +2779,39 @@ mod tests {
     }
 
     #[test]
+    fn the_wide_picture_is_two_upright_pages_wide() {
+        assert_eq!([[720.0, 1280.0], [540.0, 960.0], [1280.0, 720.0]].map(|s| (s[0] * points(s), s[1] * points(s))), [(900.0, 1600.0), (900.0, 1600.0), (1800.0, 1012.5)]);
+        // A cell of a list groups its texts, a frame around the tabs of a page does not.
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let page = |right: f32| format("Craft", 1800.0, 1013.0, vec![el(Kind::Img, [0.0, 250.0, right, 460.0], "tabs_bg"), el(Kind::Text, [20.0, 290.0, 165.0, 380.0], "recovery"), el(Kind::Text, [376.0, 290.0, 523.0, 380.0], "support")], false);
+        assert_eq!(page(560.0), "Craft 1800 1013\n0 271 335 recovery support\n");
+        assert_eq!(page(900.0), "Craft 1800 1013\n0 92 335 recovery\n1 449 335 support\n");
+    }
+
+    #[test]
+    fn pages_below_a_window_and_the_header_are_idle() {
+        let idle = |base, home| idle_numbers(base, home).collect::<Vec<_>>();
+        assert_eq!((idle(0, true), idle(0, false), idle(3, false)), (vec![], vec![104], vec![0, 1, 2, 104]));
+        let high = idle(110, true);
+        assert_eq!((high.len(), high.last()), (102, Some(&109)), "all but the bars");
+    }
+
+    #[test]
+    fn a_row_that_scrolls_out_of_view_is_no_button_without_a_name() {
+        let el = |r, s: &str| El { k: Kind::Touch, r, s: s.into(), node: 0 };
+        assert_eq!(format("Unit", 1800.0, 1013.0, vec![el([8.0, 752.0, 174.0, 852.0], CUT), el([200.0, 752.0, 366.0, 852.0], "")], false), "Unit 1800 1013\n0 283 802 ?\n");
+    }
+
+    #[test]
+    fn counters_of_two_buttons_stay_apart() {
+        let glyph = |x: f32, y: f32, s: &str| El { k: Kind::Glyph, r: [x, y, x + 24.0, y + 30.0], s: s.into(), node: 0 };
+        // "1" of the quests hangs a little lower than "18" of the mail, further right.
+        let (mut run, mut out) = (vec![glyph(1430.0, 116.0, "1"), glyph(1568.0, 104.0, "1"), glyph(1590.0, 104.0, "8")], Vec::new());
+        flush(&mut run, &mut out);
+        assert_eq!(out.iter().map(|e| e.s.as_str()).collect::<Vec<_>>(), ["18", "1"]);
+    }
+
+    #[test]
     fn hits_show_where_a_chain_ended() {
         assert_eq!(chains(&[(55, 234), (61, 233), (103, 1465), (106, -50), (120, 1), (566, 618_343_557)]), "@55-61 467, 2 hit frames, most 234 @55\n@103-120 1466, 2 hit frames, most 1465 @103\n@566-566 618343557, 1 hit frames, most 618343557 @566\n");
         assert_eq!(chains(&[]), "no hits in battle by the last x\n");
@@ -2687,18 +2824,23 @@ mod tests {
             el([600.0, 1205.0, 640.0, 1228.0], "581"),
             el([140.0, 880.0, 183.0, 905.0], "353"), el([185.0, 880.0, 202.0, 905.0], "/"), el([204.0, 886.0, 240.0, 905.0], "581"),
         ];
-        suffer(&mut els, 353, 0, " sleep 2t");
+        suffer(&mut els, 353, 0, " sleep 2t", false);
         assert_eq!(els.iter().map(|e| e.s.as_str()).collect::<Vec<_>>(), ["581", "353", "/", "581 sleep 2t"]);
-        suffer(&mut els, 90, 0, " poison");
+        suffer(&mut els, 90, 0, " poison", false);
         assert_eq!(els[0].s, "581", "no panel with this HP");
         let mut full = vec![el([91.0, 879.0, 202.0, 905.0], "7669/"), el([201.0, 885.0, 264.0, 905.0], "7669")];
-        suffer(&mut full, 7669, 0, " paralysis 1t");
+        suffer(&mut full, 7669, 0, " paralysis 1t", false);
         assert_eq!(full[1].s, "7669 paralysis 1t");
         // Three units with 1 HP; the second (below the first) and the third (right column) suffer.
         let mut low: Vec<El> = [(600.0, 880.0), (140.0, 880.0), (140.0, 1042.0)].into_iter().flat_map(|(x, y)| [el([x, y, x + 60.0, y + 25.0], "1/"), el([x + 61.0, y, x + 110.0, y + 25.0], "99")]).collect();
-        suffer(&mut low, 1, 1, " blind");
-        suffer(&mut low, 1, 2, " sleep");
+        suffer(&mut low, 1, 1, " blind", false);
+        suffer(&mut low, 1, 2, " sleep", false);
         assert_eq!(low.iter().map(|e| e.s.as_str()).collect::<Vec<_>>(), ["1/", "99 sleep", "1/", "99", "1/", "99 blind"]);
+        // The wide picture has the second one beside the first, and the third below.
+        let mut low: Vec<El> = [(100.0, 946.0), (550.0, 786.0), (100.0, 786.0)].into_iter().flat_map(|(x, y)| [el([x, y, x + 60.0, y + 25.0], "1/"), el([x + 61.0, y, x + 110.0, y + 25.0], "99")]).collect();
+        suffer(&mut low, 1, 1, " blind", true);
+        suffer(&mut low, 1, 2, " sleep", true);
+        assert_eq!(low.iter().map(|e| e.s.as_str()).collect::<Vec<_>>(), ["1/", "99 sleep", "1/", "99 blind", "1/", "99"]);
     }
 
     #[test]

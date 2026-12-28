@@ -559,8 +559,16 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
             let picture = worlds(&Db::new(package_dir())).into_iter().find(|w| w.0 == way[0].id).map(|w| w.1);
             // The picture lies on its button; that of a closed world is not one to tap.
             let tile = |e: &El| if Some(&e.s) == picture.as_ref() { Some(true) } else { (e.k == Kind::Touch).then_some(false) };
-            let Some(p) = item(&["worldchoice"]).or_else(|| reach(finger, &tile)).filter(|_| taps < 4) else { return locked() };
-            p
+            match item(&["worldchoice"]).or_else(|| reach(finger, &tile)).filter(|_| taps < 4) {
+                Some(p) => p,
+                None if waits < 8 && taps < 4 => {
+                    // Clouds and an airship pass over a world that was just entered.
+                    waits += 1;
+                    screen = crate::stable(500, 3000, 0);
+                    continue;
+                }
+                None => return locked(),
+            }
         } else if let Some((tab, doors)) = tiles.first().filter(|_| scene == "GateScene" && renewed < 5).and_then(|t| dropped(&way, &t.3)) {
             let door = |e: &El| place(&tiles, e).map(|(_, id)| doors.contains(&id));
             let on = screen.lines().any(|l| l.ends_with(&format!(" {tab} +selected")));
@@ -585,7 +593,7 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
             // After four taps, whatever lies over the bar is closed first.
             tapped = Some((0, here));
             p
-        } else if let Some(p) = item(&[if menu { &goal.id } else { "world" }]).filter(|p| carousel && crate::frame_size().is_some_and(|[w, h]| p.1 < 0.5 * h || (p.0 - 0.5 * w).abs() < 0.2 * w)) {
+        } else if let Some(p) = item(&[if menu { &goal.id } else { "world" }]).filter(|p| carousel && crate::frame_size().is_some_and(|[w, h]| crate::is_wide(w, h) || p.1 < 0.5 * h || (p.0 - 0.5 * w).abs() < 0.2 * w)) {
             if !left.insert(scene.clone()) && !lost {
                 return locked();
             }
@@ -594,9 +602,10 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
         } else if carousel && (item(&[&format!("{} (locked)", goal.id)]).is_some() || waits >= 12 && TILES.iter().any(|t| item(&[t]).is_some())) {
             return locked(); // or all around the carousel: other locked tiles have no name
         } else if carousel && waits < 12 {
-            // The carousel appears seconds after the rest; only its middle tile opens.
+            // The carousel appears seconds after the rest; only its middle tile opens. (The wide
+            // picture has all tiles in a row, and each opens.)
             waits += 1;
-            if let Some([w, h]) = crate::frame_size().filter(|_| TILES.iter().any(|t| item(&[t]).is_some())) {
+            if let Some([w, h]) = crate::frame_size().filter(|[w, h]| !crate::is_wide(*w, *h) && TILES.iter().any(|t| item(&[t]).is_some())) {
                 crate::mark();
                 crate::gesture(finger, (0.7 * w, 0.68 * h), (0.3 * w, 0.68 * h), 300);
                 screen = crate::stable(250, 6000, 1500);
@@ -728,7 +737,7 @@ fn reach(finger: &mut Option<Finger>, tile: &dyn Fn(&El) -> Option<bool>) -> Opt
             let i = cx.out.iter().position(|e| tile(e) == Some(true))?;
             let at = crate::tap_point(&cx.out[i]);
             // A smaller button drawn over it would take the tap.
-            let covered = cx.out[i + 1..].iter().any(|b| matches!(b.k, Kind::Touch | Kind::Off) && tile(b).is_none() && crate::contains(&b.r, at) && crate::area(&b.r) < 0.25 * cx.fw * cx.fh);
+            let covered = cx.out[i + 1..].iter().any(|b| matches!(b.k, Kind::Touch | Kind::Off) && tile(b).is_none() && crate::contains(&b.r, at) && crate::area(&b.r) < 0.25 * crate::page(cx.fw, cx.fh));
             Some((at, !covered && crate::contains(&[0.0, 0.0, cx.fw, cx.fh], at)))
         };
         let (at, _) = find(View::All)?;

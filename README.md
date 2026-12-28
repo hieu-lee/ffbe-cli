@@ -84,7 +84,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
 T = id from the last printed screen | x,y | label text (case-insensitive; exact, then
     prefix, then substring), looked up on the live screen after earlier steps settle;
     in a list type whole words: a part of a word is slow, it searches the whole list first
--c  show item centers (x y); the screen counts as 900 wide at any size
+-c  show item centers (x y); the screen counts as 900 wide at any size,
+    or 1800 in the wide picture of the PC version
 ```
 
 Any command first launches the game if it is not running and starts or
@@ -352,10 +353,10 @@ directory. This affects all apps. Resizing after launch can crop or freeze the g
   bitmap-font glyphs (joined into text), atlas sprites (named from their plist frames),
   touch objects, and buttons. It then hides what large opaque sprites cover and what
   scroll layers clip, and groups texts into the buttons or panels under them. Taps and
-  swipes are `MotionEvent`s to the cocos GL view, or messages to the window on the PC. All points are in a
-  surface 900 wide, whatever the size of the game's window, and are converted to its pixels
-  for a touch. No display rotation or window-offset guessing is needed. Structure offsets come
-  from the exported
+  swipes are `MotionEvent`s to the cocos GL view, or messages to the window on the PC. All points
+  are in a surface 900 wide (1800 in the wide picture of the PC version, where things keep their
+  size), whatever the size of the game's window, and are converted to its pixels for a touch. No
+  display rotation or window-offset guessing is needed. Structure offsets come from the exported
   getters of the shipped `libgame.so` (cocos2d-x 3.16).
 - `agent/frames.txt` maps (texture, rect) to the atlas frame name, plus the glyphs of the
   bitmap fonts. To regenerate it, copy the packs out with `ffbe pull` (they live under

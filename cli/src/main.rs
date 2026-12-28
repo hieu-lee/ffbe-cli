@@ -68,7 +68,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
 T = id from the last printed screen | x,y | label text (case-insensitive; exact, then
     prefix, then substring), looked up on the live screen after earlier steps settle;
     in a list type whole words: a part of a word is slow, it searches the whole list first
--c  show item centers (x y); the screen counts as 900 wide at any size
+-c  show item centers (x y); the screen counts as 900 wide at any size,
+    or 1800 in the wide picture of the PC version
 Output: scene, then 'id label' top-to-bottom; '~' disabled, '»' dialog, '?x,y' unlabeled
 button, [name] picture/sprite, LBn% limit gauge, +word panel state, (on)/(off) a mark to tap.";
 
