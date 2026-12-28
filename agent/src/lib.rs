@@ -599,6 +599,9 @@ impl Ctx {
                 }
                 // A digit beside the screen may belong to a number that is partly on it.
                 let cut = if k == Kind::Glyph && clip[0] <= 0.0 && clip[2] >= self.fw { [f32::MIN, clip[1], f32::MAX, clip[3]] } else { clip };
+                if k == Kind::Text {
+                    r = running(r, &clip);
+                }
                 // The nodes of an esper's board are counted from its frame, wherever that is, and one out
                 // of the screen may still have its name or cost on it.
                 let board = s == "summon_frame" || s.starts_with("sumboard_gridbg");
@@ -1453,6 +1456,12 @@ fn tap_point(e: &El) -> (f32, f32) {
 fn overlap(a: &[f32; 4], b: &[f32; 4]) -> [f32; 4] {
     [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
 }
+/// The part in view of a line that is longer than its place, where it slides to and fro: its middle
+/// may be out of view for a while.
+fn running(r: [f32; 4], clip: &[f32; 4]) -> [f32; 4] {
+    let v = overlap(&r, clip);
+    if r[2] - r[0] > clip[2] - clip[0] && v[0] < v[2] { [v[0], r[1], v[2], r[3]] } else { r }
+}
 fn union(a: &mut [f32; 4], b: &[f32; 4]) {
     *a = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
 }
@@ -2284,6 +2293,15 @@ mod tests {
     fn decoration_is_not_reported() {
         assert!(["battle_unit_wait", "battle_unit_off", "unit_exp_gauge", "unit_status_up_mini", "battle_icon_buff_attack", "battle_icon_debuff_mind", "commonR_AreaTitle_dungeon-2", "Expedition_TitleSub_Plate"].iter().all(|f| decor(f)));
         assert!(["unit_wait_icon_on", "battle_com_auto_btn", "quest_missionstar_mini"].iter().all(|f| !decor(f)));
+    }
+
+    #[test]
+    fn a_long_title_that_slides_keeps_its_place() {
+        let clip = [177.0, 260.0, 500.0, 320.0];
+        assert_eq!(running([177.0, 269.0, 799.0, 310.0], &clip), [177.0, 269.0, 500.0, 310.0]);
+        assert_eq!(running([-240.0, 269.0, 382.0, 310.0], &clip), [177.0, 269.0, 382.0, 310.0]);
+        let as_is = [[20.0, 269.0, 200.0, 310.0], [-500.0, 269.0, 122.0, 310.0]];
+        assert_eq!(as_is.map(|r| running(r, &clip)), as_is, "short, out of view");
     }
 
     #[test]
