@@ -135,6 +135,9 @@ ATK² / DEF  (magic: MAG² / SPR)
 4. **Element**: imperil it, hit a weakness (`res Fire -50%` in the skill list), avoid a
    resistance. Amplify fields are for one element: build the party around one element.
    A field is another kind than a buff or an imperil: both count.
+   An attack with several elements, those of the weapon included, meets the average of the resistances.
+   A boss with `non-elemental+95%` in `i monster` takes only 5% from attacks without an element: use
+   elements whose resistance is lower than that after your imperils.
 5. **Killers**: a bonus against a race, capped at 300. `ffbe i MONSTER` tells the race,
    `st UNIT +dragon` the gear that helps. A killer for the wrong race is worth nothing.
 6. **Chain**: a hit chains when it comes from **another unit** than the last hit on that foe, at

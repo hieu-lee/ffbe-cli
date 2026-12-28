@@ -206,6 +206,8 @@ ellesperis`, `ffbe i life orb /drop`.
 - `fought in` names the quests with a monster, the story first. For an esper it names only the
   story quests, where it is won, and its trials (`ffbe i esper golem /fought`), or others if the
   story has none. `ffbe to QUEST` goes there.
+- `non-elemental+95%` in the resistances of a monster is for attacks without an element: they do 5%.
+  An element that is not listed is at 0%.
 - An esper also says what its levels cost and give for each star rank, and which stones count 1.5
   times for it; a stone says its EXP or CP and for which espers it counts more.
 - `ffbe i esper odin /board` reads the save: the CP left, the nodes taken, and the cheapest way to

@@ -58,10 +58,11 @@ pub fn stats(db: &Db, ids: &[String], all: bool) -> (Vec<String>, Vec<Mind>) {
         for (n, k) in [("L", "7wV3QZ80"), (" hp", "fh31sk7B"), (" mp", "PC97pWQj"), (" atk", "9NBV1XCS"), (" def", "Pn5w9dfh"), (" mag", "84FJM3PD"), (" spr", "T8xMDAZ4")] {
             s += &format!("{n}{}", get(k));
         }
-        for (what, csv, names) in [(" res ", "hn42BL3Q", &ELEM[..]), (" res ", "D9Nb7jgd", &BAD[..])] {
+        // A monster has a ninth value: against attacks without an element.
+        for (csv, names) in [("hn42BL3Q", &[&ELEM[..], &["non-elemental"]].concat()[..]), ("D9Nb7jgd", &BAD[..])] {
             let r = percents(&get(csv), names);
             if !r.is_empty() {
-                s += &format!("{what}{r}");
+                s += &format!(" res {r}");
             }
         }
         for (what, k) in [("phys", "f67khsQZ"), ("mag", "Q1qLbx93")] {
@@ -497,7 +498,7 @@ mod tests {
             g.write(&format!("rules/content/battle/{table}.tsv"), &format!("{{\"fields\":[{fields}]}}\n{}", rows.replace(' ', "\t")));
         };
         write("F_MONSTER_PARTS_MST", "xqartN26 7wV3QZ80 fh31sk7B PC97pWQj 9NBV1XCS Pn5w9dfh 84FJM3PD T8xMDAZ4 hn42BL3Q D9Nb7jgd f67khsQZ Q1qLbx93 9BetM2Ds MZn8LC6H Vf5DGw07 3frn4ILX IRf10dwx",
-            "8 20 900 30 4 5 6 7 50,-50,0,0,0,0,0,0 100,0,0,0,0,0,0,0 0 25 20:202000100:1:30 - - 20:20200010:1:10 -\n\
+            "8 20 900 30 4 5 6 7 50,-50,0,0,0,0,0,0,95 100,0,0,0,0,0,0,0 0 25 20:202000100:1:30 - - 20:20200010:1:10 -\n\
              8 9 100 3 4 5 6 7 0,0,0,0,0,0,0,0 0,0,0,0,0,0,0,0 0 0 20:202000100:1:30 - - - -\n\
              8 9 100 3 4 5 6 7 0,0,0,0,0,0,0,0 0,0,0,0,0,0,0,0 0 0 - - - - -\n\
              9 1 1 1 1 1 1 1 0,0,0,0,0,0,0,0 0,0,0,0,0,0,0,0 0 0 20:20200010:1:30 - - - -\n");
@@ -514,7 +515,7 @@ mod tests {
         let g = battles("monster");
         assert_eq!(stats(&Db::new(g.to_string()), &["8".into()], false).0, [
             "L9 hp100 mp3 atk4 def5 mag6 spr7",
-            "L20 hp900 mp30 atk4 def5 mag6 spr7 res fire+50% ice-50% res poison+100% mag res 25%",
+            "L20 hp900 mp30 atk4 def5 mag6 spr7 res fire+50% ice-50% non-elemental+95% res poison+100% mag res 25%",
             "drops: Life Orb",
             "steal: Decoy",
             "fought in Entrance",
