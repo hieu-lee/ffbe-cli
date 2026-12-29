@@ -16,6 +16,8 @@ mod phone;
 mod route;
 mod stats;
 mod summon;
+#[cfg(any(windows, test))]
+mod tables;
 mod touch;
 
 #[cfg(windows)]
@@ -36,6 +38,7 @@ const LAYERS: u64 = 0x3a50700; // GameLayer::shared() instance
 const BATTLE_STATE: u64 = 0x39f0868; // BattleState::shared() instance
 const USER_STATE: u64 = 0x3a26b80; // UserState::shared() instance
 const BATTLE_SPEED: u64 = 0x4710000; // 1-3, set by the speed button
+#[cfg(not(windows))]
 const PORT: u16 = 47123;
 const FRAMES_TABLE: &str = include_str!("../frames.txt");
 
@@ -2206,6 +2209,7 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         ("num", [n]) => set_number(finger, Some(*n as u32)),
         ("num", _) => set_number(finger, None),
         ("mv", _) => moves(finger, &cmd.split_whitespace().skip(1).collect::<Vec<_>>()),
+        ("own" | "st" | "opt", _) if host::online() => format!("!{}\n", data::NO_SAVE),
         ("i", _) => data::info(cmd[1..].trim()),
         ("own", _) => data::own(cmd[3..].trim()),
         ("hits", _) => chains(&HITS.lock().unwrap_or_else(|e| e.into_inner())),
@@ -2260,9 +2264,9 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
 /// One request per connection: ';'-separated commands in, their replies out (on an error:
 /// the error, then the current screen). "q" stops the server so that a newer agent can
 /// take the port.
-fn serve() {
+fn serve(port: u16) {
     std::panic::set_hook(Box::new(|i| *PANIC.lock().unwrap_or_else(|e| e.into_inner()) = i.to_string()));
-    let Ok(l) = TcpListener::bind(("127.0.0.1", PORT)) else { return };
+    let Ok(l) = TcpListener::bind(("127.0.0.1", port)) else { return };
     let mut finger = None;
     for s in l.incoming().flatten() {
         let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
@@ -2277,6 +2281,9 @@ fn serve() {
             *CLASSES.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let _ = (&s).write_all(b"bye\n");
             return;
+        }
+        if line.trim() != "v" {
+            host::refresh();
         }
         let mut out = String::new();
         for cmd in line.split(';').map(str::trim).filter(|c| !c.is_empty()) {

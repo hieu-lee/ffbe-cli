@@ -2,6 +2,7 @@
 
 A small, fast CLI that lets an LLM play **FINAL FANTASY BRAVE EXVIUS (Exvius Offline)**, using
 text only: the [Windows version](https://github.com/hieu-lee/ffbe-pc), or the app in an Android emulator.
+It also plays the Windows version of FFBE ReVision, see Configuration.
 
 The game draws everything with cocos2d-x on a GL surface, so neither screenshots nor
 `uiautomator` help much: screencap returns black on BlueStacks, and OCR would be slow and
@@ -330,7 +331,7 @@ during development.
 
 | env | default |
 | --- | --- |
-| `FFBE_PC` | `/mnt/c/Users/$USER/Exvius`: the folder of the Windows version. With an `Exvius.exe` there, the CLI plays that one, else the emulator (`FFBE_PC= ffbe` forces it) |
+| `FFBE_PC` | `/mnt/c/Users/$USER/Exvius`: the folder of the Windows version. With an `Exvius.exe` or a `ReVision.exe` there, the CLI plays that one, else the emulator (`FFBE_PC= ffbe` forces it) |
 | `FFBE_ADB` | `/mnt/c/Program Files/BlueStacks_polar/HD-Adb.exe` (WSL plus BlueStacks) |
 | `FFBE_SERIAL` | `127.0.0.1:6610` |
 | `FFBE_PKG` | `com.exvius.offline.test` |
@@ -341,13 +342,24 @@ runs in WSL and puts its agent into `ffbe-cli/` in the folder of the game. The w
 needs no focus; minimised, the game sleeps, and the next command brings it back. The mouse stays free, but a
 click into the window counts as a touch as well.
 
+The Windows version of FFBE ReVision is another game in a folder of its own. Give each game its own cache:
+
+```
+FFBE_PC=/mnt/c/Users/$USER/ReVision FFBE_CACHE=~/.cache/ffbe-rv ffbe
+```
+
+Everything that works on the screen works there, and `i` for what the tables of the game hold: units, abilities, gear,
+materia, recipes, espers, quests with their objectives. The rest is on the server. So `own`, `st`, `opt`, `i banner`, `i event`
+and the filters `/new`, `/board`, `/drop`, `/banner`, `/ai` and `/hpN` say that they cannot know, `i monster` has only its kind and text (no HP, resistances, drops or AI), and `to`
+finds no banners and no folders of the vortex. Both games can run at the same time.
+
 For the emulator, enable ADB in the BlueStacks settings first. For portrait fullscreen on BlueStacks Desktop,
 close BlueStacks and set `bst.freeform_launch="0"` in `Users/<SID>/user.conf` under its data
 directory. This affects all apps. Resizing after launch can crop or freeze the game.
 
 ## How it works
 
-- `agent/` serves `127.0.0.1:47123`. In the app it is a `cdylib` loaded with `cmd activity
+- `agent/` serves `127.0.0.1:47123` (47124 for FFBE ReVision). In the app it is a `cdylib` loaded with `cmd activity
   attach-agent` (`phone.rs`). For the Windows version, which runs the same `libgame.so`, it is a
   program of its own (`pc.rs`): it reads the memory of the game from outside, and a Windows task starts
   it, and with it the game, on the desktop. It walks `Director::_runningScene`, projects
@@ -373,7 +385,8 @@ directory. This affects all apps. Resizing after launch can crop or freeze the g
   tables (`mst_decoded`, `text_decoded`), the save (`state/campaign.json`, never written), and,
   for banners, events, and drops, the server's rule files inside `game-assets.apk` (through
   `unzip`, on Windows `tar`). `agent/src/data.rs` describes each kind in one table (`KINDS`); `fx.rs` turns
-  effect parameters into text with the game's own explain templates. To try a query on host
+  effect parameters into text with the game's own explain templates. FFBE ReVision loads encrypted
+  tables; `tables.rs` writes them in the plain form when the agent starts and when the game has loaded new ones. To try a query on host
   copies: `ROOT=<exvius dir> Q="i rain" cargo test real -- --ignored --nocapture` in `agent/`.
 - `to` (`agent/src/route.rs`) takes the way from the master tables (and the vortex's folders from
   the rule file `event_banner_tree.json`) and finds each place on the screen by its id: every

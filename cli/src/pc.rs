@@ -9,20 +9,29 @@ use std::path::Path;
 const AGENT: &[u8] = include_bytes!(env!("FFBE_AGENT_EXE"));
 /// Windows starts the agent as a task: programs that WSL starts may have no desktop, and then neither
 /// see the window of the game nor get its graphics.
-const TASK: &str = "ffbe agent";
 const SCHTASKS: &str = "/mnt/c/Windows/System32/schtasks.exe";
 
-/// The folder of the game.
-pub struct Pc { dir: PathBuf }
+/// The folder of the game, and the name of its program.
+pub struct Pc { dir: PathBuf, program: &'static str }
+
+/// The program in this folder: that of Exvius Offline, or that of FFBE ReVision.
+pub fn game(dir: &Path) -> Option<&'static str> {
+    ["Exvius.exe", "ReVision.exe"].into_iter().find(|p| dir.join(p).exists())
+}
 
 impl Pc {
     pub fn new(dir: &Path) -> Pc {
         // Without a slash at the end, which would hide the quote after it from Windows.
-        Pc { dir: dir.components().collect() }
+        Pc { dir: dir.components().collect(), program: game(dir).unwrap_or("Exvius.exe") }
     }
 
     fn program(&self) -> PathBuf {
         self.dir.join(format!("ffbe-cli/agent-{AGENT_VER}.exe"))
+    }
+
+    /// Each game has its own task, so that both can be played at the same time.
+    fn task(&self) -> &'static str {
+        if self.program == "ReVision.exe" { "ffbe agent of ReVision" } else { "ffbe agent" }
     }
 
     /// Write the agent, unless it is there, in place of older ones.
@@ -48,7 +57,8 @@ impl Pc {
         let xml = self.program().with_file_name("task.xml");
         let text: Vec<u8> = task(&windows(&self.program()), &windows(&self.dir)).encode_utf16().flat_map(u16::to_le_bytes).collect();
         std::fs::write(&xml, text).map_err(|e| format!("{}: {e}", xml.display()))?;
-        for args in [vec!["/create", "/f", "/tn", TASK, "/xml", &windows(&xml)], vec!["/run", "/tn", TASK]] {
+        let name = self.task();
+        for args in [vec!["/create", "/f", "/tn", name, "/xml", &windows(&xml)], vec!["/run", "/tn", name]] {
             let o = run(Command::new(SCHTASKS).args(args).current_dir(&self.dir), "").map_err(|e| format!("schtasks: {e}"))?;
             if !o.status.success() {
                 return Err(format!("schtasks: {}", String::from_utf8_lossy(&o.stderr).trim()));
@@ -76,7 +86,7 @@ impl Pc {
             self.agent("v").trim() == AGENT_VER
         });
         if !answers {
-            die(&format!("the game or its agent did not start: does {} start by hand?", self.dir.join("Exvius.exe").display()));
+            die(&format!("the game or its agent did not start: does {} start by hand?", self.dir.join(self.program).display()));
         }
     }
 }

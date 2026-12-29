@@ -1230,7 +1230,31 @@ fn search(db: &Db, q: &str, only: Option<&'static Kind>, owned: &dyn Fn(&str) ->
 /// `i [KIND] NAME|ID [/TEXT]`: details of the best match and a list of the others. `/TEXT`
 /// keeps only the lines with that text, of a quest whole missions.
 pub fn info(q: &str) -> String {
+    if crate::host::online() {
+        let named = |name: &str| search(&Db::new(package_dir()), name, None, &|_| false, fit).first().is_some_and(|m| m.rank.0 <= 1);
+        if let Some(why) = offline_only(q, named) {
+            return format!("!{why}\n");
+        }
+    }
     info_in(&package_dir(), q)
+}
+
+pub const NO_SAVE: &str = "FFBE ReVision keeps your units, items and progress on its server: own, st, opt, /new and /board cannot read them";
+pub const NO_RULES: &str = "FFBE ReVision keeps its battles, drops and banners on its server: look on the screen";
+
+/// Why a query of `i` has no answer in FFBE ReVision, where save and rules are on the server.
+fn offline_only(q: &str, named: impl Fn(&str) -> bool) -> Option<&'static str> {
+    let q = q.trim().to_lowercase();
+    let first = |s: &str| s.split_whitespace().next().unwrap_or("").to_string();
+    let (name, filter) = q.rsplit_once(" /").unwrap_or((&q, ""));
+    match &*first(filter) {
+        "new" | "board" => Some(NO_SAVE),
+        "ai" | "banner" => Some(NO_RULES),
+        f if f.starts_with("drop") => Some(NO_RULES),
+        f if f.strip_prefix("hp").is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())) => Some(NO_RULES),
+        // Not when it is a name: "Event Coin".
+        _ => (kind(&first(name)).is_some_and(|k| ["banner", "event"].contains(&k.tag)) && !named(name)).then_some(NO_RULES),
+    }
 }
 
 /// Ids of the units in the save.
@@ -1731,6 +1755,14 @@ pub fn unit_name(id: &str) -> Option<String> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn queries_that_need_the_save_or_the_rules_are_known() {
+        let why = |q| offline_only(q, |q| q == "event coin").map(|w| w == NO_SAVE);
+        assert_eq!(["trust moogle /New all", "esper ifrit /board atk+"].map(why), [Some(true); 2]);
+        assert_eq!(["golem /AI", "golem /hp3", "life orb /drop", "Rain /banner", "banner 9500129", "Event raid"].map(why), [Some(false); 6]);
+        assert_eq!(["Rain /fire", "Rain /hp", "Rain /hp+20%", "Rain /news", "Event Coin", ""].map(why), [None; 6]);
+    }
 
     #[test]
     fn reads_string_fields_and_first_array_item() {

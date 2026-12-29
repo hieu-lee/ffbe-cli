@@ -20,7 +20,13 @@ libc = "0.2"
 jni-sys = "=0.3.0"
 
 [target.'cfg(windows)'.dependencies]
+aes = "0.8"
+base64 = "0.22"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Memory", "Win32_System_Performance",
     "Win32_System_Threading", "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+aes = "0.8"
+base64 = "0.22"

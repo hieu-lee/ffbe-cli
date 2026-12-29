@@ -671,6 +671,9 @@ fn unfilter(screen: &str, listed: bool) -> Option<(f32, f32)> {
 
 /// `to banner NAME|ID`: open the page of a summon banner.
 fn to_banner(finger: &mut Option<Finger>, q: &str) -> String {
+    if crate::host::online() {
+        return format!("!{}\n", crate::data::NO_RULES);
+    }
     let Some([id, name, season, tab]) = summon::listed(&Db::new(package_dir()), q) else { return format!("!no banner '{}'\n", q.trim()) };
     if class(scene()).ends_with("GachaDetailScene") && open_banner().is_some_and(|b| b.to_string() == id) {
         return String::new();

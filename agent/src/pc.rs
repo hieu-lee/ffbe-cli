@@ -9,15 +9,14 @@
 
 use crate::data::top;
 use crate::touch::Deliver;
-use crate::PORT;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 use std::ptr::null_mut;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION};
@@ -31,7 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 /// The running game; the handles are those of its process and window.
-struct Game { process: usize, window: usize, data: String }
+struct Game { process: usize, window: usize, data: String, online: bool }
 static GAME: OnceLock<Game> = OnceLock::new();
 
 fn game() -> &'static Game {
@@ -49,11 +48,18 @@ pub fn main() {
     }
 }
 
+/// Program, title of its window and port of the agent, for the game in this folder: Exvius Offline or FFBE ReVision.
+fn game_in(folder: &Path) -> (&'static str, &'static str, u16) {
+    if folder.join("Exvius.exe").exists() { ("Exvius.exe", "Exvius", 47123) } else { ("ReVision.exe", "FFBE ReVision", 47124) }
+}
+
 /// Without an answer nothing is printed.
 fn ask(seconds: u64) -> std::io::Result<()> {
     let mut request = String::new();
     std::io::stdin().read_to_string(&mut request)?;
-    let mut s = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], PORT)), Duration::from_millis(500))?;
+    let own = std::env::current_exe()?; // FOLDER\ffbe-cli\agent.exe
+    let port = own.ancestors().nth(2).map_or(0, |folder| game_in(folder).2);
+    let mut s = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(500))?;
     s.set_read_timeout(Some(Duration::from_secs(seconds)))?;
     s.write_all(format!("{}\n", request.trim()).as_bytes())?;
     let mut reply = Vec::new();
@@ -62,12 +68,13 @@ fn ask(seconds: u64) -> std::io::Result<()> {
 }
 
 fn serve(folder: &Path) {
-    let program = folder.join("Exvius.exe");
-    let mut found = find(&program);
+    let (program, title, port) = game_in(folder);
+    let program = folder.join(program);
+    let mut found = find(&program, title);
     if found.is_none() && Command::new(&program).current_dir(folder).spawn().is_ok() {
         for _ in 0..600 {
             std::thread::sleep(Duration::from_millis(100));
-            found = find(&program);
+            found = find(&program, title);
             if found.is_some() {
                 break;
             }
@@ -85,14 +92,14 @@ fn serve(folder: &Path) {
     });
     let settings = std::fs::read_to_string(folder.join("settings.json")).unwrap_or_default();
     let data = top(&settings, "data").map_or_else(|| folder.join("data"), PathBuf::from);
-    let _ = GAME.set(Game { process, window: window as usize, data: data.to_string_lossy().into_owned() });
-    crate::serve();
+    let _ = GAME.set(Game { process, window: window as usize, data: data.to_string_lossy().into_owned(), online: title == "FFBE ReVision" });
+    crate::serve(port);
 }
 
 /// The window and the process of the game that runs from this file. Its questions about the download
 /// have the same title but another class, and the window of a game that ends has no title any more.
-fn find(program: &Path) -> Option<(HWND, u32)> {
-    let [class, title] = ["SDL_app", "Exvius"].map(wide);
+fn find(program: &Path, title: &str) -> Option<(HWND, u32)> {
+    let [class, title] = ["SDL_app", title].map(wide);
     let mut window = null_mut();
     loop {
         window = unsafe { FindWindowExW(null_mut(), window, class.as_ptr(), title.as_ptr()) };
@@ -144,9 +151,31 @@ pub fn now() -> u64 {
     (t as u128 * 1_000_000_000 / second as u128) as u64
 }
 
-/// Where the game keeps the files of Exvius Offline.
+/// Where the game keeps its tables, and Exvius Offline its save. Those of ReVision come from `refresh`.
 pub fn package_dir() -> String {
     format!("{}/files/exvius", data_dir())
+}
+
+/// Is it FFBE ReVision? Its save is on a server, and its tables are encrypted.
+pub fn online() -> bool {
+    game().online
+}
+
+/// Make the tables of ReVision readable, again after the game has loaded new ones.
+/// The game loads each under another name and renames it when it is whole, which changes the time of the folder.
+pub fn refresh() {
+    static SEEN: Mutex<Option<[Option<SystemTime>; 2]>> = Mutex::new(None);
+    if !online() {
+        return;
+    }
+    let data = PathBuf::from(data_dir());
+    let now = crate::tables::FOLDERS.map(|f| data.join("files").join(f).metadata().and_then(|m| m.modified()).ok());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if *seen != Some(now) {
+        crate::tables::prepare(&data);
+        crate::data::clear();
+        *seen = Some(now);
+    }
 }
 
 /// What is `/data/data/<package>` on a phone.

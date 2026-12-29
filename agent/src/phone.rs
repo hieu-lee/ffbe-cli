@@ -227,6 +227,13 @@ pub fn now() -> u64 {
     now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
+/// FFBE ReVision is played in its Windows version only.
+pub fn online() -> bool {
+    false
+}
+
+pub fn refresh() {}
+
 /// Where the game keeps the files of Exvius Offline.
 pub fn package_dir() -> String {
     let cmd = std::fs::read("/proc/self/cmdline").unwrap_or_default();
@@ -312,7 +319,7 @@ pub unsafe extern "C" fn Agent_OnAttach(vm: *mut jni_sys::JavaVM, _opt: *const s
     VM.store(vm, Ordering::Relaxed);
     let _ = std::thread::Builder::new().name(THREAD.into()).stack_size(8 << 20).spawn(move || {
         unload_replaced();
-        crate::serve();
+        crate::serve(crate::PORT);
     });
     0
 }

@@ -216,7 +216,7 @@ trait Host {
 /// The Windows port when it is there, else the emulator.
 fn host() -> Box<dyn Host> {
     let dir = PathBuf::from(var("FFBE_PC", &format!("/mnt/c/Users/{}/Exvius", var("USER", ""))));
-    if dir.join("Exvius.exe").exists() { Box::new(pc::Pc::new(&dir)) } else { Box::new(phone::Phone::new()) }
+    if pc::game(&dir).is_some() { Box::new(pc::Pc::new(&dir)) } else { Box::new(phone::Phone::new()) }
 }
 
 /// Screen items: (id, x, y, label).
