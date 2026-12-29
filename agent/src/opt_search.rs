@@ -20,7 +20,7 @@ struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
-    fn new(plan: &'a Plan, slot: usize, form: &'a Form, p: &'a Stock, fixed: &[usize]) -> Self {
+    fn new(plan: &'a Plan, slot: usize, form: &'a Form, p: &'a Stock, fixed: &[[usize; 2]]) -> Self {
         let req = plan.slots[slot].clone();
         let u = &form.unit;
         let mut unlock = vec![];
@@ -35,8 +35,8 @@ impl<'a> Search<'a> {
             }
         }
         let choices = std::array::from_fn(|j| {
-            if j == 7 && fixed[slot] != 0 {
-                return vec![fixed[slot]];
+            if let Some(&x) = j.checked_sub(6).and_then(|l| fixed[slot].get(l)).filter(|&&x| x != 0) {
+                return vec![x];
             }
             let mut options = vec![0];
             if j >= 8 + u.materia {
@@ -47,7 +47,7 @@ impl<'a> Search<'a> {
                 if !(item.kind == kind || j == 1 && item.kind == HAND && !item.two_handed) || item.fifth != fifth {
                     continue;
                 }
-                if kind == ESPER && fixed.contains(&(idx + 1)) {
+                if fixed.iter().flatten().any(|&x| x == idx + 1) {
                     continue;
                 }
                 if !can_wear(u, item, &[], p.skills) && !unlock.iter().any(|&(_, c)| c == item.cat) {
@@ -96,8 +96,10 @@ impl<'a> Search<'a> {
         s
     }
     fn improve(&mut self, mut k: Set, left: &[i32], rng: &mut Rng) -> (Set, Score) {
-        if self.choices[7].len() == 1 {
-            k[7] = self.choices[7][0]
+        for j in [6, 7] {
+            if self.choices[j].len() == 1 {
+                k[j] = self.choices[j][0]
+            }
         }
         let mut best = self.evaluate(k).expect("initial or previously verified build");
         let mut order = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
@@ -416,7 +418,7 @@ fn seed(all: &mut [Vec<Search>], stock: &Stock, order: &[usize], rng: &mut Rng) 
     team
 }
 
-fn solvers<'a>(plan: &'a Plan, forms: &'a [Vec<Form>], stock: &'a Stock, fixed: &[usize]) -> Vec<Vec<Search<'a>>> {
+fn solvers<'a>(plan: &'a Plan, forms: &'a [Vec<Form>], stock: &'a Stock, fixed: &[[usize; 2]]) -> Vec<Vec<Search<'a>>> {
     forms.iter().enumerate().map(|(i, fs)| fs.iter().map(|f| Search::new(plan, i, f, stock, fixed)).collect()).collect()
 }
 
@@ -424,7 +426,7 @@ pub(super) fn search(
     plan: &Plan,
     forms: &[Vec<Form>],
     stock: &Stock,
-    fixed: &[usize],
+    fixed: &[[usize; 2]],
     mut order: Vec<usize>,
     mut rescore: impl FnMut(&[Build]) -> (Plan, String, f64),
 ) -> (Vec<Build>, Plan, String) {

@@ -19,6 +19,10 @@ fn syntax_and_limits() {
         "stone a/b/c/d/e +fire",
         "stone a/b/c/d/e +stop=101",
         "stone a/b/c/d/e +esper=golem",
+        "stone a/b/c/d/e +card=x",
+        "stone a/b/c/d/e +1:card",
+        "stone a/b/c/d/e +support",
+        "stone a/b/c/d/e +1:support=0",
     ] {
         assert!(parse(q).is_err(), "{q}")
     }
@@ -160,7 +164,12 @@ fn optimize_fixture() {
     );
     put("data/static/mst_decoded/F_BEAST_STATUS_MST.ndjson", r#"{"Iwfx42Wo":"1","9fW0TePj":"1","aU3o2D4t":"30"}"#);
     put("data/static/text_decoded/F_TEXT_BEAST_NAME.ndjson", r#"{"key":"MST_BEAST_NAME_1","v":["Siren"]}"#);
-    let save = r#"{"inventory":{"equipment":[{"item_id":400000001,"count":1},{"item_id":400000002,"count":1}]},"beasts":[{"esper_id":1,"rarity":1,"level":4}]}"#;
+    put("data/static/mst_decoded/F_VISION_CARD_MST.ndjson", "{\"5giCMUd2\":\"5\",\"o7Ynu1XP\":\"50,50\"}\n{\"5giCMUd2\":\"6\"}");
+    put(
+        "data/static/text_decoded/F_TEXT_VISION_CARD_NAME.ndjson",
+        "{\"key\":\"MST_VISION_CARD_NAME_5\",\"v\":[\"Plain\"]}\n{\"key\":\"MST_VISION_CARD_NAME_6\",\"v\":[\"Other\"]}",
+    );
+    let save = r#"{"vision_cards":[{"user_vc_id":"a","vc_id":"5","level":1},{"user_vc_id":"b","vc_id":"5","level":1},{"user_vc_id":"c","vc_id":"6","level":1},{"user_vc_id":"d","vc_id":"6","level":3},{"user_vc_id":"e","vc_id":"6","level":2}],"inventory":{"equipment":[{"item_id":400000001,"count":1},{"item_id":400000002,"count":1}]},"beasts":[{"esper_id":1,"rarity":1,"level":4}]}"#;
     put("state/campaign.json", save);
     let ask = |opts: &str| optimize(root.to_str().unwrap(), &format!("stone {} +runs=2 {opts}", ids.join(" ")));
     let text = ask("+1:petrify +1:fire=80 +3:esper=Siren +element=ice");
@@ -174,6 +183,23 @@ fn optimize_fixture() {
     );
     assert!(ask("+1:petrify +2:petrify").starts_with("!opt no feasible"));
     assert!(ask("+1:esper=siren +2:esper=1").starts_with("!opt duplicate esper"));
+    // A locked card goes to its slot, by name or id, the copy with the highest level first; other copies stay free.
+    let card = |text: &str, slot: &str, card: &str| text.lines().any(|l| l.starts_with(slot) && l.contains(&format!("card {card}")));
+    let text = ask("+5:card=plain +1:card=6 +2:card=other");
+    assert!(card(&text, "5 ", "Plain lv1") && card(&text, "1 ", "Other lv3") && card(&text, "2 ", "Other lv2"), "{text}");
+    assert_eq!(text.matches("card Plain").count(), 2, "{text}");
+    assert!(ask("+1:card=plain +2:card=5 +3:card=5").starts_with("!opt duplicate card 5"));
+    assert!(ask("+1:card=siren").starts_with("!opt card not owned"));
+    // Only slot 4 is no support, so it gets the ring that slot 5 has the skill for.
+    let text = ask("+1:support +2:support +3:support +5:support +6:support");
+    assert!(text.lines().any(|l| l.starts_with("4 Blade") && l.contains("acc 400000002")), "{text}");
+    let races = |races: &str| optimize(root.to_str().unwrap(), &format!("{races} {} +runs=1", ids.join(" ")));
+    let text = races("all");
+    assert!(TRIBE.iter().all(|t| text.contains(&format!(" {t}"))), "{text}");
+    assert!(races("stone,human,beast,demon").starts_with("!opt need 1-3"));
+    assert!(races("stone,all").starts_with("!opt race all?"));
+    put("data/static/mst_decoded/F_UNIT_MST.ndjson", &units.replace("\"5Mgpv8hJ\":\"2\"", "\"5Mgpv8hJ\":\"0\""));
+    assert!(ask("+2:card=plain").starts_with("!opt slot 2 cannot wear card plain"), "only Neo Vision units have cards");
     assert_eq!(std::fs::read_to_string(root.join("state/campaign.json")).unwrap(), save);
     std::fs::remove_dir_all(root).unwrap();
 }

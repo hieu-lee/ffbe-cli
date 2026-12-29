@@ -10,8 +10,9 @@ mod tests;
 use gear::{search, Build, Prepared};
 use setup::{configure, elements, leaders, support, Aura};
 
-const HELP: &str = "opt race[,race,race] Unit / Unit / Unit / Unit / Unit [/ Unit]
-max units, owned items. Auto leader. +enemy-fire=80 +dv=ice +charm +fire=100 apply to all, +2:petrify +3:ice=50 +4:esper=Golem by slot
+const HELP: &str = "opt race[,race,race]|all Unit / Unit / Unit / Unit / Unit [/ Unit]
+max units, owned items. Auto leader. +enemy-fire=80 +dv=ice +charm +fire=100 apply to all, +2:petrify +3:ice=50 +4:esper=Golem +4:card=NAME by slot
++2:support (beyond its minimums this slot only gets gear that the others leave)
 +element=ice (pure), +leader=1, +buff=0 +killer=0 +lb=0 +amp=0 +field=0 +weapon=0 (percent, last six also by slot)
 +2:form=shift|base|slb +2:move=substring +runs=1..24
 ";
@@ -23,6 +24,8 @@ struct Request {
     name: String,
     min: BTreeMap<usize, i32>,
     esper: Option<String>,
+    card: Option<String>,
+    support: bool,
     form: Option<String>,
     attack: Option<String>,
     buff: i32,
@@ -46,11 +49,13 @@ struct Plan {
 
 fn parse(q: &str) -> Result<Plan, String> {
     let (races, rest) = q.split_once(char::is_whitespace).ok_or(HELP)?;
+    let all = TRIBE.join(",");
+    let (races, most) = if races == "all" { (all.as_str(), TRIBE.len()) } else { (races, 3) };
     let mut known = Vec::new();
     for race in races.split(',') {
-        let r = TRIBE.iter().position(|&n| n == race).ok_or_else(|| format!("race {race}? {}", TRIBE.join(",")))?;
-        if known.contains(&r) || known.len() == 3 {
-            return Err("need 1-3 distinct races".into());
+        let r = TRIBE.iter().position(|&n| n == race).ok_or_else(|| format!("race {race}? {all} or all"))?;
+        if known.contains(&r) || known.len() == most {
+            return Err("need 1-3 distinct races, or all".into());
         }
         known.push(r);
     }
@@ -68,6 +73,8 @@ fn parse(q: &str) -> Result<Plan, String> {
             name: s.trim().to_string(),
             min: BTreeMap::new(),
             esper: None,
+            card: None,
+            support: false,
             form: None,
             attack: None,
             buff: 0,
@@ -116,6 +123,8 @@ fn parse(q: &str) -> Result<Plan, String> {
         for (i, s) in p.slots.iter_mut().enumerate().filter(|(i, _)| slot == 0 || *i + 1 == slot) {
             match key {
                 "esper" if slot > 0 => s.esper = Some(value.ok_or_else(err)?.into()),
+                "card" if slot > 0 => s.card = Some(value.ok_or_else(err)?.into()),
+                "support" if slot > 0 && value.is_none() => s.support = true,
                 "move" if slot > 0 => s.attack = Some(value.ok_or_else(err)?.into()),
                 "form" if slot > 0 && matches!(value, Some("base" | "shift" | "slb")) => s.form = value.map(String::from),
                 "buff" => s.buff = number()?,
@@ -301,6 +310,14 @@ impl<'a> Stock<'a> {
         }
         p
     }
+    /// Take one copy of an item out for one slot, as an item of its own.
+    fn reserve(&mut self, n: usize) -> usize {
+        self.count[n] -= 1;
+        self.items.push(self.items[n - 1]);
+        self.limits.push(self.limits[n].clone());
+        self.count.push(1);
+        self.items.len()
+    }
     fn get(&self, n: usize) -> Option<&'a Item> {
         n.checked_sub(1).map(|i| self.items[i])
     }
@@ -434,6 +451,9 @@ impl Form {
             }
             let Some((elements, mult)) = req.element_score(a, types, plan) else { continue };
             damage *= mult * up(weapon.max(req.weapon as f64));
+            if req.support {
+                damage *= 1e-6
+            }
             // Growth only affects the ramp, not a capped hit. Use it to break close ties.
             let extra = damage
                 * ((v(CHAIN + 1) + v(CHAIN + 2)) as f64 * 0.000004
@@ -462,28 +482,31 @@ fn run(root: &str, q: &str) -> Result<String, String> {
     let inv = w.inventory();
     w.load_items(&inv.keys().copied().collect());
     w.load_skills(forms.iter().flatten().map(|f| &f.unit));
-    let stock = Stock::new(&w, inv);
-    let mut fixed = vec![0; ids.len()];
+    let mut stock = Stock::new(&w, inv);
+    // The card and the esper that a slot has to wear, 0 = free.
+    let mut fixed = vec![[0; 2]; ids.len()];
     for (i, r) in p.slots.iter().enumerate() {
-        if let Some(name) = &r.esper {
-            let x = stock
-                .items
-                .iter()
-                .position(|a| {
-                    a.kind == ESPER
-                        && (a.mst.to_string() == *name
-                            || a.name
-                                .split(" lv")
-                                .next()
-                                .and_then(|v| v.rsplit_once(' '))
-                                .is_some_and(|(n, _)| n.to_lowercase() == *name))
+        for (j, (kind, what, name)) in [(CARD, "card", &r.card), (ESPER, "esper", &r.esper)].into_iter().enumerate() {
+            let Some(name) = name else { continue };
+            // The name of an item ends with its level, that of an esper with its rank and level.
+            let split = |a: &Item| a.name.rsplit_once(" lv").map(|(n, lv)| (n.to_lowercase(), int(lv))).unwrap_or_default();
+            let found: Vec<_> = (0..stock.items.len())
+                .filter(|&x| {
+                    let (a, full) = (stock.items[x], split(stock.items[x]).0);
+                    let short = if kind == ESPER { full.rsplit_once(' ').map_or("", |v| v.0) } else { &full };
+                    a.kind == kind && (a.mst.to_string() == *name || short == name)
                 })
-                .ok_or_else(|| format!("esper not owned: {name}"))?
-                + 1;
-            if fixed.contains(&x) {
-                return Err(format!("duplicate esper {name}"));
+                .collect();
+            if found.is_empty() {
+                return Err(format!("{what} not owned: {name}"));
             }
-            fixed[i] = x;
+            let taken = |x| fixed.iter().any(|f| f[j] == x + 1);
+            let free = found.into_iter().filter(|&x| stock.count[x + 1] > 0 && !taken(x)).max_by_key(|&x| split(stock.items[x]).1);
+            let x = free.ok_or_else(|| format!("duplicate {what} {name}"))?;
+            if !forms[i].iter().all(|f| can_wear(&f.unit, stock.items[x], &[], stock.skills)) {
+                return Err(format!("slot {} cannot wear {what} {name}", i + 1));
+            }
+            fixed[i][j] = stock.reserve(x + 1);
         }
     }
     let kit = support(&ids, &mut p);
@@ -513,7 +536,7 @@ fn run(root: &str, q: &str) -> Result<String, String> {
         if t.overarmed
             || !stock.legal(&b.set)
             || g.iter().flatten().any(|x| !can_wear(u, x, &g, stock.skills))
-            || fixed[i] != 0 && fixed[i] != b.set[7]
+            || (0..2).any(|j| fixed[i][j] != 0 && fixed[i][j] != b.set[6 + j])
         {
             return Err("invalid assignment".into());
         }
