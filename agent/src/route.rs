@@ -543,7 +543,8 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
             }
         } else if scene == "ParadeDungeonScene" && goal.kind == "quest" && tapped.as_ref().is_some_and(|t| t.0 + 2 >= way.len()) {
             // Dark Visions: a stage is known by its name only.
-            match reach(finger, &|e| (e.k == Kind::Text && e.s == goal.name).then_some(true)).filter(|_| taps < 4) {
+            let label = scan(View::All).ok().and_then(|(_, cx)| label(&cx.out, &goal.name, crate::parent));
+            match reach(finger, &|e| (e.k == Kind::Text && Some(e.node) == label).then_some(true)).filter(|_| taps < 4) {
                 Some(p) => {
                     tapped = Some((way.len() - 1, here));
                     p
@@ -726,6 +727,14 @@ fn arrived(goal: &Step, scene: &str, at: [i32; 4]) -> bool {
     }
 }
 
+/// The first line of a label with this text. Each line of a long text is a node of its own; they
+/// follow each other under one parent.
+fn label(els: &[El], text: &str, parent: impl Fn(&El) -> u64) -> Option<u64> {
+    let texts: Vec<_> = els.iter().filter(|e| e.k == Kind::Text).collect();
+    let lines = texts.chunk_by(|a, b| parent(a) == parent(b));
+    lines.filter(|l| l.iter().map(|e| e.s.as_str()).collect::<Vec<_>>().join(" ") == text).map(|l| l[0].node).next()
+}
+
 /// The point to tap for a tile, scrolled into view; None when it is not on this screen. `tile`
 /// tells whether a drawn element is the wanted tile; None: no tile.
 fn reach(finger: &mut Option<Finger>, tile: &dyn Fn(&El) -> Option<bool>) -> Option<(f32, f32)> {
@@ -762,6 +771,26 @@ mod tests {
         let mut els = vec![el("[11f9a39d]"), el("Weekly Free Summon"), el("free"), el("Weekly Free Summon")];
         title(&mut els, 9200009, "Weekly Free Summon", [900.0, 1552.0]);
         assert_eq!(els.iter().map(|e| e.s.as_str()).collect::<Vec<_>>(), ["free", "9200009 Weekly Free Summon"]);
+    }
+
+    #[test]
+    fn a_label_with_two_lines_is_found_by_its_whole_text() {
+        // The parent is the node without its last digit.
+        let el = |node, k, s: &str| El { k, r: [0.0; 4], s: s.into(), node };
+        let els = [
+            el(10, Kind::Text, "Domain of Water and Darkness"),
+            el(20, Kind::Text, "Domain of Water and"),
+            el(21, Kind::Text, "Darkness 12"),
+            el(35, Kind::Img, "[dungeon_plate1]"),
+            el(30, Kind::Text, "Domain of Water and"),
+            el(31, Kind::Text, "Darkness 1"),
+            el(40, Kind::Text, "Quest 1-1"),
+        ];
+        let find = |text| label(&els, text, |e| e.node / 10);
+        assert_eq!(find("Domain of Water and Darkness 1"), Some(30));
+        assert_eq!(find("Domain of Water and Darkness"), Some(10));
+        assert_eq!(find("Quest 1-1"), Some(40));
+        assert_eq!(find("Darkness 1"), None, "only a part of a label");
     }
 
     #[test]
