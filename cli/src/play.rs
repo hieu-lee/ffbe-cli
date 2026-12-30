@@ -787,11 +787,6 @@ impl Session {
         self.show(label)
     }
 
-    /// Everything on the page, also what a list has beyond its edge.
-    fn all_rows(&self) -> Items {
-        parse_screen(&self.dev.agent("a").replace(" @", " "))
-    }
-
     /// Where a row of the page is, brought into view.
     fn show(&mut self, label: &str) -> Option<(f32, f32)> {
         find_label(&parse_screen(&self.screen), label, true).or_else(|| self.scroll_to(label, true))
@@ -984,10 +979,12 @@ impl Session {
 
     /// Where one ally is to be chosen: whoever lacks most HP.
     fn ally(&mut self) {
+        self.leave_menu();
         self.close_libra(); // it shows the enemy as soon as it is chosen
         if self.screen.split(' ').next().is_some_and(|scene| scene.contains("TargetSelect")) {
             let team = fighters(&parse_screen(&self.screen));
             neediest(&team).iter().for_each(|f| self.tap(f.at));
+            self.leave_menu();
         }
         if !self.fights() {
             die("play: choose the target, then go on by hand");
@@ -1087,7 +1084,7 @@ impl Session {
     }
 
     fn close_menu(&mut self) {
-        if self.screen.starts_with("BattleAbilityMenu") || self.screen.starts_with("BattleItemMenu") {
+        if unit_menu(&self.screen) {
             self.push(Step::Key(4)); // the button at its end may belong to the last row
             self.flush();
         }
@@ -1275,6 +1272,17 @@ mod tests {
         let edgar = fighters(&items(&["Kefka LB100% 1756/1756 90 cmd=attack", "Edgar LB9% 670/670 30 cmd=attack"]));
         let menus = HashMap::from([("Edgar 670".to_string(), menu(&["Tools Damage all enemies +LB", "Chainsaw Damage all enemies mp 12", "Auto Crossbow Damage all enemies mp 3"]))]);
         assert_eq!(fillers(&edgar, &menus, &[]), [(1, 2)], "the cheapest");
+    }
+
+    #[test]
+    fn a_menu_that_still_closes_is_waited_for_also_after_the_choice_of_an_ally() {
+        let menu = "BattleAbilityMenuScene 900 1600\n0 450 300 mp 18\n";
+        let target = "BattleMagicTargetSelectScene 900 1600\n0 200 1200 Rain LB5% 5/9 18\n1 600 1200 Lasswell LB5% 9/9 20\n";
+        let battle = "WaveBattleScene 900 1600\n0 700 1540 menu\n";
+        let (mut s, asked) = crate::fake::script(menu, &[target, menu, battle]);
+        s.ally();
+        assert_eq!(*asked.borrow(), ["d 60 300", "m;t 200 1200;d 250 6000 1500", "d 60 300"], "who lacks HP");
+        assert!(s.fights());
     }
 
     #[test]

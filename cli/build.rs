@@ -65,8 +65,8 @@ fn main() {
             out.join(windows).join("release/ffbe-agent.exe")
         }
         None => {
-            println!("cargo:rerun-if-changed=mingw-w64 is missing"); // no such file: looks again at each build
-            println!("cargo:warning=without mingw-w64 the CLI cannot use the PC version of the game");
+            println!("cargo:rerun-if-env-changed=FFBE_NO_PC");
+            assert!(env::var_os("FFBE_NO_PC").is_some(), "x86_64-w64-mingw32-gcc of mingw-w64 is not in the PATH: without it the CLI cannot use the PC version of the game (FFBE_NO_PC=1 builds it without)");
             "/dev/null".into()
         }
     };

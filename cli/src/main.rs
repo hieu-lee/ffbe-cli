@@ -18,11 +18,11 @@ use std::time::Duration;
 
 const AGENT_VER: &str = env!("FFBE_AGENT_VER");
 /// After actions: wait up to 1.5s for the screen to react, then until the game takes input and
-/// the screen is unchanged for 250ms (6s at most, longer while the game is busy).
+/// the screen is unchanged for 250ms, less in a fight (6s at most, longer while the game is busy).
 const SETTLE: &str = "d 250 6000 1500";
 const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  s            screen (default)        t T          tap
- h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms; D = u|d|l|r[N] (400) or T
+ h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms (200 on the field of a battle); D = u|d|l|r[N] (400) or T
  x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22;
               in battle it waits until the attacks are over, and leaves out taps once all foes are down
  hits         when the last `x` hit and for how much; a gap that ends a chain starts a new line (last)
@@ -389,6 +389,22 @@ fn arena_results(screen: &str) -> bool {
     ["RbResultScene ", "RbResultPointScene ", "RbResultRankingScene "].iter().any(|s| screen.starts_with(s))
 }
 
+/// Whether the field of a battle is open.
+fn field(screen: &str) -> bool {
+    screen.split(' ').next().is_some_and(|s| s.ends_with("BattleScene"))
+}
+
+/// Whether the menu of a unit in a fight is open: its skills or items.
+fn unit_menu(screen: &str) -> bool {
+    screen.starts_with("BattleAbilityMenu") || screen.starts_with("BattleItemMenu")
+}
+
+/// What can be chosen in the menu of a unit: over it stand the enemy, the unit and its MP.
+fn choices(items: Items) -> Items {
+    let from = items.iter().position(|i| i.3.starts_with("mp ")).map_or(0, |i| i + 1);
+    items.into_iter().skip(from).collect()
+}
+
 /// Whether the result of a fight on a map shows; the map comes back after a tap.
 fn fight_over(screen: &str) -> bool {
     screen.starts_with("EncountBattle") && parse_screen(screen).iter().any(|i| i.3 == "battle_result")
@@ -597,6 +613,11 @@ impl Session {
             return self.printed.iter().find(|i| i.0 == id).map(|i| (i.1, i.2)).unwrap_or_else(|| die(&format!("no id {id} on last screen")));
         }
         self.refresh();
+        // The menu of the last unit may still be closing: this is for the field below it.
+        let listed = |items: Items| find_label(&choices(items), t, false).is_some();
+        if unit_menu(&self.screen) && self.ran && !listed(parse_screen(&self.screen)) && !listed(self.all_rows()) {
+            self.leave_menu();
+        }
         if let Some(p) = self.turn_to(t) {
             return p;
         }
@@ -626,11 +647,26 @@ impl Session {
     fn button(&mut self, t: &str) -> (f32, f32) {
         let p = self.target(t);
         let here = parse_screen(&self.screen).into_iter().find(|i| (i.1, i.2) == p && self.queue.is_empty());
-        let Some((.., label)) = here else { return p };
+        // No list on the field of a battle.
+        let Some((.., label)) = here.filter(|_| !field(&self.screen)) else { return p };
         let Some(q) = cut_off(&self.dev.agent("a"), &label, p) else { return p };
         self.scroll(&format!("pan {} {}", q.0, q.1));
         self.printed.clear(); // ids of later steps would tap what was there before
         only(&parse_screen(&self.screen), &label).unwrap_or_else(|| die(&format!("'{label}' was cut off, the list has moved to it: choose again")))
+    }
+    /// Wait until the menu of a unit has closed after a choice in it.
+    fn leave_menu(&mut self) {
+        for _ in 0..10 {
+            if !unit_menu(&self.screen) {
+                return;
+            }
+            let out = self.dev.agent("d 60 300");
+            self.accept(out);
+        }
+    }
+    /// Everything on the page, also what a list has beyond its edge.
+    fn all_rows(&self) -> Items {
+        parse_screen(&self.dev.agent("a").replace(" @", " "))
     }
     /// Turn the stones for an esper until the one of this whole name can be tapped.
     fn turn_to(&mut self, t: &str) -> Option<(f32, f32)> {
@@ -662,7 +698,7 @@ impl Session {
     fn scroll_to(&mut self, t: &str, sure: bool) -> Option<(f32, f32)> {
         let mut last = None;
         loop {
-            let at = find_label(&parse_screen(&self.dev.agent("a").replace(" @", " ")), t, sure)?;
+            let at = find_label(&self.all_rows(), t, sure)?;
             if last == Some(at) {
                 return None; // the end of the map or list, or not scrollable
             }
@@ -996,7 +1032,7 @@ fn main() {
                 let (x, y) = s.target(need(cmd, a.next()));
                 let d = need(cmd, a.next());
                 let (ex, ey) = direction(x, y, d).unwrap_or_else(|| s.target(d));
-                let ms = opt_ms(&mut a, 300.0);
+                let ms = opt_ms(&mut a, if field(&s.screen) { 200.0 } else { 300.0 });
                 s.push(Step::Agent(format!("s {x} {y} {ex} {ey} {ms}")));
             }
             x => die(&format!("unknown command '{x}' (ffbe -h)")),
@@ -1197,6 +1233,33 @@ mod tests {
         s.go_on();
         assert!(!s.screen.contains('»'));
         assert_eq!(*asked.borrow(), ["d", "talk;d 100 2000", "scene;d 100 2000"], "it took 42 with a request for each tap");
+    }
+
+    #[test]
+    fn the_next_unit_is_looked_for_when_the_menu_has_closed() {
+        let menu = "BattleAbilityMenuScene 900 1600\n0 450 90 Rain\n1 450 300 mp 18\n2 450 500 Fira Fire damage to all enemies mp 9 black 3\n3 450 1500 list_return\n";
+        let battle = "WaveBattleScene 900 1600\n0 200 1200 Rain LB5% 9/9 18 cmd=magic\n1 600 1200 Lasswell LB5% 9/9 20 cmd=attack\n";
+        let (mut s, asked) = fake::script("", &[menu, menu, battle]);
+        s.push(Step::Agent("t 450 500".into()));
+        assert_eq!(s.target("Lasswell"), (600.0, 1200.0));
+        assert_eq!(asked.borrow()[1..], ["a", "d 60 300"]);
+        // The unit itself, whose name stands over its menu.
+        let (mut s, asked) = fake::script("", &[menu, menu, battle]);
+        s.push(Step::Agent("t 450 500".into()));
+        assert_eq!((s.target("Rain"), asked.borrow().len()), ((200.0, 1200.0), 3));
+        // A skill further down the list is no reason to wait.
+        let below = menu.replace("Fira Fire", "Cure Heal");
+        let whole: &'static str = format!("{below}4 450 2500 @Fira Fire damage to all enemies mp 9 black 3\n").leak();
+        let (mut s, asked) = fake::script("", &[below.clone().leak(), whole, whole, menu]);
+        s.push(Step::Agent("s 200 1200 450 1200 200".into()));
+        assert_eq!((s.target("Fira"), asked.borrow().len()), ((450.0, 500.0), 4));
+        // One more choice of the same skill: its menu stays.
+        let (mut s, asked) = fake::script("", &[menu]);
+        s.push(Step::Agent("t 450 500".into()));
+        assert_eq!((s.target("Fira"), asked.borrow().len()), ((450.0, 500.0), 1));
+        // On the field nothing is cut off, so the list is not asked for.
+        let (mut s, asked) = fake::script(battle, &[]);
+        assert_eq!((s.button("Rain"), asked.borrow().len()), ((200.0, 1200.0), 0));
     }
 
     #[test]

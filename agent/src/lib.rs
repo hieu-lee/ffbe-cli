@@ -2002,6 +2002,30 @@ fn plays() -> bool {
     ["GachaEffectScene", "GachaVisionCardEffectScene", "UnitGetScene"].contains(&scene.trim_start_matches(|c: char| c.is_ascii_digit()))
 }
 
+/// How long a screen has to stand still, in ms and in frames, of the `settle` ms that were asked for; `mark` is
+/// the screen before the input. In a fight `my_move` knows by itself when a command is due, so little is left
+/// to wait for.
+fn rest(settle: u64, screen: &str, mark: &str) -> (u64, u32) {
+    let scene = |s: &str| s.split(' ').next().unwrap_or("").to_string();
+    let (now, before) = (scene(screen), scene(mark));
+    let opened = !mark.is_empty() && now != before;
+    let menu = ["BattleAbilityMenu", "BattleItemMenu"].iter().any(|m| now.starts_with(m));
+    if menu && !mark.is_empty() && (!opened || before.contains("TargetSelect")) && settle >= 250 {
+        // After a choice, also of its target, it closes by itself, a while later. (When the CLI
+        // scrolls its list by itself, it asks for less.)
+        return (2 * settle, 6);
+    }
+    if menu || now.contains("TargetSelect") {
+        return (settle.min(60), 6);
+    }
+    if now.ends_with("BattleScene") {
+        return (settle.min(100), 6);
+    }
+    // A tab of the summon screen lists its banners a while after it opens; another page may still be filling.
+    let empty = now == "GachaTopScene" && !screen.lines().any(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit()) && t.contains(' ')));
+    (settle * if empty { 6 } else if opened { 2 } else { 1 }, 4)
+}
+
 /// Wait up to `react` ms for the marked screen to react (it changes, or the game stops taking
 /// input), then until the game takes input and the screen is unchanged for `settle` ms, both
 /// for a few drawn frames at least; at most `max` ms, or 20 s more while the game is busy after
@@ -2011,7 +2035,6 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
     let ms = Duration::from_millis;
     let mark = std::mem::take(&mut *MARK.lock().unwrap_or_else(|e| e.into_inner()));
     let (t0, mut since, mut first, mut last, mut reacted) = (Span::new(), Span::new(), String::new(), String::new(), mark.is_empty());
-    let mut opened = false;
     loop {
         stay();
         let t = Instant::now();
@@ -2022,7 +2045,7 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
             reacted |= !still(&s, &mark);
             // A new scene that still shows the old one's items has not drawn its own yet.
             let (old, new) = (mark.split_once('\n').unwrap_or_default(), s.split_once('\n').unwrap_or_default());
-            opened = !mark.is_empty() && old.0 != new.0;
+            let opened = !mark.is_empty() && old.0 != new.0;
             idle = plays || !(opened && old.1 == new.1) && my_move(&s);
             // A scene on a map goes on after an answer, sometimes with a pause before its next words.
             idle &= mark.is_empty() || t0.0.elapsed() > SCENE || !silent_scene(&s, map::scripted());
@@ -2039,10 +2062,8 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
         if !idle {
             since = Span::new();
         }
-        // A window that just opened may still be filling; a tab of the summon screen lists its
-        // banners a while after it opens.
-        let empty = last.starts_with("GachaTopScene") && !last.lines().any(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit()) && t.contains(' ')));
-        let settling = if reacted { !since.over(ms(if empty { settle * 6 } else if opened { settle * 2 } else { settle }), 4) } else { !t0.over(ms(react), 6) };
+        let (still_for, frames) = rest(settle, &last, &mark);
+        let settling = if reacted { !since.over(ms(still_for), frames) } else { !t0.over(ms(react), 6) };
         if !settling || t0.0.elapsed() >= ms(if idle || (react == 0 && !film(&class(scene()))) { max } else { max + 20_000 }) {
             // `last` may be older than the busy phase.
             return if idle && !last.is_empty() { last } else { snapshot(View::Screen) };
@@ -2701,6 +2722,22 @@ mod tests {
         assert!(!loading("SupportSelectScene 1800 1013\n0 119 56 return\n1 900 700 Depart without companion\n", 0));
         assert!(loading("WaveBattleScene 900 1600\n0 9 900 Rain LB5% 9/9 20 cmd=attack\n1 9 990 Lan LB5% 9/9 20\n", 2));
         assert!(!loading("WaveBattleScene 900 1600\n0 9 900 Rain LB5% 9/9 20\n1 9 990 Lan LB5% 9/9 20 cmd=attack\n", 1));
+    }
+
+    #[test]
+    fn a_fight_needs_no_long_rest() {
+        let (field, unit) = ("WaveBattleScene 900 1600\n", "UnitTopScene 900 1600\n");
+        let menu = |picks: &str| format!("BattleAbilityMenuScene 900 1600\n0 450 300 Fira mp 9 black 3{picks}\n");
+        assert_eq!(rest(250, field, &menu("")), (100, 6));
+        assert_eq!(rest(250, &menu(""), field), (60, 6), "it has just opened");
+        assert_eq!(rest(250, &menu(" +selected"), &menu("")), (500, 6), "it closes by itself after a choice");
+        assert_eq!(rest(250, &menu(" +pick1"), &menu("")), (500, 6), "that may be the last one");
+        let target = "BattleMagicTargetSelectScene 900 1600\n";
+        assert_eq!([rest(250, target, &menu("")), rest(250, &menu(" +pick1"), target)], [(60, 6), (500, 6)]);
+        assert_eq!(rest(200, &menu(""), &menu("")), (60, 6), "only scrolled");
+        assert_eq!([rest(250, unit, unit), rest(250, unit, field), rest(0, unit, "")], [(250, 4), (500, 4), (0, 4)]);
+        assert_eq!(rest(250, "GachaTopScene 900 1600\n0 9 9 return\n", unit), (1500, 4), "its banners still come");
+        assert_eq!(rest(250, "GachaTopScene 900 1600\n0 9 9 9200009 Weekly\n", ""), (250, 4));
     }
 
     #[test]

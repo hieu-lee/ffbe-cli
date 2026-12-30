@@ -33,7 +33,7 @@ WaveBattle
 ```
 ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  s            screen (default)        t T          tap
- h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms; D = u|d|l|r[N] (400) or T
+ h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms (200 on the field of a battle); D = u|d|l|r[N] (400) or T
  x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22;
               in battle it waits until the attacks are over, and leaves out taps once all foes are down
  hits         when the last `x` hit and for how much; a gap that ends a chain starts a new line (last)
@@ -345,7 +345,7 @@ Requirements: Rust, the Android NDK (found through `ANDROID_NDK_HOME`, or the ne
 `ndk/*` under `ANDROID_HOME` or `~/Android/Sdk`), and
 `rustup target add x86_64-linux-android`. For the Windows version also mingw-w64
 (`apt install gcc-mingw-w64-x86-64`) and `rustup target add x86_64-pc-windows-gnu`; without the
-compiler the build warns and leaves that agent out.
+compiler the release build stops (`FFBE_NO_PC=1` builds a CLI for the emulator only).
 
 ```
 cargo build --release      # also builds the agent and embeds it in target/release/ffbe
@@ -362,6 +362,7 @@ during development.
 | env | default |
 | --- | --- |
 | `FFBE_PC` | `/mnt/c/Users/$USER/Exvius`: the folder of the Windows version. With an `Exvius.exe` or a `ReVision.exe` there, the CLI plays that one, else the emulator (`FFBE_PC= ffbe` forces it) |
+| `FFBE_TRACE` | when set, each request to the Windows version prints its time on the error output, and `play` each page that it sees |
 | `FFBE_ADB` | `/mnt/c/Program Files/BlueStacks_polar/HD-Adb.exe` (WSL plus BlueStacks) |
 | `FFBE_SERIAL` | `127.0.0.1:6610` |
 | `FFBE_PKG` | `com.exvius.offline.test` |

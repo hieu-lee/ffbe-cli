@@ -140,7 +140,11 @@ fn requests(steps: Vec<Step>) -> Vec<(String, u64)> {
 
 impl Host for Pc {
     fn agent(&self, cmd: &str) -> String {
+        let start = std::time::Instant::now();
         let o = run(Command::new(self.program()).args(["ask", &limit(cmd).to_string()]).current_dir(&self.dir), cmd);
+        if std::env::var_os("FFBE_TRACE").is_some() {
+            eprintln!("{:5} ms {}", start.elapsed().as_millis(), cmd.chars().take(100).collect::<String>());
+        }
         o.map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).into_owned())
     }
     fn steps(&self, steps: Vec<Step>) -> String {
