@@ -20,6 +20,8 @@ const PLACES: [(&str, &str, &str, &str, &str); 6] = [
 ];
 /// The world whose areas are the vortex's event tiles: many copies of story places.
 const VORTEX: &str = "2";
+/// A town that its row puts far off the map of its area: a button of the vortex leads there.
+const FARPLANE: (&str, &str) = ("9001", "another");
 
 /// Dungeons that no story quest opens, and what does (the game's texts do not tell). Several names
 /// of one place are split by `|`. The steps and tiles are those of the game's own map scripts: the
@@ -252,6 +254,9 @@ fn find(db: &Db, only: Option<&str>, want: &str) -> (u8, Vec<Step>) {
             }
         }
         let level = best.as_ref().map_or(u8::MAX, |b| b.0 .2);
+        if way.last().is_some_and(farplane) {
+            return (level, vortex(way.split_off(way.len() - 1)));
+        }
         if way.first().is_none_or(|w| w.id != VORTEX) {
             return (level, way);
         }
@@ -265,6 +270,10 @@ fn find(db: &Db, only: Option<&str>, want: &str) -> (u8, Vec<Step>) {
         way.retain(|s| s.kind != "world" && s.kind != "land" && (into.is_none() || s.kind != "area"));
         (level, vortex(into.unwrap_or_default().into_iter().chain(way).collect()))
     })
+}
+
+fn farplane(place: &Step) -> bool {
+    place.kind == "town" && place.id == FARPLANE.0
 }
 
 /// The tiles of the running map or list as the game tells them apart: the node tag of the first
@@ -502,8 +511,8 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
             item(&[home_tile]).filter(|p| crate::is_wide(w, h) || p.1 < 0.5 * h || (p.0 - 0.5 * w).abs() < 0.2 * w)
         };
         // A tile of the vortex may have the number of a dungeon on the map that it opens: there it is
-        // another place than the one wanted.
-        let next = way.iter().enumerate().rev().find(|(_, s)| !(s.folder && scene == "ParadeAreaScene") && s.id.parse().is_ok_and(|id| tiles.iter().any(|t| t.2 == s.kind && t.3.contains(&id))));
+        // another place than the one wanted. The map of an area lists the Farplane without showing it.
+        let next = way.iter().enumerate().rev().find(|(_, s)| !(s.folder && scene == "ParadeAreaScene") && !farplane(s) && s.id.parse().is_ok_and(|id| tiles.iter().any(|t| t.2 == s.kind && t.3.contains(&id))));
         let half = item(&[crate::SCORN]).filter(|_| halves && (lost || !left.contains(crate::SCORN)));
         // A map with "skip" is only a scene of the story, which any tap here may start; the button
         // comes after a while. Any other map outside of towns is a quest that is on.
@@ -539,6 +548,19 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
             continue;
         } else if let Some(p) = item(&["close"]).filter(|_| scene == "WorldScene" && way[0].id == at[3].to_string()) {
             p // the window that changes the world lies over the lands
+        } else if scene == "GateScene" && farplane(goal) {
+            match item(&[FARPLANE.1]).filter(|_| taps < 4) {
+                Some(p) => {
+                    tapped = Some((way.len() - 1, here));
+                    p
+                }
+                None if waits < 4 && taps < 4 => {
+                    waits += 1;
+                    screen = crate::stable(500, 3000, 0);
+                    continue;
+                }
+                None => return locked(),
+            }
         } else if let Some(p) = unfilter(&screen, next.is_some()).filter(|_| vortex && way.len() > 1 && scene.starts_with("Gate") && taps < 4) {
             p
         } else if let Some((i, step)) = next {
@@ -925,7 +947,7 @@ mod tests {
         text("LAND_NAME", &[("LAND_NAME_11", "Grandshelt")]);
         text("AREA_NAME", &[("AREA_NAME_111", "Grandshelt Isles"), ("AREA_NAME_725", "The Gathering"), ("AREA_NAME_729", "A Promise Beyond Time"), ("AREA_NAME_218", "Cactuar Dunes"), ("AREA_NAME_950", "Daily Challenge"), ("AREA_NAME_1044", "Daily Challenge")]);
         text("DUNGEON_NAME", &[("DUNGEONS_NAME_72902", "Earth Shrine"), ("DUNGEONS_NAME_11101", "Earth Shrine"), ("DUNGEONS_NAME_21801", "Desert"), ("DUNGEONS_NAME_21802", "Quest of Doom"), ("DUNGEONS_NAME_21803", "Vortex Dungeon 1"), ("DUNGEONS_NAME_95301", "Domain of Fire"), ("DUNGEONS_NAME_95302", "Phantom Domain"), ("DUNGEONS_NAME_96001", "Cruel Creations")]);
-        text("TOWN_NAME", &[("TOWN_NAME_1101", "Town of Mitra")]);
+        text("TOWN_NAME", &[("TOWN_NAME_1101", "Town of Mitra"), ("TOWN_NAME_9001", "Farplane")]);
         text("MISSION", &[("MISSION_NAME_1110102", "Earth Shrine - Exit"), ("MISSION_NAME_7290201", "Mitra Under Siege")]);
         mst("WORLD", "{\"9Pb24aSy\":\"1\"}\n{\"9Pb24aSy\":\"2\"}\n");
         mst("LAND", "{\"Esxe71j3\":\"11\",\"9Pb24aSy\":\"1\"}\n");
@@ -935,7 +957,7 @@ mod tests {
             "DUNGEON",
             "{\"U9iHsau3\":\"96001\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"960\"}\n{\"U9iHsau3\":\"95301\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"953\"}\n{\"U9iHsau3\":\"95302\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"953\"}\n{\"U9iHsau3\":\"72902\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"729\"}\n{\"U9iHsau3\":\"11101\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\"}\n{\"U9iHsau3\":\"21801\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n{\"U9iHsau3\":\"21802\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n{\"U9iHsau3\":\"21803\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n",
         );
-        mst("TOWN", "{\"Gh92V3Tx\":\"1101\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\"}\n");
+        mst("TOWN", "{\"Gh92V3Tx\":\"1101\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\"}\n{\"Gh92V3Tx\":\"9001\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\"}\n");
         mst(
             "MISSION",
             "{\"qo3PECw6\":\"1110102\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\",\"U9iHsau3\":\"11101\"}\n{\"qo3PECw6\":\"7290201\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"729\",\"U9iHsau3\":\"72902\"}\n",
@@ -962,6 +984,7 @@ mod tests {
         assert_eq!(way("nowhere"), "");
         let vortex = "world 2 Dimensional Vortex";
         assert_eq!(way("Vortex"), vortex);
+        assert_eq!(way("farplane"), format!("{vortex} > town 9001 Farplane"), "not on the map of the area that its row names");
         assert_eq!(way("daily challenge"), format!("{vortex} > area 1044 Daily Challenge"), "the copy that is open");
         assert_eq!(way("cactuar dunes"), format!("{vortex} > area 218 Cactuar Dunes"), "a tile of the vortex itself");
         assert_eq!(way("story events"), format!("{vortex} > area 725 Story Events"));

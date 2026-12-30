@@ -2373,7 +2373,8 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
                 None => "!no map\n".into(),
             }
         }
-        ("tour" | "visit", _) if !on_map() => "!no map to walk on is open\n".into(),
+        ("visit", _) if !on_map() => "!no map to walk on is open: nothing was done\n".into(),
+        ("tour", _) if !on_map() => "!no map to walk on is open\n".into(),
         ("tour", _) => tour::tour(cmd[4..].trim()),
         ("talk", _) => talk::talk(finger),
         ("visit", _) => talk::visit(finger, cmd[5..].trim()),

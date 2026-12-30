@@ -60,9 +60,10 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               `play` alone goes on with what has begun. Takes the rest of the line
  tour [plan] [keys]   take everything on the open town or exploration on the shortest way, which is
               known before the first step: chests, harvest points, and people with a quest that
-              begins or can be finished (says Yes to them, never for lapis; gives no rare things
-              or gear). Fights on the way as `play` does; does not touch the goal. Prints what each
-              thing gave, then what is left and why. keys = locked chests too; plan = only print the way
+              begins or can be finished, or who open a way in a talk (says Yes to them, never for
+              lapis; gives no rare things or gear). Fights on the way as `play` does; does not
+              touch the goal. Prints what each thing gave, then what is left and why. keys = locked
+              chests too; plan = only print the way
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
               as 'id kind name'; the name of a stage shows its quest with only the stages of that
               name; /TEXT = only lines with that text, of a quest whole missions (/from, /chain, /drop;
@@ -171,6 +172,7 @@ items and back. `!.. is used up` means that the limit of the day or week is reac
 Travel: `ffbe to earth shrine`, `ffbe to "Dalnakya Cavern - Exit"` or `ffbe to raids` (a folder
 of vortex events) finds the place on the maps, goes back or Home when it is elsewhere, scrolls,
 and changes vortex tabs; where it does not see the place, it sets their season menu to All Events.
+`to farplane` takes the vortex's button `another`.
 The vortex lists the folder Awakening Quest only while its page is new; `to` then opens another
 folder and comes back.
 Story places win over their copies in the vortex. `!X is not open (way: ..)` means that the last
@@ -290,8 +292,13 @@ left: locked chest at 41,30: 0 keys
 ```
 
 `in 72x59` is the size of the room behind the door. Under `left` stands what a quest still wants, what needs a key, and
-what no open way leads to. A thing that is still there after a try comes again once at the end. The time is an estimate.
-`play` walks explorations by the same plan, without beginning or ending quests, and then goes to the goal.
+what no open way leads to. Somebody who brings you to a room after a talk is a door too (`talk at 21,9, chest at ..`),
+and a talk that opens the way to something is on the plan, unless it starts a fight, costs a thing or belongs to a
+quest. A thing that is still there after a try comes again once at the end. The time is an estimate. Each line of the
+walk says what the thing gave, or else its first words; a line `also ..` belongs to the thing before, whose page opened
+late.
+`play` walks explorations by the same plan, but begins and ends no quests and takes no way that a talk opens. Then it goes
+to the goal.
 
 ### Optimize burst gear
 

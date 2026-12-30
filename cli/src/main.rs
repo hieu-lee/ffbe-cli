@@ -50,9 +50,10 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               `play` alone goes on with what has begun. Takes the rest of the line
  tour [plan] [keys]   take everything on the open town or exploration on the shortest way, which is
               known before the first step: chests, harvest points, and people with a quest that
-              begins or can be finished (says Yes to them, never for lapis; gives no rare things
-              or gear). Fights on the way as `play` does; does not touch the goal. Prints what each
-              thing gave, then what is left and why. keys = locked chests too; plan = only print the way
+              begins or can be finished, or who open a way in a talk (says Yes to them, never for
+              lapis; gives no rare things or gear). Fights on the way as `play` does; does not
+              touch the goal. Prints what each thing gave, then what is left and why. keys = locked
+              chests too; plan = only print the way
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
               as 'id kind name'; the name of a stage shows its quest with only the stages of that
               name; /TEXT = only lines with that text, of a quest whole missions (/from, /chain, /drop;

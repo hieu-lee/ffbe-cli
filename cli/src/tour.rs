@@ -17,6 +17,8 @@ pub struct Left { id: String, why: String }
 pub struct Reply {
     pub error: Option<String>,
     said: Vec<String>,
+    /// What was said before the first step: it belongs to what was done before.
+    before: Vec<String>,
     /// What is left to take, in the order of the plan, and what stays and why. None: something else
     /// than the map is open.
     pub plan: Option<(Vec<Stop>, Vec<Left>)>,
@@ -29,6 +31,8 @@ pub fn read(reply: &str) -> Reply {
     while let Some(line) = lines.next() {
         if let Some(e) = line.strip_prefix('!') {
             r.error = Some(e.into());
+        } else if let Some(said) = line.strip_prefix(">> ") {
+            r.before.push(said.into());
         } else if let Some(said) = line.strip_prefix("> ") {
             r.said.push(said.into());
         } else if let Some(stop) = line.strip_prefix("stop ").and_then(stop) {
@@ -56,8 +60,14 @@ fn short(line: &str) -> String {
 
 /// What a thing gave, of all that was said.
 fn gives(said: &[String]) -> Option<String> {
-    let all: Vec<String> = said.iter().filter(|l| ["obtain", "reward: ", "quest: "].iter().any(|w| l.to_lowercase().contains(w))).map(|l| short(l)).collect();
+    let all: Vec<String> = said.iter().filter(|l| ["obtain", "got: ", "reward: ", "quest: "].iter().any(|w| l.to_lowercase().contains(w))).map(|l| short(l)).collect();
     (!all.is_empty()).then(|| all.join(" / "))
+}
+
+/// What a page with "ok" says about the thing that it shows. A page of help gives nothing.
+fn got(page: &Items) -> Option<String> {
+    let words: Vec<&str> = page.iter().map(|i| i.3.as_str()).filter(|l| *l != "ok" && !l.starts_with(['?', '[', '~'])).take(4).collect();
+    (!words.is_empty() && !page.iter().any(|i| i.3 == "[tuto_close_btn]")).then(|| format!("got: {}", words.join(", ")))
 }
 
 /// The same, or else the first line.
@@ -74,7 +84,11 @@ fn shown((stops, left): &(Vec<Stop>, Vec<Left>)) -> Vec<String> {
 
 /// The doors of a way as they are read: "door 62,48, door 35,40, ".
 fn doors(way: &str) -> String {
-    way.split(' ').filter_map(|leg| Some(format!("door {}, ", leg.split_once('>')?.0))).collect()
+    let one = |leg: &str| {
+        let at = leg.split_once('>')?.0;
+        Some(at.strip_suffix('?').map_or(format!("door {at}, "), |at| format!("talk at {at}, ")))
+    };
+    way.split(' ').filter_map(one).collect()
 }
 
 /// How often each thing was tried. One that is still there after a try comes again at the end, once.
@@ -89,9 +103,9 @@ impl Tries {
     pub fn undo(&mut self, id: &str) {
         self.of.entry(id.into()).and_modify(|n| *n -= 1);
     }
-    /// How many of the things that were tried do not stay.
+    /// How many of the things that were tried do not stay. A talk that opened a way ("o..") is none.
     fn taken(&self, left: &[Left]) -> usize {
-        self.of.keys().filter(|id| !left.iter().any(|l| l.id == **id)).count()
+        self.of.keys().filter(|id| !id.starts_with('o') && !left.iter().any(|l| l.id == **id)).count()
     }
     /// The words of `tour` that leave out what was tried.
     pub fn skip(&self) -> String {
@@ -120,19 +134,26 @@ impl Session {
         let last = loop {
             let stop = now.take();
             let mut fought = false;
+            // A page of the last thing opened before the first step.
+            let late = stop.is_some() && reply.error.as_ref().is_some_and(|e| e.ends_with("nothing was done"));
             if reply.plan.is_some() {
                 others = 0;
             } else {
                 fought = self.clear(&mut reply, &mut others, !tries.of.is_empty());
             }
+            if late {
+                let said = std::mem::take(&mut reply.said);
+                reply.before.extend(said);
+            }
+            gives(&reply.before).iter().for_each(|g| println!("  also {g}"));
             match stop {
                 // A fight on the way is no try. A page is one: the thing may open it each time.
-                Some(stop) if fought => {
+                Some(stop) if fought || late => {
                     tries.undo(&stop.id);
                     gives(&reply.said).iter().for_each(|g| println!("{}: {g}", stop.what));
                 }
                 Some(stop) => println!("{}: {}", stop.what, gained(&reply.said)),
-                None => gives(&reply.said).iter().for_each(|g| println!("{g}")), // after a fight
+                None => gives(&reply.said).iter().for_each(|g| println!("{g}")), // after a fight or a page
             }
             let next = match reply.plan.take() {
                 None => "visit no no;".to_string(),
@@ -181,8 +202,8 @@ impl Session {
         reply
     }
 
-    /// Something else than the map is open: fight, or when `tour` has `begun`, close a page that a tap opened;
-    /// what a report says is added to the reply.
+    /// Something else than the map is open: fight, or close a page. Before `tour` has `begun` only one that just
+    /// tells something (a report, a page with nothing but an "ok", help). What a page says is added to the reply.
     /// `times`: how often that was so without a plan between. Whether it was a fight.
     fn clear(&mut self, reply: &mut Reply, times: &mut u32, begun: bool) -> bool {
         self.live = false;
@@ -192,15 +213,17 @@ impl Session {
             Some(e) if !e.starts_with("no map to walk on") => self.accept(format!("!{e}\n{}", reply.screen)),
             _ => self.wait(), // it may still open
         }
+        // A page that tells what the last thing gave can still be open.
+        let items = parse_screen(&self.screen);
+        let tells = self.screen.starts_with("QuestReport") || only_tells(&items).is_some();
         // A battle that is on already may belong to another quest than the one of a map.
-        if !begun && !self.screen.starts_with("MapScene ") && !self.screen.starts_with("EncountBattle") {
+        if !begun && !tells && !self.screen.starts_with("MapScene ") && !self.screen.starts_with("EncountBattle") {
             die("tour: no map to walk on is open");
         }
         *times += 1;
         if *times > 30 {
             die("tour: the map does not come back");
         }
-        let items = parse_screen(&self.screen);
         if results(&self.screen) || self.fights() {
             self.fight();
             if !self.screen.starts_with("MapScene ") {
@@ -212,6 +235,7 @@ impl Session {
         if self.screen.starts_with("QuestReport") || talks(&items) {
             reply.said.extend(self.read_on("talk;d 100 2000").said);
         } else if let Some(p) = only_tells(&items) {
+            reply.said.extend(got(&items));
             self.tap(p);
         } else if let Some(p) = find_label(&items, "return", true).filter(|_| !self.screen.starts_with("MapScene ")) {
             self.tap(p);
@@ -269,7 +293,7 @@ mod tests {
     #[test]
     fn what_stays_is_not_counted_as_taken() {
         let mut tries = Tries::default();
-        ["c1", "c2", "c3"].iter().for_each(|id| tries.count(id));
+        ["c1", "c2", "c3", "o1:1,1"].iter().for_each(|id| tries.count(id));
         let left = read("left c2 chest at 1,1: no way there now\nleft c9 locked chest at 2,2: 0 keys\n").plan.unwrap().1;
         assert_eq!(tries.taken(&left), 2);
         assert_eq!(left[0].why, "chest at 1,1: no way there now");
@@ -302,6 +326,8 @@ mod tests {
         for (page, closes) in [
             ("StoryScene 900 1600\n0 450 1200 »Farewell.\n", "talk;d 100 2000"),
             ("PictureTutoScene 900 1600\n0 450 1400 [tuto_close_btn]\n", "m;t 450 1400;d 250 6000 1500"),
+            ("EquipItemDetailScene 900 1600\n0 450 90 Murasame\n1 450 1400 ok\n", "m;t 450 1400;d 250 6000 1500"),
+            ("QuestReportDetailScene 900 1600\n0 450 90 In Search of Kupo Nuts\n1 450 1400 close\n", "talk;d 100 2000"),
             ("QuestReportResultScene 900 1600\n0 450 90 Hammer Time\n1 450 1400 ok\n", "talk;d 100 2000"),
             ("RecipeGetScene 900 1600\n0 450 90 Deshell\n1 450 1400 ok\n", "m;t 450 1400;d 250 6000 1500"),
         ] {
@@ -313,9 +339,32 @@ mod tests {
     }
 
     #[test]
+    fn a_page_that_is_open_already_is_closed_first() {
+        let page = "EquipItemDetailScene 900 1600\n0 450 90 Murasame\n1 450 1400 ok\n";
+        let map = "MapScene 900 1600\n0 98 1510 menu\nmap 9x9 at 1,1\n";
+        let error: &str = format!("!no map to walk on is open: nothing was done\n{page}").leak();
+        let (mut s, asked) = script("", &[error, page, map, "nothing\n", "nothing\n"]);
+        s.tour(false, false);
+        assert_eq!(asked.borrow()[2..4], ["m;t 450 1400;d 250 6000 1500", "visit no no;tour"]);
+    }
+
+    #[test]
+    fn a_page_that_opens_before_the_first_step_is_no_try() {
+        let chest = "stop c1 no 5 61,41 | chest at 61,41\n";
+        let page = "EquipItemDetailScene 900 1600\n0 450 90 Murasame\n1 450 1400 ok\n";
+        let map = "MapScene 900 1600\n0 98 1510 menu\nmap 9x9 at 1,1\n";
+        let error: &str = format!("!no map to walk on is open: nothing was done\n{page}").leak();
+        let (mut s, asked) = script("", &[chest, error, page, map, chest, "> Potion obtained.\nnothing\n", "nothing\n", "nothing\n"]);
+        s.tour(false, false);
+        assert_eq!(asked.borrow()[4..], ["visit no no;tour", "visit no no 61,41;tour c1", "tour", "tour"]);
+    }
+
+    #[test]
     fn a_reply_is_read_with_the_screen_behind_an_error() {
         let r = read("> one\n!asks\nMapScene 900 1600\n0 1 2 Yes\n");
         assert_eq!((r.error.as_deref(), &r.said[..], r.plan, r.screen.as_str()), (Some("asks"), &["one".to_string()][..], None, "MapScene 900 1600\n0 1 2 Yes\n"));
+        let r = read(">> got: Potion x3\n> one\nnothing\n");
+        assert_eq!((r.before, r.said), (vec!["got: Potion x3".to_string()], vec!["one".to_string()]));
         assert_eq!(read("nothing\n").plan, Some((Vec::new(), Vec::new())));
     }
 
@@ -324,7 +373,12 @@ mod tests {
         let said = |l: &[&str]| gained(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(said(&["It appears to be locked.", "Deshell obtained."]), "Deshell obtained.");
         assert_eq!(said(&["Oh dear,<br>my hammer. "]), "Oh dear, my hammer.");
+        assert_eq!(said(&["Hm.", "got: Potion x3"]), "got: Potion x3");
         assert_eq!(said(&[]), "nothing happened");
+        let page = |s: &str| got(&parse_screen(s));
+        assert_eq!(page("EquipItemDetailScene 900 1600\n0 450 90 Murasame\n1 450 300 [equip_1]\n2 450 500 ATK 61\n3 450 1400 ok\n").as_deref(), Some("got: Murasame, ATK 61"));
+        assert_eq!(["0 450 200 Tap a door.\n1 450 1400 [tuto_close_btn]", "0 450 1400 ok"].map(|p| page(&format!("PictureTutoScene 900 1600\n{p}\n"))), [None, None]);
         assert_eq!(doors("62,48>74:1,1 35,40>81:2,2 1,2"), "door 62,48, door 35,40, ");
+        assert_eq!(doors("62,48?>74:1,1 1,2"), "talk at 62,48, ");
     }
 }

@@ -22,6 +22,8 @@ const HARVESTED: u64 = 0x3a72350; // HarvestLogList
 /// What opening a door and loading what is behind it takes, in frames, and what taking a thing takes.
 const DOOR: u32 = 90;
 const TAKE: u32 = 120;
+/// A talk that opens a way.
+const TALK: u32 = 480;
 /// Tiles beside a thing that are so near each other (in frames) count as one place to stand.
 const NEAR: u32 = 60;
 
@@ -36,6 +38,10 @@ mod cmd {
     pub const IF_SWITCH: u8 = 24;
     pub const IF_ITEM: u8 = 25;
     pub const IF_QUEST: u8 = 38;
+    /// Two more: on what a script counted, on the level of the player.
+    pub const IF_OTHER: [u8; 2] = [23, 33];
+    /// A fight of the story.
+    pub const FIGHT: u8 = 71;
     pub const TREASURE: [u8; 2] = [72, 77];
     pub const QUEST_START: u8 = 74;
     pub const QUEST_END: u8 = 75;
@@ -101,6 +107,21 @@ pub fn leads(script: &[u8]) -> Option<Spot> {
     Some((arg(args, 0)?, (arg(args, 4)?, arg(args, 8)?)))
 }
 
+/// Whether each question of a script has two answers. `visit` can say yes or no, but not choose a floor.
+fn yes_or_no(script: &[Command]) -> bool {
+    script.iter().filter(|c| c.0 == cmd::CHOICE).all(|c| c.1.first() == Some(&2))
+}
+
+/// Where somebody brings the player who talks to them and says yes. Not when that depends on something or on what is
+/// chosen, starts a fight, or is a part of a quest.
+fn brings(script: &[u8]) -> Option<Spot> {
+    let all = commands(script);
+    let mut ways = all.iter().filter(|c| c.0 == cmd::GOTO).map(|c| Some((arg(c.1, 0)?, (arg(c.1, 4)?, arg(c.1, 8)?))));
+    let to = ways.next()??;
+    let depends = all.iter().any(|c| [cmd::IF_SWITCH, cmd::IF_ITEM, cmd::IF_QUEST, cmd::IF_OTHER[0], cmd::IF_OTHER[1], cmd::FIGHT, cmd::QUEST_START, cmd::QUEST_END].contains(&c.0));
+    (!depends && yes_or_no(&all) && ways.all(|w| w == Some(to))).then_some(to)
+}
+
 /// What an event is while its switches stand like this.
 struct Page { solid: bool, term: u8, switches: Vec<(i32, bool)>, script: Vec<u8> }
 
@@ -147,6 +168,10 @@ fn rooms(script: &[u8]) -> Option<Rooms> {
     let version = head(&mut r, true)?;
     let mut all = Rooms::new();
     for _ in 0..r.count()? {
+        // The file of Grandport ends one room before its count.
+        if r.at == r.b.len() && !all.is_empty() {
+            break;
+        }
         let size = r.int()? as usize;
         let room = r.take(size.checked_sub(4)?)?;
         let mut r = Reader::new(room);
@@ -259,7 +284,7 @@ fn add(script: &[u8], rooms: &mut Rooms) -> Option<()> {
 }
 
 /// What the player has and did, as far as the scripts ask for it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct World {
     /// The switches that are on.
     on: HashSet<i32>,
@@ -392,12 +417,14 @@ fn stops(rooms: &Rooms, world: &World, order: &Order, db: &Db) -> (Vec<Stop>, Ve
 /// A room as it stands now, with its doors: the tile to go to and where that leads.
 struct Open { map: Map, doors: Vec<Door> }
 
-struct Door { at: (i32, i32), to: Spot, beside: Vec<(i32, i32)> }
+/// `talk`: somebody who brings the player there after a talk.
+struct Door { at: (i32, i32), to: Spot, talk: bool, beside: Vec<(i32, i32)> }
 
 /// A tile of a room.
 type Spot = (i32, (i32, i32));
 
-fn open(rooms: &Rooms, world: &World) -> BTreeMap<i32, Open> {
+/// `talks`: with the people who bring the player somewhere after a talk.
+fn open(rooms: &Rooms, world: &World, talks: bool) -> BTreeMap<i32, Open> {
     let one = |r: &Room| {
         let (mut shut, mut carry, mut doors) = (Vec::new(), Vec::new(), Vec::new());
         for (e, page) in r.events.iter().filter_map(|e| Some((e, e.page(world)?))) {
@@ -413,11 +440,13 @@ fn open(rooms: &Rooms, world: &World) -> BTreeMap<i32, Open> {
                 _ => {}
             }
             if let Some(to) = to.filter(|to| rooms.contains_key(&to.0)) {
-                doors.extend(tiles.iter().map(|t| (*t, to)));
+                doors.extend(tiles.iter().map(|t| (*t, to, false)));
+            } else if let Some(to) = brings(&page.script).filter(|to| talks && page.touched() && rooms.contains_key(&to.0)) {
+                doors.push((e.at, to, true));
             }
         }
         let map = Map::away(r.w, r.h, r.ground.clone(), &shut, carry);
-        let doors = doors.into_iter().map(|(at, to)| Door { at, to, beside: map.beside(at) }).collect();
+        let doors = doors.into_iter().map(|(at, to, talk)| Door { at, to, talk, beside: map.beside(at) }).collect();
         Open { map, doors }
     };
     rooms.iter().map(|(id, r)| (*id, one(r))).collect()
@@ -426,8 +455,8 @@ fn open(rooms: &Rooms, world: &World) -> BTreeMap<i32, Open> {
 /// The quickest ways from one place to each stand of each stop: how long, and through which doors.
 type Trips = HashMap<(usize, usize), (u32, Vec<Leg>)>;
 
-/// A door that is gone through, and where it leads.
-type Leg = ((i32, i32), Spot);
+/// A door that is gone through, where it leads, and whether it takes a talk.
+type Leg = ((i32, i32), Spot, bool);
 
 struct Planner<'a> {
     rooms: &'a BTreeMap<i32, Open>,
@@ -440,7 +469,7 @@ struct Planner<'a> {
 
 /// In one room: the frames to each stand of each stop, and to each door.
 #[derive(Clone, Default)]
-struct Reach { stands: Vec<((usize, usize), u32)>, doors: Vec<((i32, i32), Spot, u32)> }
+struct Reach { stands: Vec<((usize, usize), u32)>, doors: Vec<(Leg, u32)> }
 
 impl<'a> Planner<'a> {
     fn new(rooms: &'a BTreeMap<i32, Open>, stops: &'a [Stop]) -> Planner<'a> {
@@ -456,7 +485,7 @@ impl<'a> Planner<'a> {
             let near = |tiles: &[(i32, i32)]| tiles.iter().filter_map(|t| ways.to(*t)).min();
             let here = stops.iter().enumerate().filter(|s| s.1.room == from.0);
             let stands = here.flat_map(|(i, _)| stands[i].iter().enumerate().filter_map(move |(k, tiles)| Some(((i, k), near(tiles)?)))).collect();
-            let doors = room.doors.iter().filter_map(|d| Some((d.at, d.to, near(&d.beside)?))).collect();
+            let doors = room.doors.iter().filter_map(|d| Some(((d.at, d.to, d.talk), near(&d.beside)?))).collect();
             Reach { stands, doors }
         })
     }
@@ -478,9 +507,9 @@ impl<'a> Planner<'a> {
                     trips.insert(stand, (cost + frames, legs.clone()));
                 }
             }
-            for (door, to, frames) in reach.doors {
-                if !done.contains(&to) {
-                    open.push((cost + frames + DOOR, to, [&legs[..], &[(door, to)]].concat()));
+            for (leg, frames) in reach.doors {
+                if !done.contains(&leg.1) {
+                    open.push((cost + frames + DOOR + if leg.2 { TALK } else { 0 }, leg.1, [&legs[..], &[leg]].concat()));
                 }
             }
         }
@@ -618,20 +647,71 @@ fn plan(rooms: &BTreeMap<i32, Open>, stops: &[Stop], start: Spot) -> (Vec<Planne
     (plan, planner.seen.keys().map(|s| s.0).collect())
 }
 
+/// People who turn a switch in a talk that opens the way to something which cannot be reached now. Not those who
+/// want a thing for it, nor those with a quest, which `stops` knows.
+fn openers(rooms: &Rooms, world: &World, now: &BTreeMap<i32, Open>, stops: &[Stop], start: Spot) -> Vec<Stop> {
+    let reached = |rooms: &BTreeMap<i32, Open>, stops: &[Stop]| -> HashSet<usize> { Planner::new(rooms, stops).trips(start).into_keys().map(|s| s.0).collect() };
+    let near = reached(now, stops);
+    // A room can have a copy with the same things.
+    let had: HashSet<&str> = near.iter().map(|i| stops[*i].id.as_str()).collect();
+    let far: Vec<Stop> = stops.iter().filter(|s| !had.contains(s.id.as_str())).cloned().collect();
+    if far.is_empty() {
+        return Vec::new();
+    }
+    let (mut people, mut turns) = (Vec::new(), Vec::new());
+    for (&room, event, page) in rooms.iter().flat_map(|(id, r)| r.events.iter().filter_map(move |e| Some((id, e, e.page(world)?)))) {
+        let script = commands(&page.script);
+        let has = |all: &[u8]| script.iter().any(|s| all.contains(&s.0));
+        if !page.touched() || !has(&[cmd::SAY, cmd::CHOICE]) || has(&[cmd::FIGHT, cmd::IF_ITEM, cmd::QUEST_START, cmd::QUEST_END]) || has(&cmd::TREASURE) || !yes_or_no(&script) {
+            continue;
+        }
+        let all = script.iter().filter(|s| s.0 == cmd::SWITCH).filter_map(|s| Some((arg(s.1, 0)?, *s.1.get(4)? == 1)));
+        let new: Vec<(i32, bool)> = all.filter(|(s, on)| world.on.contains(s) != *on).collect();
+        if !new.is_empty() {
+            people.push(Stop { id: format!("o{room}:{},{}", event.at.0, event.at.1), what: String::new(), room, at: event.at, yes: true, goal: false });
+            turns.push(new);
+        }
+    }
+    let near = reached(now, &people);
+    let mut tried = HashSet::new();
+    let mut all = Vec::new();
+    for (i, mut person) in people.into_iter().enumerate().filter(|p| near.contains(&p.0)) {
+        if !tried.insert(&turns[i]) {
+            continue;
+        }
+        let mut then = world.clone();
+        for (switch, on) in &turns[i] {
+            if *on { then.on.insert(*switch) } else { then.on.remove(switch) };
+        }
+        if let Some(n) = reached(&open(rooms, &then, true), &far).into_iter().min() {
+            person.what = format!("talk that opens the way to a thing out of reach ({})", far[n].what);
+            all.push(person);
+        }
+    }
+    all
+}
+
 /// The plan as text. For each stop a line "stop ID yes|no SECONDS WAY | what": the way is each door with the
-/// room and the tile behind it ("62,48>74:16,31"), then the tile (`visit` takes it like that); yes: the
-/// thing's own question is answered with yes. Then "left ID what: why".
+/// room and the tile behind it ("62,48>74:16,31", with "?" before ">" when it takes a talk), then the tile
+/// (`visit` takes it like that); yes: the thing's own question is answered with yes. Then "left ID what: why".
 fn text(rooms: &Rooms, start: Spot, world: &World, order: &Order, db: &Db) -> String {
-    let (stops, mut left) = stops(rooms, world, order, db);
-    let (plan, reached) = plan(&open(rooms, world), &stops, start);
+    let (mut stops, mut left) = stops(rooms, world, order, db);
+    // `play` leaves talks to the player.
+    let open = open(rooms, world, !order.goal);
+    if !order.goal {
+        let mut openers = openers(rooms, world, &open, &stops, start);
+        openers.retain(|o| !order.skip.contains(&o.id) && !stops.iter().any(|s| (s.room, s.at) == (o.room, o.at)));
+        stops.extend(openers);
+    }
+    let (plan, reached) = plan(&open, &stops, start);
     let place = |room: i32, (x, y): (i32, i32)| if room == start.0 { format!("{x},{y}") } else { format!("{x},{y} in {}x{}", rooms[&room].w, rooms[&room].h) };
     let mut out = String::new();
     for p in &plan {
         let s = &stops[p.stop];
-        let legs: String = p.legs.iter().map(|((x, y), (room, to))| format!("{x},{y}>{room}:{},{} ", to.0, to.1)).collect();
+        let legs: String = p.legs.iter().map(|((x, y), (room, to), talk)| format!("{x},{y}{}>{room}:{},{} ", if *talk { "?" } else { "" }, to.0, to.1)).collect();
         let _ = writeln!(out, "stop {} {} {} {legs}{},{} | {} at {}", s.id, if s.yes { "yes" } else { "no" }, p.frames / 60, s.at.0, s.at.1, s.what, place(s.room, s.at));
     }
-    let missed = stops.iter().enumerate().filter(|(i, _)| !plan.iter().any(|p| p.stop == *i));
+    let missed = stops.iter().enumerate().filter(|(i, s)| !s.id.starts_with('o') && !plan.iter().any(|p| p.stop == *i));
     left.extend(missed.map(|(_, s)| Left { id: s.id.clone(), what: s.what.clone(), room: s.room, at: s.at, why: "no way there now".into() }));
     // A room can have a copy for a scene of the story, with the same chests.
     left.sort_by_key(|l| !reached.contains(&l.room));
@@ -644,7 +724,7 @@ fn text(rooms: &Rooms, start: Spot, world: &World, order: &Order, db: &Db) -> St
 
 /// `tour [keys] [goal] [ID ..]`: the plan for the open place, without the things of these ids.
 pub fn tour(words: &str) -> String {
-    let Some(at) = map::read(false) else { return "!no map\n".into() };
+    let Some(at) = map::read(false) else { return "!no map to walk on is open\n".into() }; // a page opens over it
     let words: HashSet<String> = words.split_whitespace().map(String::from).collect();
     let order = Order { keys: words.contains("keys"), goal: words.contains("goal"), skip: words };
     let db = Db::new(host::package_dir());
@@ -899,7 +979,7 @@ mod tests {
         let plan = |harvest: &[i32]| text(&rooms, (1, (1, 0)), &World { harvest: harvest.iter().copied().collect(), ..World::default() }, &Order { goal: true, ..Order::default() }, &Db::new(g.to_string()));
         assert_eq!(plan(&[8]), "stop h8 no 2 4,0 | harvest at 4,0\nstop g1:0,1 no 5 0,1 | goal at 0,1\n", "the goal comes last");
         assert_eq!(plan(&[]), "stop g1:0,1 no 2 0,1 | goal at 0,1\n", "the server put nothing there");
-        assert_eq!(open(&rooms, &World::default())[&1].map.frames((1, 0)).to((3, 0)), Some(20), "two slanted steps");
+        assert_eq!(open(&rooms, &World::default(), true)[&1].map.frames((1, 0)).to((3, 0)), Some(20), "two slanted steps");
     }
 
     #[test]
@@ -914,6 +994,50 @@ mod tests {
         let plan = |script: Vec<u8>| planned(&line(script), (1, (0, 0)), &World::default(), &Order::default(), &Db::new(g.to_string()));
         assert_eq!(plan(walk), ["stop c1 no 2 4,0 | chest at 4,0"]);
         assert_eq!(plan(goto), ["left c1 chest at 4,0: no way there now"]);
+    }
+
+    #[test]
+    fn a_talk_opens_the_way_when_nothing_else_does() {
+        let (say, goto) = (numbers(cmd::SAY, &[5]), numbers(cmd::GOTO, &[2, 0, 0]));
+        let turn = |on: u8| command(cmd::SWITCH, &[&77i32.to_be_bytes()[..], &[on]].concat());
+        let person = |script: &[&[u8]]| (0, (1, 0), true, 7, vec![], script.concat());
+        let g = game("tour-talk");
+        let plan = |first: Vec<Thing>, order: &Order| {
+            let script = place(&[(1, &["......"], first), (2, &["..."], vec![chest((2, 0), 9)])]);
+            planned(&script, (1, (0, 0)), &World::default(), order, &Db::new(g.to_string()))
+        };
+        let shut = "left c9 chest at 2,0 in 3x1: no way there now";
+        assert_eq!(plan(vec![person(&[&say, &goto])], &Order::default()), ["stop c9 no 11 1,0?>2:0,0 2,0 | chest at 2,0 in 3x1"]);
+        assert_eq!(plan(vec![person(&[&say, &goto])], &Order { goal: true, ..Order::default() }), [shut], "`play` asks");
+        assert_eq!(plan(vec![person(&[&say, &numbers(cmd::IF_SWITCH, &[5, 0]), &goto])], &Order::default()), [shut]);
+        // A door that shows when a switch is on.
+        let gate = (15, (0, 0), false, 1, vec![(77, true)], goto.clone());
+        let opener = "stop o1:1,0 yes 2 1,0 | talk that opens the way to a thing out of reach (chest) at 1,0";
+        assert_eq!(plan(vec![person(&[&say, &turn(1)]), gate.clone()], &Order::default()), [opener, shut]);
+        assert_eq!(plan(vec![person(&[&say, &turn(0)]), gate.clone()], &Order::default()), [shut], "it does not help");
+        for (c, why) in [(cmd::IF_ITEM, "it costs a key"), (cmd::QUEST_START, "a quest"), (cmd::QUEST_END, "it gives something away"), (cmd::FIGHT, "a fight of the story")] {
+            // The quest itself is on the plan.
+            let ways = |things| plan(things, &Order::default()).into_iter().filter(|l| !l.contains("| quest")).collect::<Vec<_>>();
+            let more = numbers(c, &[1, 101]);
+            assert_eq!(ways(vec![person(&[&say, &more, &turn(1)]), gate.clone()]), [shut], "{why}");
+            assert_eq!(ways(vec![person(&[&say, &more, &goto])]), [shut], "{why}");
+        }
+        let copy = place(&[(1, &["......"; 2], vec![person(&[&say, &turn(1)]), gate.clone(), chest((3, 0), 9)]), (2, &["..."], vec![chest((2, 0), 9)])]);
+        let copy = planned(&copy, (1, (0, 0)), &World::default(), &Order::default(), &Db::new(g.to_string()));
+        assert_eq!(copy, ["stop c9 no 2 3,0 | chest at 3,0"], "the same chest is here too");
+        let choice = |n: u8| command(cmd::CHOICE, &[&[n][..], &[0; 14]].concat());
+        let other = numbers(cmd::GOTO, &[1, 5, 0]);
+        assert_eq!(plan(vec![person(&[&choice(2), &turn(1)]), gate.clone()], &Order::default()), [opener, shut]);
+        assert_eq!(plan(vec![person(&[&choice(2), &goto])], &Order::default()), ["stop c9 no 11 1,0?>2:0,0 2,0 | chest at 2,0 in 3x1"]);
+        for script in [vec![&choice(3)[..], &goto], vec![&choice(3), &turn(1)], vec![&choice(2), &goto, &other]] {
+            assert_eq!(plan(vec![person(&script), gate.clone()], &Order::default()), [shut], "a choice that is not yes or no");
+        }
+        // The same person in a corner without a way.
+        let alone = (0, (5, 0), true, 7, vec![], [&say[..], &turn(1)].concat());
+        let wall = (0, (3, 0), true, 9, vec![], vec![]);
+        assert_eq!(plan(vec![alone, wall, person(&[&say, &turn(1)]), gate.clone()], &Order::default()), [opener, shut], "who can be reached counts");
+        let skip = Order { skip: ["o1:1,0".to_string()].into(), ..Order::default() };
+        assert_eq!(plan(vec![person(&[&say, &turn(1)]), gate], &skip), [shut]);
     }
 
     #[test]
@@ -940,6 +1064,10 @@ mod tests {
         let script = place(&[(1, &["..", ".."], vec![chest((0, 0), 1)])]);
         assert!(rooms(&script).is_some());
         assert!((0..script.len()).all(|n| rooms(&script[..n]).is_none()));
+        let two = place(&[(1, &["..", ".."], vec![]), (2, &["..", ".."], vec![])]);
+        let first = (0..two.len()).filter(|n| rooms(&two[..*n]).is_some()).collect::<Vec<_>>();
+        assert_eq!(first.len(), 1, "only a file that ends after a whole room counts, as that of Grandport");
+        assert_eq!(rooms(&two[..first[0]]).unwrap().keys().collect::<Vec<_>>(), [&1]);
     }
 
     #[test]
@@ -956,7 +1084,7 @@ mod tests {
         let numbers = |s: &str| s.split_whitespace().map(|n| n.parse::<i32>().unwrap()).collect::<Vec<_>>();
         let script = std::fs::read(var("MAP")).unwrap();
         let time = std::time::Instant::now();
-        let mut rooms = rooms(&script).expect("a map script");
+        let mut rooms = rooms(&script).unwrap_or_else(|| panic!("{}: no map script", var("MAP")));
         for file in var("ADDED").split_whitespace() {
             add(&std::fs::read(file).unwrap(), &mut rooms).expect(file);
         }

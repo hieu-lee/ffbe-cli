@@ -395,8 +395,12 @@ that something waits.
 ## 8. Explorations and towns
 
 **`ffbe tour`** first: it takes all chests and harvest points and begins or ends the quests of the place, on the shortest way.
-`tour keys` also opens locked chests while the keys last. Read its `left:` lines: they say what a quest still wants. In an
-exploration it leaves the goal to you (`go goal`) or to `play`, which takes the rest but begins and ends no quests. The rest of this section is for what it leaves.
+`tour keys` also opens locked chests while the keys last. Read its `left:` lines: they say what a quest still wants.
+It also talks to people who only open a way, but not when that starts a fight, costs a thing or belongs to a quest: a
+boss that waits for such a talk is yours. The talk of a quest that it begins or ends can lead to a fight, so come with a
+party that is ready.
+In an exploration it leaves the goal to you (`go goal`) or to `play`, which takes the rest but begins
+and ends no quests and takes no way that a talk opens. The rest of this section is for what it leaves.
 
 The last line of a map screen lists the places with their tiles. `ffbe go chest`, `go harvest`,
 `go 25,13`; `ffbe map 20` draws the surroundings when a way is unclear.

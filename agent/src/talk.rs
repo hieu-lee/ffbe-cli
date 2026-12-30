@@ -93,7 +93,7 @@ impl Talk {
         if !text.is_empty() {
             self.note(&text);
         }
-        let (yes, no) = (at(&["yes", "continue", "ok"]), at(&["no", "leave", "cancel"]));
+        let (yes, no) = (at(&["yes", "continue", "ok", "open"]), at(&["no", "leave", "cancel", "don't open"]));
         if let (Some(yes), Some(no)) = (yes, no) {
             let all = if text.is_empty() { rows.iter().map(|r| r.1.as_str()).collect::<Vec<_>>().join(" ") } else { text };
             // Its answer depends on its words, which may still come.
@@ -123,6 +123,12 @@ impl Talk {
         let map = screen.starts_with("MapScene ");
         // A page over the map that only tells something, like a recipe that was won.
         if let Some(p) = at(&["ok"]).filter(|_| (map || self.answer != Answer::Ask) && at(&["return"]).is_none()) {
+            if !map {
+                let words: Vec<&str> = rows.iter().map(|r| r.1.as_str()).filter(|l| *l != "ok" && !l.starts_with(['?', '[', '~', '»'])).take(4).collect();
+                if !words.is_empty() {
+                    self.note(&format!("got: {}", words.join(", ")));
+                }
+            }
             return self.tap("ok".into(), p, now, 500);
         }
         if let Some(p) = at(&["skip"]) {
@@ -186,12 +192,22 @@ fn reply(said: &[String], end: End) -> String {
 
 type Tile = (i32, i32);
 
-/// "62,48>74:16,31": a door and the room and tile behind it, or "12,8": a tile.
-fn leg(s: &str) -> Option<(Tile, Option<(i32, Tile)>)> {
+/// "62,48>74:16,31": a door and the room and tile behind it, or "12,8": a tile. "62,48?>74:16,31" is somebody
+/// who brings the player there after a talk.
+#[derive(Debug, PartialEq)]
+struct Leg { tile: Tile, door: Option<(i32, Tile)>, talk: bool }
+
+fn leg(s: &str) -> Option<Leg> {
     let tile = |s: &str| s.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
-    let Some((door, to)) = s.split_once('>') else { return Some((tile(s)?, None)) };
+    let Some((from, to)) = s.split_once('>') else { return Some(Leg { tile: tile(s)?, door: None, talk: false }) };
     let (room, to) = to.split_once(':')?;
-    Some((tile(door)?, Some((room.parse().ok()?, tile(to)?))))
+    let person = from.strip_suffix('?');
+    Some(Leg { tile: tile(person.unwrap_or(from))?, door: Some((room.parse().ok()?, tile(to)?)), talk: person.is_some() })
+}
+
+/// Whether a line is what a page said, not a talk.
+fn of_page(line: &str) -> bool {
+    ["got: ", "reward: ", "quest: "].iter().any(|w| line.starts_with(w))
 }
 
 fn near(a: Tile, b: Tile) -> bool {
@@ -200,7 +216,9 @@ fn near(a: Tile, b: Tile) -> bool {
 
 /// `visit yes|no|ask yes|no|ask WAY`: go through the doors of a way to its end, and read what comes: the
 /// first word is the answer to questions on the way, the second one to those of the thing at its end. Gives
-/// the lines that were said, each after "> "; "!asks" before them when a question is left open.
+/// the lines that were said, each after "> "; "!asks" before them when a question is left open. A page can open
+/// late: what is said before the first step, or by a page on the way, comes after ">> ", as it belongs to the
+/// thing before.
 pub fn visit(finger: &mut Option<host::Finger>, words: &str) -> String {
     let mut words = words.split_whitespace();
     let mut answer = || match words.next() {
@@ -210,16 +228,19 @@ pub fn visit(finger: &mut Option<host::Finger>, words: &str) -> String {
     };
     let (passing, there) = (answer(), answer());
     let Some(way) = words.map(leg).collect::<Option<Vec<_>>>() else { return "!bad way\n".into() };
-    let mut said = Vec::new();
+    let (mut said, mut before, mut first) = (Vec::new(), Vec::new(), true);
     let mut end = End::Over;
     let mut arrived = None;
     let room = || map::read(false).map(|m| m.id.1);
-    'way: for (tile, door) in way {
+    'way: for Leg { tile, door, talk } in way {
         let Some(from) = room() else { break };
         // A scene on the way, or a story behind a door, breaks off a walk.
         for _ in 0..4 {
             let (lines, e) = read(finger, passing, 0);
-            said.extend(lines);
+            let (late, on_the_way) = lines.into_iter().partition::<Vec<_>, _>(|l| first || of_page(l));
+            before.extend(late);
+            said.extend(on_the_way);
+            first = false;
             end = e;
             if end == End::Asks || !on_map() {
                 break 'way;
@@ -238,13 +259,30 @@ pub fn visit(finger: &mut Option<host::Finger>, words: &str) -> String {
                 said.push(failed.lines().next().unwrap_or_default()[1..].into());
                 break 'way;
             }
+            // Not to a scene that broke off the walk.
+            let there_now = || map::read(false).is_some_and(|m| near(m.player, tile));
+            let talked = talk && there_now();
+            if talked {
+                let (mut lines, mut e) = read(finger, Answer::Yes, 1000);
+                if lines.is_empty() && e == End::Over && room() == Some(from) && tap_here(finger, tile) {
+                    (lines, e) = read(finger, Answer::Yes, 1000);
+                }
+                said.extend(lines);
+                end = e;
+                if end == End::Asks {
+                    break 'way;
+                }
+            }
             let through = match door {
                 Some(to) => through(finger, tile, from, to),
-                None => map::read(false).is_some_and(|m| near(m.player, tile)),
+                None => there_now(),
             };
             if through {
                 arrived = door.is_none().then_some(tile);
                 continue 'way;
+            }
+            if talked {
+                break; // the same talk again would not help
             }
         }
         break; // the next one is behind it
@@ -261,7 +299,11 @@ pub fn visit(finger: &mut Option<host::Finger>, words: &str) -> String {
         said.extend(lines);
         end = e;
     }
-    reply(&said, end)
+    let before: String = before.iter().map(|l| format!(">> {}\n", l.replace(['\n', '\r'], " "))).collect();
+    match reply(&said, end) {
+        r if r.starts_with('!') => r.replacen('\n', &format!("\n{before}"), 1),
+        r => before + &r,
+    }
 }
 
 /// Tap the tile on which the player stands; false when they are elsewhere or it does not show.
@@ -363,6 +405,8 @@ mod tests {
         assert_eq!(ask(Answer::Yes, "Pay 100 Lapis?"), (Some(700.0), Next::Over));
         assert_eq!(ask(Answer::Yes, "Return to area map?"), (Some(700.0), Next::Over));
         assert_eq!(ask(Answer::No, "Will you help him?"), (Some(700.0), Next::Over));
+        let chest = "1 450 9 »Use one magic key?\n2 200 9 Open\n3 700 9 Don't open";
+        assert_eq!([Answer::Yes, Answer::No].map(|a| run(a, &[(chest, 9), ("", 0)]).0), [[(0, 200.0)], [(0, 700.0)]]);
         assert_eq!(ask(Answer::Ask, "Will you help him?"), (None, Next::Asks));
         assert_eq!(ask(Answer::Ask, "Skip this scene?"), (Some(200.0), Next::Over));
         assert_eq!(ask(Answer::Ask, "Use 10 Lapis to skip the wait?"), (None, Next::Asks));
@@ -386,6 +430,16 @@ mod tests {
         assert_eq!(talk.next(&format!("{page}~ok\n"), false, false, (1, 1)), Next::Wait);
         assert_eq!(talk.next(&format!("{page}ok\n"), false, false, (2, 1)), Next::Tap(450.0, 1400.0));
         assert_eq!(talk.said, ["reward: Hammer Time, Mythril Dagger"]);
+        assert!(of_page(&talk.said[0]));
+    }
+
+    #[test]
+    fn what_a_chest_gives_is_told_from_its_page() {
+        let mut talk = Talk::new(Answer::No, 0);
+        let page = "EquipItemDetailScene 900 1600\n0 450 90 Murasame\n1 450 300 [equip_1]\n2 450 500 ATK 61\n3 450 1400 ok\n";
+        assert_eq!(talk.next(page, false, false, (1, 1)), Next::Tap(450.0, 1400.0));
+        assert_eq!(talk.said, ["got: Murasame, ATK 61"]);
+        assert!(talk.said.iter().all(|l| of_page(l)) && !of_page("I got: nothing"));
     }
 
     #[test]
@@ -399,6 +453,8 @@ mod tests {
 
     #[test]
     fn a_way_is_doors_and_a_tile() {
-        assert_eq!([leg("62,48>74:16,31"), leg("12,8"), leg("12"), leg("1,2>74")], [Some(((62, 48), Some((74, (16, 31))))), Some(((12, 8), None)), None, None]);
+        let door = |talk| Some(Leg { tile: (62, 48), door: Some((74, (16, 31))), talk });
+        assert_eq!([leg("62,48>74:16,31"), leg("62,48?>74:16,31"), leg("12"), leg("1,2>74")], [door(false), door(true), None, None]);
+        assert_eq!(leg("12,8"), Some(Leg { tile: (12, 8), door: None, talk: false }));
     }
 }
