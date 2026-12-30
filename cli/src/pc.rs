@@ -34,7 +34,7 @@ impl Pc {
         if self.program == "ReVision.exe" { "ffbe agent of ReVision" } else { "ffbe agent" }
     }
 
-    /// Write the agent, unless it is there, in place of older ones.
+    /// Write the agent, unless it is there, in place of older ones. Several lookups can do this at the same time.
     fn install(&self) -> std::io::Result<()> {
         let program = self.program();
         if program.exists() {
@@ -42,13 +42,19 @@ impl Pc {
         }
         let folder = program.parent().unwrap_or(&self.dir);
         std::fs::create_dir_all(folder)?;
-        for old in std::fs::read_dir(folder)?.flatten() {
-            let _ = std::fs::remove_file(old.path()); // one that runs stays for the next time
+        for old in std::fs::read_dir(folder)?.flatten().map(|f| f.path()) {
+            if old != program && old.extension().is_some_and(|e| e == "exe") {
+                let _ = std::fs::remove_file(old); // one that runs stays for the next time
+            }
         }
-        let new = folder.join("agent.new");
+        let new = folder.join(format!("agent{}.new", std::process::id()));
         std::fs::write(&new, AGENT)?;
         std::fs::set_permissions(&new, Permissions::from_mode(0o755))?; // counts where WSL keeps Linux modes on Windows drives
-        std::fs::rename(&new, &program)
+        std::fs::rename(&new, &program).or_else(|e| {
+            let _ = std::fs::remove_file(&new);
+            // Windows does not replace a program that another call has written and started by now.
+            if program.exists() { Ok(()) } else { Err(e) }
+        })
     }
 
     /// Start the agent, and with it the game unless it runs.
@@ -67,15 +73,19 @@ impl Pc {
         Ok(())
     }
 
+    fn write_agent(&self) {
+        if AGENT.is_empty() {
+            die("built without the agent for the PC: see Build in README.md");
+        }
+        self.install().unwrap_or_else(|e| die(&format!("the agent cannot be written to {}: {e}", self.dir.display())));
+    }
+
     /// Make sure that the agent of this version answers; it starts the game unless that runs.
     fn attach(&self) {
         if self.agent("v").trim() == AGENT_VER {
             return;
         }
-        if AGENT.is_empty() {
-            die("built without the agent for the PC: see Build in README.md");
-        }
-        self.install().unwrap_or_else(|e| die(&format!("the agent cannot be written to {}: {e}", self.dir.display())));
+        self.write_agent();
         // One of another version leaves its port to this one.
         if !self.agent("v").is_empty() {
             self.agent("q");
@@ -158,6 +168,22 @@ impl Host for Pc {
         }
         reply
     }
+    /// By the agent when it runs, which has the tables open, else by a program of its own.
+    fn lookup(&self, request: &str) -> String {
+        if let Some(r) = self.agent(&format!("v;{request}")).strip_prefix(AGENT_VER) {
+            return r.into();
+        }
+        self.write_agent();
+        match run(Command::new(self.program()).arg("lookup").current_dir(&self.dir), request) {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+            Ok(o) => format!("!the lookup failed ({}): {}\n", o.status, String::from_utf8_lossy(&o.stderr).trim()),
+            Err(e) => format!("!the lookup failed: {}: {e}\n", self.program().display()),
+        }
+    }
+    fn other(&self) -> Option<Box<dyn Host>> {
+        let dir = PathBuf::from(var("FFBE_OFFLINE", &exvius()));
+        (self.program == "ReVision.exe" && game(&dir) == Some("Exvius.exe")).then(|| Box::new(Pc::new(&dir)) as Box<dyn Host>)
+    }
     fn connect(&self) {
         self.attach();
         if !self.fine(SLEEPS) {
@@ -207,6 +233,22 @@ mod tests {
     #[test]
     fn a_folder_loses_its_last_slash() {
         assert_eq!(Pc::new(Path::new("/mnt/c/Games/Exvius/")).dir.to_str(), Some("/mnt/c/Games/Exvius"));
+    }
+
+    #[test]
+    fn a_new_agent_replaces_old_ones_but_not_what_another_call_writes() {
+        let dir = std::env::current_exe().unwrap().with_file_name("ffbe-test-install");
+        let folder = dir.join("ffbe-cli");
+        std::fs::create_dir_all(&folder).unwrap();
+        for f in ["agent-old.exe", "agent1.new", "task.xml"] {
+            std::fs::write(folder.join(f), "").unwrap();
+        }
+        let pc = Pc::new(&dir);
+        pc.install().unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|f| f.path()).collect();
+        left.sort();
+        assert_eq!(left, [pc.program(), folder.join("agent1.new"), folder.join("task.xml")]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

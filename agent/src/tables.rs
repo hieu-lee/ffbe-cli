@@ -141,8 +141,9 @@ pub fn prepare(data: &Path) {
             s.spawn(move || {
                 for (from, to, key, made) in todo.iter().skip(part).step_by(4) {
                     if let Some(text) = std::fs::read(from).ok().and_then(|b| plain(&b, key)) {
-                        // Under another name first: a file that is only half there would count as done.
-                        let new = to.with_extension("new");
+                        // Under another name first: a file that is only half there would count as done. Several lookups can do
+                        // this at the same time.
+                        let new = to.with_extension(format!("new{}", std::process::id()));
                         let write = || {
                             let mut f = std::fs::File::create(&new)?;
                             f.write_all(text.as_bytes())?;

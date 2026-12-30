@@ -88,6 +88,8 @@ T = id from the last printed screen | x,y | label text (case-insensitive; exact,
     in a list type whole words: a part of a word is slow, it searches the whole list first
 -c  show item centers (x y); the screen counts as 900 wide at any size,
     or 1800 in the wide picture of the PC version
+Lookups (i own st opt chain) never start the game; only in the emulator they need it. They and looks (s map hits raw, tour plan)
+may run beside a call that plays; of two that touch the game the second one waits up to 20 s.
 Output: scene, then 'id label' top-to-bottom; '~' disabled, '»' dialog, '?x,y' unlabeled
 button, [name] picture/sprite, LBn% limit gauge, +word panel state, (on)/(off) a mark to tap.";
 
@@ -192,6 +194,12 @@ trait Host {
     fn wake(&self) -> bool;
     /// Whether the system says that the game does not respond.
     fn hung(&self) -> bool;
+    /// Answer what needs only the tables of the game (`i`, `chain` ..). It never starts the game.
+    fn lookup(&self, request: &str) -> String;
+    /// Another game whose tables tell what this one keeps on its server.
+    fn other(&self) -> Option<Box<dyn Host>> {
+        None
+    }
     /// Copy a data file of the game out, given by its path on a phone. Its size or the error.
     fn pull(&self, from: &str, to: &str) -> Result<String, String>;
 
@@ -204,10 +212,17 @@ trait Host {
         !self.agent("d").starts_with('!') && !self.frozen(ms)
     }
     /// Make sure the current agent is loaded in the game; idempotent. Returns the live
-    /// screen when the check could fetch it in the same round trip.
-    fn ensure_agent(&self) -> Option<String> {
-        if let Some(screen) = self.agent("v;d").strip_prefix(AGENT_VER) {
-            return Some(screen.to_string());
+    /// screen when the check could fetch it in the same round trip. `alone` runs before
+    /// the agent is started or replaced, which ends what another call does.
+    fn ensure_agent(&self, alone: &dyn Fn()) -> Option<String> {
+        for held in [false, true] {
+            if let Some(screen) = self.agent("v;d").strip_prefix(AGENT_VER) {
+                return Some(screen.to_string());
+            }
+            // The call that held the game may have started it meanwhile.
+            if !held {
+                alone();
+            }
         }
         self.connect();
         None
@@ -233,9 +248,14 @@ trait Host {
     }
 }
 
+/// Where the Windows version of Exvius Offline is expected.
+fn exvius() -> String {
+    format!("/mnt/c/Users/{}/Exvius", var("USER", ""))
+}
+
 /// The Windows port when it is there, else the emulator.
 fn host() -> Box<dyn Host> {
-    let dir = PathBuf::from(var("FFBE_PC", &format!("/mnt/c/Users/{}/Exvius", var("USER", ""))));
+    let dir = PathBuf::from(var("FFBE_PC", &exvius()));
     if pc::game(&dir).is_some() { Box::new(pc::Pc::new(&dir)) } else { Box::new(phone::Phone::new()) }
 }
 
@@ -399,10 +419,9 @@ fn unit_menu(screen: &str) -> bool {
     screen.starts_with("BattleAbilityMenu") || screen.starts_with("BattleItemMenu")
 }
 
-/// What can be chosen in the menu of a unit: over it stand the enemy, the unit and its MP.
-fn choices(items: Items) -> Items {
-    let from = items.iter().position(|i| i.3.starts_with("mp ")).map_or(0, |i| i + 1);
-    items.into_iter().skip(from).collect()
+/// Where the choices begin in the menu of a unit: over them stand the enemy, the unit and its MP.
+fn choices(items: &Items) -> Option<usize> {
+    items.iter().position(|i| i.3.starts_with("mp ")).map(|i| i + 1)
 }
 
 /// Whether the result of a fight on a map shows; the map comes back after a tap.
@@ -551,6 +570,7 @@ impl Session {
         };
         self.keep(screen);
         if err == "frozen" {
+            hold(); // also when the call only looks
             if !self.dev.wake() {
                 die(HANGS);
             }
@@ -614,7 +634,10 @@ impl Session {
         }
         self.refresh();
         // The menu of the last unit may still be closing: this is for the field below it.
-        let listed = |items: Items| find_label(&choices(items), t, false).is_some();
+        let listed = |mut items: Items| {
+            items.drain(..choices(&items).unwrap_or(0));
+            find_label(&items, t, false).is_some()
+        };
         if unit_menu(&self.screen) && self.ran && !listed(parse_screen(&self.screen)) && !listed(self.all_rows()) {
             self.leave_menu();
         }
@@ -859,6 +882,81 @@ impl Session {
     }
 }
 
+/// What a call of the CLI needs of the game.
+#[derive(Debug, PartialEq)]
+enum Use {
+    /// Its tables: that never waits, and works without the game.
+    Data,
+    /// A look at it, which goes beside anything else.
+    Look,
+    /// It is touched: by one call at a time.
+    Act,
+}
+
+fn use_of(args: &[String]) -> Use {
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["i" | "own" | "st" | "opt" | "chain", ..] => Use::Data,
+        [] | ["s"] | ["hits" | "map" | "raw", ..] | ["tour", "plan"] | ["tour", "plan", "keys"] | ["tour", "keys", "plan"] => Use::Look,
+        _ => Use::Act,
+    }
+}
+
+/// The live screen, after the game and its agent are started where the call needs them: a lookup does not.
+fn connected(dev: &dyn Host, needs: Use, hold: &dyn Fn()) -> Option<String> {
+    if needs == Use::Data { None } else { dev.ensure_agent(hold) }
+}
+
+/// Answer a lookup. FFBE ReVision keeps what monsters have and do on its server: the tables of Exvius Offline
+/// tell it, where they have the same monster.
+fn look_up(dev: &dyn Host, cmd: &str, q: &str) -> String {
+    let request = format!("{cmd} {q}");
+    let own = dev.lookup(&request);
+    let Some(other) = dev.other().filter(|_| cmd == "i") else { return own };
+    // Its id and name, when the answer is one: "109001000 monster Hornet".
+    fn monster(r: &str) -> Option<(&str, &str)> {
+        r.lines().next()?.split_once(" monster ").filter(|r| !r.0.contains(' '))
+    }
+    // With a filter that only the server knows, the name alone tells which monster it is.
+    let plain = q.rsplit_once(" /").filter(|q| about_monsters(q.1)).map(|q| dev.lookup(&format!("i {}", q.0)));
+    let Some(wanted) = monster(plain.as_ref().unwrap_or(&own)) else { return own };
+    let r = other.lookup(&request);
+    // For a name that it does not have it tells of one that is only like it.
+    if monster(&r).is_some_and(|m| m.0 == wanted.0 || m.1 == wanted.1) {
+        format!("from Exvius Offline, FFBE ReVision may differ:\n{r}")
+    } else {
+        own
+    }
+}
+
+/// Does this filter of `i` ask for what a monster does, drops, or has: "ai", "drop", "hp130"?
+fn about_monsters(filter: &str) -> bool {
+    let filter = filter.trim().to_lowercase();
+    filter == "ai" || filter.starts_with("drop") || filter.strip_prefix("hp").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Wait until no other call touches the game; the file is locked as long as it is open. The error tells which
+/// call holds it.
+fn alone(what: &str, patience: Duration) -> Result<std::fs::File, String> {
+    let path = cached("acts");
+    let mut file = std::fs::File::options().create(true).read(true).write(true).truncate(false).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let start = std::time::Instant::now();
+    while file.try_lock().is_err() {
+        if start.elapsed() > patience {
+            let since = file.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(0, |t| t.as_secs());
+            return Err(format!("nothing was done: `ffbe {}` has held the game for {since} s", std::fs::read_to_string(&path).unwrap_or_default().trim()));
+        }
+        wait_ms(20);
+    }
+    let _ = file.set_len(0).and_then(|()| file.write_all(what.as_bytes()));
+    Ok(file)
+}
+
+/// Hold the game until this run ends.
+fn hold() {
+    static HELD: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+    HELD.get_or_init(|| alone(&std::env::args().skip(1).collect::<Vec<_>>().join(" "), Duration::from_secs(20)).unwrap_or_else(|e| die(&e)));
+}
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let coords = args.first().is_some_and(|a| a == "-c");
@@ -870,25 +968,30 @@ fn main() {
         println!("{HELP}");
         return;
     }
+    // Before another call that is waited for changes it: ids are those that the caller saw.
+    let last = std::fs::read_to_string(cached("screen")).unwrap_or_default();
+    let needs = use_of(&args);
+    if needs == Use::Act {
+        hold();
+    }
     let dev = host();
-    if args.first().is_some_and(|a| a == "start") {
-        args.remove(0);
+    let start = args.first().is_some_and(|a| a == "start");
+    if start {
         dev.start();
     }
-    let fresh = dev.ensure_agent();
-    let last = std::fs::read_to_string(cached("screen")).unwrap_or_default();
+    let fresh = connected(&*dev, needs, &hold);
     let mut s = Session { dev, printed: parse_screen(&last), screen: last, live: false, queue: Vec::new(), coords, ran: false, waiting: None };
     if let Some(live) = fresh {
         s.accept(live);
     }
-    let mut a = args.iter().map(String::as_str).peekable();
+    let mut a = args.iter().skip(usize::from(start)).map(String::as_str).peekable();
     while let Some(cmd) = a.next() {
         match cmd {
             "s" => {}
             "start" => {
                 s.flush();
                 s.dev.start();
-                s.dev.ensure_agent();
+                s.dev.ensure_agent(&hold);
                 (s.live, s.ran) = (false, true);
                 s.refresh();
             }
@@ -969,7 +1072,7 @@ fn main() {
                     die(&format!("{cmd}: missing name"));
                 }
                 s.settle_pending();
-                let r = s.dev.agent(&format!("{cmd} {q}"));
+                let r = look_up(&*s.dev, cmd, &q);
                 if r.is_empty() {
                     die("no reply from agent");
                 }
@@ -1260,6 +1363,49 @@ mod tests {
         // On the field nothing is cut off, so the list is not asked for.
         let (mut s, asked) = fake::script(battle, &[]);
         assert_eq!((s.button("Rain"), asked.borrow().len()), ((200.0, 1200.0), 0));
+    }
+
+    #[test]
+    fn an_agent_that_another_call_has_just_started_is_not_started_again() {
+        let held = std::cell::Cell::new(false);
+        let (s, asked) = fake::script("", &["", concat!(env!("FFBE_AGENT_VER"), "MapScene 900 1600\n")]);
+        assert_eq!(s.dev.ensure_agent(&|| held.set(true)).as_deref(), Some("MapScene 900 1600\n"));
+        assert_eq!((held.get(), asked.borrow().len()), (true, 2));
+    }
+
+    #[test]
+    fn a_lookup_does_not_connect_and_asks_the_other_game_about_monsters() {
+        assert_eq!(["ai", "AI", "drop", "hp130", "hp", "fire", "new", "banner"].map(about_monsters), [true, true, true, true, false, false, false, false]);
+        let (s, asked) = fake::script("", &["1 unit Rain\n"]);
+        assert_eq!(connected(&*s.dev, Use::Data, &|| panic!("it waits")), None);
+        assert_eq!(look_up(&*s.dev, "i", "rain"), "1 unit Rain\n");
+        assert_eq!(*asked.borrow(), ["lookup: i rain"], "it is the only request");
+        // For a query, with what ReVision tells of the name, and what Exvius Offline tells.
+        let both = |q: &str, own: &'static str, other: &'static str| {
+            let own = move |r: &str| if r.contains(" /") { "!on its server\n".into() } else { own.to_string() };
+            look_up(&*fake::beside(own, fake::game("", |_| other.into()).0.dev), "i", q)
+        };
+        let (hornet, full) = ("7 monster Hornet\n", "7 monster Hornet\nhp120\n");
+        let told = "from Exvius Offline, FFBE ReVision may differ:\n7 monster Hornet\nhp120\n";
+        assert_eq!(["monster hornet", "7", "7 monster", "hornet /ai", "hornet /drop"].map(|q| both(q, hornet, full)), [told; 5]);
+        for other in ["!no match\n", "", "8 monster Horn\n"] {
+            assert_eq!(["hornet", "hornet /ai"].map(|q| both(q, hornet, other)), [hornet, "!on its server\n"], "Exvius Offline does not have it");
+        }
+        assert_eq!(["hornet /new", "hornet /ai"].map(|q| both(q, if q.ends_with("new") { hornet } else { "!no match\n" }, full)), ["!on its server\n"; 2]);
+        assert_eq!(both("rain", "1 unit Rain\n", "1 unit Rain\nof Exvius\n"), "1 unit Rain\n");
+    }
+
+    #[test]
+    fn calls_that_touch_the_game_go_one_after_the_other() {
+        let of = |s: &str| use_of(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+        assert_eq!(["i rain", "chain a / b", "", "s", "hits", "tour plan", "tour keys plan"].map(of), [Use::Data, Use::Data, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look]);
+        assert_eq!(["t 4", "s t 4", "tour", "tour plan t 4", "play", "n"].map(of), [Use::Act, Use::Act, Use::Act, Use::Act, Use::Act, Use::Act]);
+        let _game = fake::script("", &[]); // its own folder for files
+        let first = alone("play all", Duration::ZERO).unwrap();
+        let error = alone("t 4", Duration::from_millis(50)).unwrap_err();
+        assert!(error.starts_with("nothing was done: `ffbe play all` has held the game for 0 s"), "{error}");
+        drop(first);
+        assert!(alone("t 4", Duration::ZERO).is_ok());
     }
 
     #[test]

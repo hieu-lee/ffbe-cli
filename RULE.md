@@ -14,7 +14,9 @@ file tells how to use them to play well. Read it once in full, then act.
    material, in `Convert`, or for EX awakening), summon tickets, trust and ability materials.
    Never sell or convert a unit of `NV`, `NV+`, or `7*` (see `own unit`) without an order.
 3. **Never edit the save or the game's files.** `own`, `st`, and `i` only read them.
-4. One program plays at a time. Do not run two `ffbe` commands in parallel.
+4. One command plays at a time: a second one that touches the game waits, or ends with an error. Lookups (`i`,
+   `own`, `st`, `opt`, `chain`) and looks (`s`, `map`, `hits`, `tour plan`) may run beside it, many at once.
+   Lookups never start the game.
 5. Believe the screen, not your memory of it. Every call prints the settled screen; act on that.
    If a result surprises you, run `ffbe` again before the next tap.
 6. When a command fails twice in the same way, stop repeating it. See section 11.

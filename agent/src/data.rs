@@ -519,15 +519,34 @@ pub fn find(b: &[u8], what: &[u8]) -> Option<usize> {
     }
 }
 
-/// The tables opened by one query.
+/// The tables opened by one query, or by all lookups of a thread (`kept`).
 pub struct Db {
     pub root: String,
     tables: RefCell<HashMap<(String, String), Box<Table>>>,
 }
 
+/// Counts how often the tables may have changed.
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Db {
     pub fn new(root: String) -> Db {
         Db { root, tables: RefCell::default() }
+    }
+
+    /// The tables of this folder with the indexes that lookups of this thread have made, until they change.
+    fn kept(root: &str) -> std::rc::Rc<Db> {
+        thread_local!(static KEPT: RefCell<Option<(u64, std::rc::Rc<Db>)>> = const { RefCell::new(None) });
+        let now = CHANGES.load(std::sync::atomic::Ordering::Relaxed);
+        KEPT.with_borrow_mut(|kept| match kept {
+            Some((then, db)) if *then == now && db.root == root => {
+                // A table that was missing may be there by now. Nobody reads the tables when this holds the only `Rc`.
+                if let Some(idle) = std::rc::Rc::get_mut(db) {
+                    idle.tables.get_mut().retain(|_, t| t.file.is_some());
+                }
+                db.clone()
+            }
+            _ => kept.insert((now, std::rc::Rc::new(Db::new(root.into())))).1.clone(),
+        })
     }
 
     fn table(&self, file: String, key: &str, prefix: &str) -> &Table {
@@ -1236,7 +1255,7 @@ fn search(db: &Db, q: &str, only: Option<&'static Kind>, owned: &dyn Fn(&str) ->
 /// keeps only the lines with that text, of a quest whole missions.
 pub fn info(q: &str) -> String {
     if crate::host::online() {
-        let named = |name: &str| search(&Db::new(package_dir()), name, None, &|_| false, fit).first().is_some_and(|m| m.rank.0 <= 1);
+        let named = |name: &str| search(&Db::kept(&package_dir()), name, None, &|_| false, fit).first().is_some_and(|m| m.rank.0 <= 1);
         if let Some(why) = offline_only(q, named) {
             return format!("!{why}\n");
         }
@@ -1290,7 +1309,7 @@ fn owned_units(root: &str) -> HashSet<String> {
 }
 
 fn info_in(root: &str, q: &str) -> String {
-    let db = Db::new(root.into());
+    let db = Db::kept(root);
     if db.texts("UNITS_NAME", "MST_UNIT_NAME_").file.is_none() {
         return format!("!no game tables under {root}\n");
     }
@@ -1465,7 +1484,7 @@ pub fn attack<T>(q: &str, decode: impl Fn(&str) -> Option<T>) -> Option<(String,
 }
 
 fn attack_in<T>(root: &str, q: &str, decode: impl Fn(&str) -> Option<T>) -> Option<(String, T)> {
-    let (db, roster) = (Db::new(root.into()), owned_units(root));
+    let (db, roster) = (Db::kept(root), owned_units(root));
     let (tags, q): (&[&str], &str) = q.strip_prefix("unit ").map_or((&["abi", "lb", "magic", "unit"], q), |q| (&["unit"], q));
     let mut found: Vec<Match> = tags.iter().flat_map(|tag| search(&db, q, kind(tag), &|id| roster.contains(id), fit)).collect();
     found.sort_by_key(|m| m.rank.0); // stable: the better match first, then the kinds in this order
@@ -1760,8 +1779,9 @@ fn icon_names(db: &Db) -> HashMap<String, String> {
     names
 }
 
-/// Free the name caches (when this agent is replaced).
+/// Free the name caches: the tables have changed, or this agent is replaced.
 pub fn clear() {
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     *ICONS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *NAMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *EVENT_NAMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1863,6 +1883,7 @@ pub mod tests {
             let p = std::path::Path::new(&self.0).join(file);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, s).unwrap();
+            super::CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
     impl std::ops::Deref for Game {
@@ -1907,6 +1928,32 @@ pub mod tests {
         write("state/campaign.json", r#"{"roster":[{"master_id":"100000202","level":6,"lb_level":1,"equipment":{"1":"302000100","2":"0"},"materia":["0"]}],
             "vision_cards":[],"inventory":{"items":[{"item_type":20,"item_id":202000100,"count":7},{"item_type":20,"item_id":20200010,"count":0}],"equipment":[]}}"#);
         Game(root.to_str().unwrap().into())
+    }
+
+    #[test]
+    fn lookups_share_their_tables_until_these_change() {
+        let g = game("kept");
+        // Other tests change their tables at the same time.
+        assert!((0..100).any(|_| std::rc::Rc::ptr_eq(&Db::kept(&g), &Db::kept(&g))));
+        let before = Db::kept(&g);
+        clear();
+        assert!(!std::rc::Rc::ptr_eq(&before, &Db::kept(&g)));
+        assert!(Db::kept(&g).texts("LATE", "").file.is_none());
+        std::fs::write(std::path::Path::new(&*g).join("data/static/text_decoded/F_TEXT_LATE.ndjson"), "").unwrap();
+        assert!(Db::kept(&g).texts("LATE", "").file.is_some());
+    }
+
+    #[test]
+    fn a_lookup_sees_tables_that_have_changed() {
+        let g = game("changed");
+        assert!(info_in(&g, "gear broadsword").contains("302000100"));
+        // As the game does it: not with the helper of these tests, which tells it by itself.
+        let names = r#"{"key":"MST_EQUIP_ITEM_NAME_302000100","v":["Claymore","Claymore"]}"#;
+        let table = std::path::Path::new(&*g).join("data/static/text_decoded/F_TEXT_ITEM_EQUIP_NAME.ndjson");
+        std::fs::write(table.with_extension("new"), names).unwrap();
+        std::fs::rename(table.with_extension("new"), table).unwrap();
+        clear();
+        assert!(info_in(&g, "gear claymore").contains("302000100"));
     }
 
     #[test]

@@ -102,12 +102,17 @@ T = id from the last printed screen | x,y | label text (case-insensitive; exact,
     or 1800 in the wide picture of the PC version
 ```
 
-Any command first launches the game if it is not running and starts or
-replaces the agent when needed. Errors print one `!message` line and exit with status 1. When the run fetched a
+A command that plays or looks at the game first launches it if it is not running, and starts or
+replaces the agent when needed. Lookups (`i`, `own`, `st`, `opt`, `chain`) never start the Windows version: without it they
+read its files. In the emulator they need the running game. Errors print one `!message` line and exit with status 1. When the run fetched a
 live screen (for example after earlier steps, or while looking up a text target), that
 screen follows and becomes the one ids refer to. `i`, `own`, `st`, `opt`, `chain`, `hits`,
 `map`, `raw` and `pull` print other output and
 end the run; if steps ran before them, the screen comes first.
+
+Several calls can run at the same time: lookups (`i`, `own`, `st`, `opt`, `chain`) and looks at the game (`s`, `map`,
+`hits`, `raw`, `tour plan`) never wait for a call that plays, and do not slow it down. Calls that touch the game go one after the other:
+a second one waits up to 20 seconds, then it ends with an error that names the call that holds the game.
 
 How to read the output:
 
@@ -366,6 +371,7 @@ during development.
 | `FFBE_ADB` | `/mnt/c/Program Files/BlueStacks_polar/HD-Adb.exe` (WSL plus BlueStacks) |
 | `FFBE_SERIAL` | `127.0.0.1:6610` |
 | `FFBE_PKG` | `com.exvius.offline.test` |
+| `FFBE_OFFLINE` | `/mnt/c/Users/$USER/Exvius`: the folder whose tables answer questions about monsters while FFBE ReVision is played |
 | `FFBE_CACHE` | `~/.cache/ffbe` (last screen, the agent `.so` to push) |
 
 The Windows version has to be newer than 0.2.13-2, which takes no touches from other programs. The CLI
@@ -381,8 +387,12 @@ FFBE_PC=/mnt/c/Users/$USER/ReVision FFBE_CACHE=~/.cache/ffbe-rv ffbe
 
 Everything that works on the screen works there, and `i` for what the tables of the game hold: units, abilities, gear,
 materia, recipes, espers, quests with their objectives. The rest is on the server. So `own`, `st`, `opt`, `i banner`, `i event`
-and the filters `/new`, `/board`, `/drop`, `/banner`, `/ai` and `/hpN` say that they cannot know, `i monster` has only its kind and text (no HP, resistances, drops or AI), and `to`
-finds no banners and no folders of the vortex. Both games can run at the same time.
+and the filters `/new`, `/board` and `/banner`, and `/drop` of an item, say that they cannot know, and `to`
+finds no banners and no folders of the vortex.
+What it tells about monsters, also `/ai`, `/drop` and `/hpN`, comes from the tables of the Windows version of Exvius Offline
+when it is there too and has the monster; it does not have to run. The first line says so: `from Exvius Offline, FFBE
+ReVision may differ:`. Otherwise a monster has only its kind and text, and these filters say that they cannot know.
+Both games can run at the same time.
 
 For the emulator, enable ADB in the BlueStacks settings first. For portrait fullscreen on BlueStacks Desktop,
 close BlueStacks and set `bst.freeform_launch="0"` in `Users/<SID>/user.conf` under its data

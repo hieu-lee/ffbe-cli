@@ -647,21 +647,34 @@ impl Ctx {
     }
 }
 
-/// The connection of the request that runs now, and whether its client closes its own half of it while it
-/// waits for the reply.
-static CLIENT: std::sync::Mutex<Option<(std::net::TcpStream, bool)>> = std::sync::Mutex::new(None);
+/// What the threads of the agent share.
+#[derive(Default)]
+struct Server {
+    /// Whether a client closes its own half of the connection while it waits for the reply.
+    halves: bool,
+    /// The agent ends: a newer one takes its place.
+    ends: std::sync::atomic::AtomicBool,
+}
 
-/// Whether the client of the request went away, for example because the CLI was stopped.
+thread_local! {
+    /// The connection of the request that this thread answers.
+    static CLIENT: std::cell::RefCell<Option<(std::net::TcpStream, std::sync::Arc<Server>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the client of the request went away, for example because the CLI was stopped, or the agent ends.
 fn gone() -> bool {
-    CLIENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(s, halves)| {
+    CLIENT.with_borrow(|c| c.as_ref().is_some_and(|(s, server)| {
+        if server.ends.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
         let _ = s.set_nonblocking(true);
         let seen = s.peek(&mut [0]);
         let _ = s.set_nonblocking(false);
         match seen {
-            Ok(n) => n == 0 && !halves,
+            Ok(n) => n == 0 && !server.halves,
             Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
         }
-    })
+    }))
 }
 
 /// What breaks off a request whose client is gone.
@@ -2033,7 +2046,8 @@ fn rest(settle: u64, screen: &str, mark: &str) -> (u64, u32) {
 fn stable(settle: u64, max: u64, react: u64) -> String {
     const SCENE: Duration = Duration::from_secs(4);
     let ms = Duration::from_millis;
-    let mark = std::mem::take(&mut *MARK.lock().unwrap_or_else(|e| e.into_inner()));
+    // A look at the screen beside another request leaves it its mark.
+    let mark = if react > 0 { std::mem::take(&mut *MARK.lock().unwrap_or_else(|e| e.into_inner())) } else { String::new() };
     let (t0, mut since, mut first, mut last, mut reacted) = (Span::new(), Span::new(), String::new(), String::new(), mark.is_empty());
     loop {
         stay();
@@ -2342,11 +2356,13 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         ("mv", _) => moves(finger, &cmd.split_whitespace().skip(1).collect::<Vec<_>>()),
         ("own" | "st" | "opt", _) if host::online() => format!("!{}\n", data::NO_SAVE),
         ("i", _) => data::info(cmd[1..].trim()),
+        // What stands behind it is not to wait for the lookups of others (see `way`).
+        ("ahead", _) => String::new(),
         ("goals", _) => data::objectives(cmd[5..].trim()),
         ("own", _) => data::own(cmd[3..].trim()),
         ("hits", _) => chains(&HITS.lock().unwrap_or_else(|e| e.into_inner())),
         ("chain", _) => {
-            chain::command(cmd[5..].trim(), battle_speed().unwrap_or(1))
+            chain::command(cmd[5..].trim(), battle_speed())
         }
         ("opt", _) => stats::opt::optimize(&host::package_dir(), cmd[3..].trim()),
         ("st", _) => stats::stats(cmd[2..].trim()),
@@ -2402,40 +2418,170 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
     }
 }
 
+/// How a request is answered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    /// From the tables only: by a few threads of low priority, so that many of them do not slow the game down.
+    Data,
+    /// From the tables too, but `play` waits for it in a fight: not behind the others.
+    Plan,
+    /// By a look at the game: at once, beside anything else.
+    Look,
+    /// It touches the game or waits for it: one after the other.
+    Act,
+    /// The agent ends.
+    Quit,
+}
+
+fn way(line: &str) -> Way {
+    let one = |cmd: &str| {
+        let words: Vec<&str> = cmd.split_whitespace().collect();
+        match words[..] {
+            ["q"] => Way::Quit,
+            ["i" | "own" | "st" | "opt" | "chain", ..] => Way::Data,
+            ["goals" | "ahead", ..] => Way::Plan,
+            // With a third number `d` waits for the effect of an input.
+            ["d", ..] if words.len() > 3 => Way::Act,
+            ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "dir" | "scene", ..] => Way::Look,
+            _ => Way::Act,
+        }
+    };
+    let all: Vec<Way> = line.split(';').map(str::trim).filter(|c| !c.is_empty()).map(one).collect();
+    [Way::Quit, Way::Act, Way::Plan, Way::Data].into_iter().find(|w| all.contains(w)).unwrap_or(Way::Look)
+}
+
+/// How long a request waits for the one that acts now, before it is given up. The CLI waits longer.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// A request that waits for its turn. Who takes the connection, answers it: the thread that acts, or the one
+/// that is tired of waiting.
+struct Job { stream: std::sync::Arc<std::sync::Mutex<Option<std::net::TcpStream>>>, line: String }
+
+fn take(stream: &std::sync::Mutex<Option<std::net::TcpStream>>) -> Option<std::net::TcpStream> {
+    stream.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// What acts now, and since when.
+static ACTS: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
+
 /// One request per connection: ';'-separated commands in, their replies out (on an error:
 /// the error, then the current screen). "q" stops the server so that a newer agent can
-/// take the port.
+/// take the port. This thread does all that touches the game. `halves`: see `Server`.
 fn serve(port: u16, halves: bool) {
     std::panic::set_hook(Box::new(|i| *PANIC.lock().unwrap_or_else(|e| e.into_inner()) = i.to_string()));
     let Ok(l) = TcpListener::bind(("127.0.0.1", port)) else { return };
-    let mut finger = None;
-    for s in l.incoming().flatten() {
-        if !answer(s, halves, &mut finger) {
+    serve_on(l, halves, PATIENCE);
+}
+
+/// The name tells the agent that replaces this one when all of it has ended.
+fn thread<'scope>(threads: &'scope std::thread::Scope<'scope, '_>, f: impl FnOnce() + Send + 'scope) {
+    let _ = std::thread::Builder::new().name(host::THREAD.into()).stack_size(8 << 20).spawn_scoped(threads, f);
+}
+
+fn serve_on(l: TcpListener, halves: bool, patience: Duration) {
+    let server = std::sync::Arc::new(Server { halves, ..Server::default() });
+    let (acts, act) = std::sync::mpsc::channel::<Job>();
+    let (lookups, lookup) = std::sync::mpsc::channel();
+    let (plans, plan) = std::sync::mpsc::channel();
+    let (lookup, plan) = (std::sync::Mutex::new(lookup), std::sync::Mutex::new(plan));
+    // They all end before this returns, as the code of an old agent is unloaded then.
+    std::thread::scope(|threads| {
+        for (jobs, slow) in [(&lookup, true), (&lookup, true), (&plan, false)] {
+            let server = server.clone();
+            thread(threads, move || {
+                if slow {
+                    host::priority(false);
+                }
+                loop {
+                    let next = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok::<(std::net::TcpStream, String), _>((stream, line)) = next else { return };
+                    answer(stream, &line, &server, &mut None);
+                }
+            });
+        }
+        let ours = server.clone();
+        thread(threads, move || {
+            for s in l.incoming().flatten() {
+                let (acts, server) = (acts.clone(), ours.clone());
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut line = String::new();
+                // The CLI sends its request at once.
+                if BufReader::new(std::io::Read::take(&s, 4096)).read_line(&mut line).is_err() {
+                    continue;
+                }
+                let line = line.trim().to_string();
+                match way(&line) {
+                    Way::Quit => {
+                        server.ends.store(true, std::sync::atomic::Ordering::Relaxed);
+                        let _ = (&s).write_all(b"bye\n");
+                        return;
+                    }
+                    way @ (Way::Data | Way::Plan) => {
+                        let _ = if way == Way::Data { &lookups } else { &plans }.send((s, line));
+                    }
+                    Way::Look => {
+                        thread(threads, move || answer(s, &line, &server, &mut None));
+                    }
+                    Way::Act => {
+                        thread(threads, move || wait_for_turn(s, line, &acts, patience));
+                    }
+                }
+            }
+        });
+        host::priority(true);
+        let mut finger = None;
+        while let Ok(job) = act.recv() {
+            if let Some(stream) = take(&job.stream) {
+                *ACTS.lock().unwrap_or_else(|e| e.into_inner()) = Some((job.line.clone(), Instant::now()));
+                answer(stream, &job.line, &server, &mut finger);
+                *ACTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        host::ended();
+    });
+    // Leave as little behind as possible: a replaced agent stays mapped.
+    data::clear();
+    *TEXTURES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *CLASSES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Hand a request to the thread that acts, and say what holds the game when that takes too long.
+fn wait_for_turn(s: std::net::TcpStream, line: String, acts: &std::sync::mpsc::Sender<Job>, patience: Duration) {
+    let stream = std::sync::Arc::new(std::sync::Mutex::new(Some(s)));
+    let _ = acts.send(Job { stream: stream.clone(), line });
+    let start = Instant::now();
+    while start.elapsed() < patience {
+        if stream.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             return;
         }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if let Some(mut s) = take(&stream) {
+        let acts = ACTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (what, since) = acts.map_or((String::new(), 0), |(line, since)| (line, since.elapsed().as_secs()));
+        let _ = s.write_all(format!("!nothing was done: the game has been busy with '{what}' for {since} s\n").as_bytes());
     }
 }
 
-/// Answer one request; false: it was the last one.
-fn answer(s: std::net::TcpStream, halves: bool, finger: &mut Option<host::Finger>) -> bool {
-    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-    let mut line = String::new();
-    if BufReader::new(std::io::Read::take(&s, 4096)).read_line(&mut line).is_err() {
-        return true;
+/// The answer to a lookup without the game: only its tables are read.
+#[cfg(any(windows, test))]
+pub(crate) fn lookup(line: &str) -> String {
+    if way(line) != Way::Data {
+        return "!no lookup\n".into();
     }
-    if line.trim() == "q" {
-        // Leave as little behind as possible: a replaced agent stays mapped.
-        data::clear();
-        *TEXTURES.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *CLASSES.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let _ = (&s).write_all(b"bye\n");
-        return false;
+    host::refresh();
+    handle(line.trim(), &mut None)
+}
+
+/// Answer one request.
+fn answer(s: std::net::TcpStream, line: &str, server: &std::sync::Arc<Server>, finger: &mut Option<host::Finger>) {
+    CLIENT.set(s.try_clone().ok().map(|s| (s, server.clone())));
+    if gone() {
+        return; // while it waited
     }
-    if line.trim() != "v" {
+    if line != "v" {
         host::refresh();
     }
-    let client = |c| *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = c;
-    client(s.try_clone().ok().map(|s| (s, halves)));
     let mut out = String::new();
     for cmd in line.split(';').map(str::trim).filter(|c| !c.is_empty()) {
         // A panic must never unwind into (or abort) the game process.
@@ -2455,9 +2601,8 @@ fn answer(s: std::net::TcpStream, halves: bool, finger: &mut Option<host::Finger
             break;
         }
     }
-    client(None);
+    CLIENT.set(None);
     let _ = (&s).write_all(out.as_bytes());
-    true
 }
 
 #[cfg(test)]
@@ -2490,29 +2635,76 @@ mod tests {
         assert_eq!([[2, 2, 2], [2, 11, 2], [5, 2, 7], [44, 2, 44], [17, 17, 17]].map(|s| waiting(&s)), [3, 2, 0, 0, 0]);
     }
 
+    /// Send a request to an agent; its answer and the time that took.
+    fn ask(port: u16, request: &str) -> (String, Duration) {
+        let t = Instant::now();
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(format!("{request}\n").as_bytes()).unwrap();
+        let mut reply = String::new();
+        let _ = std::io::Read::read_to_string(&mut s, &mut reply);
+        (reply, t.elapsed())
+    }
+
     #[test]
-    fn a_request_ends_when_its_client_goes_away() {
-        use std::net::TcpStream;
+    fn requests_that_only_read_run_beside_one_that_acts() {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let agent = std::thread::spawn(move || serve_on(l, false, Duration::from_millis(1500)));
         // `talk` waits for a game that takes no input here, for 240 s.
-        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let ask = |stays: bool| {
-            let mut client = TcpStream::connect(server.local_addr().unwrap()).unwrap();
-            client.write_all(b"talk\n").unwrap();
-            let (served, _) = server.accept().unwrap();
-            let waits = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(300));
-                drop(client);
-            });
-            if !stays {
-                waits.join().unwrap();
-            }
-            let t = Instant::now();
-            assert!(answer(served, false, &mut None), "the next request is taken");
-            t.elapsed()
+        let mut talk = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        talk.write_all(b"talk\n").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let quick = |request: &str| {
+            let (reply, time) = ask(port, request);
+            assert!(time < Duration::from_secs(2), "{request}: {time:?}");
+            reply
         };
-        assert!(ask(false) < Duration::from_millis(200));
-        let while_it_waits = ask(true);
-        assert!(while_it_waits > Duration::from_millis(200) && while_it_waits < Duration::from_secs(2), "{while_it_waits:?}");
+        assert_eq!(quick("v"), VERSION);
+        assert!(quick("i rain").starts_with("!no game tables"));
+        assert_eq!(quick("hits"), "no hits in battle by the last x\n");
+        // Another one that acts waits, and gets its turn when the client of the first goes away.
+        let next = move || std::thread::spawn(move || ask(port, "mv u1"));
+        let waits = next();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waits.is_finished());
+        drop(talk);
+        assert!(waits.join().unwrap().0.starts_with("!no map to walk on is open"));
+        // It gives up when that takes too long, and the end of the agent breaks off what still runs.
+        let talk = std::thread::spawn(move || ask(port, "talk"));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(quick("mv u1").starts_with("!nothing was done: the game has been busy with 'talk' for "));
+        assert_eq!(quick("q"), "bye\n");
+        agent.join().unwrap();
+        assert_eq!(talk.join().unwrap().0, "");
+    }
+
+    #[test]
+    fn a_lookup_needs_no_game_and_nothing_else_goes_that_way() {
+        assert!(lookup("i rain\n").starts_with("!no game tables"));
+        assert_eq!(["t 1 2", "i rain;t 1 2", "g 3 4", "q"].map(lookup), ["!no lookup\n"; 4]);
+    }
+
+    #[test]
+    fn a_request_whose_client_is_gone_does_nothing() {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mark = || MARK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let send = |stays: bool| {
+            *MARK.lock().unwrap_or_else(|e| e.into_inner()) = "before".into();
+            let client = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (served, _) = l.accept().unwrap();
+            let client = Some(client).filter(|_| stays);
+            answer(served, "m", &Default::default(), &mut None);
+            drop(client);
+            mark()
+        };
+        assert_eq!(send(false), "before");
+        assert_ne!(send(true), "before", "it takes the mark of the screen");
+    }
+
+    #[test]
+    fn a_request_is_known_by_what_it_does() {
+        assert_eq!(["i rain", "chain a / b", "v;d", "d 300 5000", "tour plan", "scene;d 100 2000", "m;t 1 2;d 250 6000 1500", "x 1 2 0", "talk;d 100 2000", "d 250 6000 1500", "v;i rain", "q", "to gacha", "ahead;i quest x", "ahead;chain a / b", "goals x"].map(way), [
+            Way::Data, Way::Data, Way::Look, Way::Look, Way::Look, Way::Look, Way::Act, Way::Act, Way::Act, Way::Act, Way::Data, Way::Quit, Way::Act, Way::Plan, Way::Plan, Way::Plan]);
     }
 
     #[test]

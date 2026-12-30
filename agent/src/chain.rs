@@ -208,7 +208,8 @@ fn order(part: &str) -> (&str, usize, i32, bool, Option<i32>) {
 /// units (their normal attack) by name or id; "xN" = cast N times in a row, "+N" = the unit's
 /// chaincap, "finish A" = the attack that has to land on the top of the chain, "@F" = its first
 /// hit comes F frames after the tap, as `hits` told.
-pub fn command(q: &str, speed: u32) -> String {
+/// Without a `speed`, as the game does not run, it plans for x1 and says so.
+pub fn command(q: &str, speed: Option<u32>) -> String {
     let (mut attacks, mut names) = (Vec::new(), Vec::new());
     for part in q.split('/').map(str::trim) {
         let (name, n, limit, finish, first) = order(part);
@@ -223,7 +224,8 @@ pub fn command(q: &str, speed: u32) -> String {
     if !(2..=6).contains(&attacks.len()) {
         return "!chain: 2 to 6 attacks expected, for example chain bolting strike / 100000202\n".into();
     }
-    format!("{}\n{}\n", names.join(" / "), plan(&attacks, speed))
+    let note = if speed.is_none() { "planned for speed x1: the speed of the game cannot be read now\n" } else { "" };
+    format!("{}\n{}\n{note}", names.join(" / "), plan(&attacks, speed.unwrap_or(1)))
 }
 
 #[cfg(test)]

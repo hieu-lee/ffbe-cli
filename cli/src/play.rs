@@ -184,7 +184,7 @@ fn skills(items: &Items) -> Vec<Skill> {
 /// The same with the label of each on the page. The kind of a long spell stands in a row of its own:
 /// "Biora Dark damage and poison all enemies mp 12", "black 5".
 fn entries(items: &Items) -> Vec<(&str, Skill)> {
-    let from = items.iter().position(|i| i.3.starts_with("mp ")).map_or(items.len(), |i| i + 1);
+    let from = choices(items).unwrap_or(items.len());
     let kind = |at: usize| items.get(at + 1).map(|i| i.3.as_str()).filter(|l| l.split_once(' ').is_some_and(|(k, n)| ["black", "white", "green"].contains(&k) && n.parse::<u32>().is_ok()));
     (from..items.len()).filter_map(|at| {
         let label = items[at].3.as_str();
@@ -572,7 +572,7 @@ impl Session {
             let name = self.one(order, &tried, begun);
             if !listed(self) {
                 // Begun from its start page: the place is the quest that the tables name for this stage.
-                let known = || self.dev.agent(&format!("i quest {}", name.replace(';', " "))).split(' ').next().filter(|id| id.parse::<u64>().is_ok()).map(String::from);
+                let known = || self.dev.agent(&format!("ahead;i quest {}", name.replace(';', " "))).split(' ').next().filter(|id| id.parse::<u64>().is_ok()).map(String::from);
                 if let Some(place) = place.or_else(known) {
                     self.attempt(format!("to dungeon {place}"));
                 }
@@ -918,7 +918,7 @@ impl Session {
         let kept = std::fs::read_to_string(cached("chains")).unwrap_or_default();
         let old = kept.lines().find_map(|l| l.strip_prefix(&key)).map(|l| l.split(' ').filter_map(|f| f.parse().ok()).collect::<Vec<u32>>());
         old.filter(|f| f.len() == team.len()).unwrap_or_else(|| {
-            let Some(new) = chained(&names, |q| self.dev.agent(&format!("chain {q}"))) else { return at_once(team.len()) };
+            let Some(new) = chained(&names, |q| self.dev.agent(&format!("ahead;chain {q}"))) else { return at_once(team.len()) };
             let line = new.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
             let _ = std::fs::write(cached("chains"), format!("{kept}{key}{line}\n"));
             new
