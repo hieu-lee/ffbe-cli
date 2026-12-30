@@ -446,6 +446,8 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
     // How often a folder was opened only to make the vortex's page anew, or by mistake, and whether
     // it is open.
     let (mut renewed, mut aside) = (0, false);
+    // How often the button of the bar was tapped, and whether what lay over it was closed.
+    let (mut pressed, mut cleared) = (0, false);
     let mut screen = crate::stable(250, 6000, 1500);
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(110) {
@@ -474,6 +476,16 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
         });
         if opened || arrived(goal, &scene, at) {
             return String::new();
+        }
+        // A page of the bar that does not come is not looked for in a circle.
+        let bar = footer.then(|| bar(pressed, item(&screen, &["close", "Close", "return", "back", "cancel", "no"]).filter(|_| !cleared)));
+        if let Some(Bar::Fail) = bar {
+            if waits < 2 {
+                waits += 1; // it may load
+                screen = crate::stable(500, 3000, 0);
+                continue;
+            }
+            return format!("!{} did not open: this page is {scene}\n", goal.id);
         }
         // The last tap changed nothing: it got lost, unless this goes on.
         let taps = before.as_ref().filter(|b| b.0 == here).map_or(0, |b| b.1 + 1);
@@ -609,8 +621,11 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
         } else if let Some(p) = half {
             left.insert(crate::SCORN.into());
             p
-        } else if let Some(p) = item(&[&goal.id]).filter(|p| footer && taps % 5 < 4 && (goal.id == "home" || crate::frame_size().is_some_and(|[_, h]| p.1 > 0.9 * h))) {
-            // After four taps, whatever lies over the bar is closed first.
+        } else if let Some(Bar::Clear(p)) = bar {
+            (cleared, pressed) = (true, 1);
+            p
+        } else if let Some(p) = item(&[&goal.id]).filter(|p| footer && (goal.id == "home" || crate::frame_size().is_some_and(|[_, h]| p.1 > 0.9 * h))) {
+            pressed += 1;
             tapped = Some((0, here));
             p
         } else if let Some(p) = carousel.then(home_point).flatten() {
@@ -664,6 +679,20 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
         screen = crate::stable(250, 6000, 1500);
     }
     "!the way took too long\n".into()
+}
+
+/// What to do for a page of the bar.
+#[derive(Debug, PartialEq)]
+enum Bar { Press, Clear((f32, f32)), Fail }
+
+/// `pressed`: how often its button was tapped and the page did not come; `close`: the way out of what may lie
+/// over the bar. That is closed once, for one more tap.
+fn bar(pressed: u32, close: Option<(f32, f32)>) -> Bar {
+    match close {
+        _ if pressed < 2 => Bar::Press,
+        Some(p) => Bar::Clear(p),
+        None => Bar::Fail,
+    }
 }
 
 /// Where to tap for the first of the wanted items on a screen. "text*" matches a label containing
@@ -845,6 +874,20 @@ mod tests {
         assert!(at("home", "HomeScene") && at("unit", "UnitTopScene") && at("gacha", "GachaTopScene"));
         assert!(!at("unit", "HomeScene") && !at("gacha", "GachaDetailScene"));
         assert!(at("arena", "RbRankingScene"));
+    }
+
+    #[test]
+    fn a_page_of_the_bar_that_does_not_come_is_given_up() {
+        assert_eq!([0, 1, 2].map(|n| bar(n, None)), [Bar::Press, Bar::Press, Bar::Fail]);
+        let (mut pressed, mut cleared, mut taps) = (0, false, Vec::new());
+        loop {
+            match bar(pressed, (!cleared).then_some((1.0, 2.0))) {
+                Bar::Press => (pressed, taps) = (pressed + 1, [taps, vec!["gacha"]].concat()),
+                Bar::Clear(_) => (pressed, cleared, taps) = (1, true, [taps, vec!["close"]].concat()),
+                Bar::Fail => break,
+            }
+        }
+        assert_eq!(taps, ["gacha", "gacha", "close", "gacha"]);
     }
 
     #[test]
