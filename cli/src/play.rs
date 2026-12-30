@@ -138,8 +138,8 @@ fn party_fits(items: &Items, line: &str, alone: bool) -> bool {
 
 /// A unit in its panel: "Rain LB88% 433/474 sleep 2t 17 cmd=attack". Its name has the most HP behind
 /// it, as a companion may have the name of a unit. `strikes`: its command is the ordinary attack.
-#[derive(Debug, PartialEq)]
-struct Fighter { at: (f32, f32), name: String, lb: u32, hp: u32, most: u32, mp: u32, ready: bool, strikes: bool }
+#[derive(Clone, Debug, PartialEq)]
+struct Fighter { at: (f32, f32), name: String, lb: u32, hp: u32, most: u32, mp: u32, ready: bool, strikes: bool, stone: bool }
 
 fn fighters(items: &Items) -> Vec<Fighter> {
     let one = |i: &(usize, f32, f32, String)| {
@@ -148,7 +148,7 @@ fn fighters(items: &Items) -> Vec<Fighter> {
         let mut w = rest.split_whitespace();
         let (hp, most) = w.next()?.split_once('/')?;
         let mp = w.filter_map(|m| m.parse().ok()).last().unwrap_or(0);
-        Some(Fighter { at: (i.1, i.2), name: format!("{name} {most}"), lb: lb.parse().ok()?, hp: hp.parse().ok()?, most: most.parse().ok()?, mp, ready: i.3.contains(" cmd="), strikes: i.3.ends_with(" cmd=attack") })
+        Some(Fighter { at: (i.1, i.2), name: format!("{name} {most}"), lb: lb.parse().ok()?, hp: hp.parse().ok()?, most: most.parse().ok()?, mp, ready: i.3.contains(" cmd="), strikes: i.3.ends_with(" cmd=attack"), stone: i.3.contains(" petrify") })
     };
     items.iter().filter_map(one).collect()
 }
@@ -156,6 +156,19 @@ fn fighters(items: &Items) -> Vec<Fighter> {
 /// Who of those who stand lacks most HP.
 fn neediest(team: &[Fighter]) -> Option<&Fighter> {
     team.iter().filter(|f| f.hp > 0).min_by_key(|f| f.hp * 100 / f.most.max(1))
+}
+
+fn revives(skill: &str) -> bool {
+    ["revive one ally", "revive all ko'd allies", "revive and fully restore"].iter().any(|w| skill.contains(w))
+}
+
+fn cures_stone(skill: &str) -> bool {
+    skill.contains("cure ") && ["stone", "petrif"].iter().any(|w| skill.contains(w)) && ["one ally", "all allies"].iter().any(|w| skill.contains(w))
+}
+
+/// The ally for whom a skill is.
+fn whom<'a>(skill: &str, team: &'a [Fighter]) -> Option<&'a Fighter> {
+    team.iter().find(|f| f.stone && cures_stone(skill) || f.hp == 0 && revives(skill)).or_else(|| neediest(team))
 }
 
 /// An enemy: "Hornet A 50/130 sleep 2t +target".
@@ -289,11 +302,40 @@ fn options(team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, goals: &[Strin
     team.iter().enumerate().flat_map(of).collect()
 }
 
+/// The skills of a plan. `prepare` forgets a menu that has changed, and two units can have the same one.
+fn chosen(team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, plan: Vec<(usize, usize)>) -> Vec<(usize, Skill)> {
+    plan.into_iter().map(|(i, k)| (i, menus[&team[i].name][k].clone())).collect()
+}
+
 /// Who heals, when somebody has lost much.
 fn heal(team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, goals: &[String]) -> Option<(usize, usize)> {
-    let hurt = team.iter().any(|f| f.hp * 10 < f.most * 7);
+    let hurt = team.iter().any(|f| f.hp > 0 && f.hp * 10 < f.most * 7);
     let heals = options(team, menus, goals, &|s| s.text.contains("restore hp") && (s.lb || s.text.contains("all allies")) && !s.text.contains("gradually"));
     heals.into_iter().filter(|_| hurt).max_by_key(|o| o.2).map(|o| (o.0, o.1))
+}
+
+/// Who can bring back an ally that is down or turned to stone, with what: the dead first, then the cheapest skill.
+/// Not the unit `ender`.
+fn mend(team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, goals: &[String], ender: Option<usize>) -> Vec<(usize, Skill)> {
+    let (down, stone) = (team.iter().any(|f| f.hp == 0), team.iter().any(|f| f.stone));
+    let mut able = options(team, menus, goals, &|s| down && revives(&s.text) || stone && cures_stone(&s.text));
+    let skill = |o: &(usize, usize, u32)| &menus[&team[o.0].name][o.1];
+    able.retain(|o| ender != Some(o.0));
+    able.sort_by_key(|o| (!(down && revives(&skill(o).text)), o.2));
+    chosen(team, menus, able.iter().map(|o| (o.0, o.1)).collect())
+}
+
+/// What to use in an ordinary turn beside attacks: somebody heals when somebody needs it, and `many` enemies get
+/// skills on all of them that cost next to nothing.
+fn light(team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, goals: &[String], many: bool) -> Vec<(usize, usize)> {
+    let mut plan: Vec<(usize, usize)> = heal(team, menus, goals).into_iter().collect();
+    let cheap = |(i, k): (usize, usize)| {
+        let mp = menus[&team[i].name][k].mp;
+        mp <= 5 || mp * 10 <= team[i].mp
+    };
+    let strikes = fillers(team, menus, goals).into_iter().filter(|o| many && cheap(*o) && plan.iter().all(|p| p.0 != o.0)).collect::<Vec<_>>();
+    plan.extend(strikes);
+    plan
 }
 
 /// What to use against tough enemies: somebody heals when somebody needs it, on each third turn one
@@ -327,9 +369,18 @@ fn filling(orbs: u32, wants: &[Want], team: &[Fighter], menus: &HashMap<String, 
     orbs < 10 && wants.iter().any(|w| w.left > 0 && matches!(w.need, Need::Evoke(_)) && impossible(std::slice::from_ref(w), team, menus).is_none())
 }
 
-/// Why a fight goes badly: somebody lost most of the HP, or the enemies stand after `turns` turns.
-fn hard(items: &Items, team: &[Fighter], turns: u32) -> Option<String> {
-    if let Some(f) = team.iter().find(|f| f.hp * 5 < f.most * 2) {
+/// Whether somebody who stands can revive, and can heal: now or in the next turn, as a unit that was brought back
+/// may act when the others did.
+fn help(team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, goals: &[String]) -> (bool, bool) {
+    let able: Vec<Fighter> = team.iter().map(|f| Fighter { ready: f.hp > 0 && !f.stone, ..f.clone() }).collect();
+    (!options(&able, menus, goals, &|s| revives(&s.text)).is_empty(), heal(&able, menus, goals).is_some())
+}
+
+/// Why a fight goes badly: somebody is down or lost most of the HP, or the enemies stand after `turns` turns.
+/// `revive`, `heal`: see `help`; then less HP is enough, as somebody who was revived has few.
+fn hard(items: &Items, team: &[Fighter], turns: u32, (revive, heal): (bool, bool)) -> Option<String> {
+    let lost = |f: &&Fighter| if f.hp == 0 { !revive } else { if revive || heal { f.hp * 6 < f.most } else { f.hp * 5 < f.most * 2 } };
+    if let Some(f) = team.iter().find(lost) {
         return Some(format!("{} has only {}/{} HP", f.name.rsplit_once(' ').map_or("", |n| n.0), f.hp, f.most));
     }
     let turn: u32 = items.iter().find_map(|i| i.3.strip_prefix("turn ")?.parse().ok())?;
@@ -345,6 +396,12 @@ fn hits(s: &Skill) -> bool {
 fn shot(f: &Fighter, menus: &HashMap<String, Vec<Skill>>, burst: bool) -> Option<Skill> {
     let fit = |s: &&Skill| hits(s) && if burst { s.lb && f.lb >= 100 } else { !s.magic.is_empty() && s.mp <= f.mp };
     menus.get(&f.name)?.iter().filter(fit).max_by_key(|s| s.mp).cloned()
+}
+
+/// The unit that alone can bring the end which is asked for now (see `shot`); `end`: None = no such enemy is here.
+fn only(team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, end: Option<bool>) -> Option<usize> {
+    let mut able = (0..team.len()).filter(|i| team[*i].ready && end.is_some_and(|burst| shot(&team[*i], menus, burst).is_some()));
+    able.next().filter(|_| able.next().is_none())
 }
 
 /// The names of the enemies that have to fall to a limit burst (true) or to magic, and did not yet.
@@ -813,7 +870,19 @@ impl Session {
         // The wait for a full gauge takes its time, which has passed when the esper was evoked.
         let evokes = q.wants.iter().any(|w| matches!(w.need, Need::Evoke(_)));
         let turns = if evokes || prey.is_some() && kill.as_ref().is_some_and(|k| k.1) { 30 } else { 5 };
-        if let Some(why) = hard(&items, &team, turns).filter(|_| !anyway) {
+        let foes = enemies(&items);
+        // On a map one fight follows the other: cheap skills on all enemies make them short.
+        let many = self.screen.starts_with("EncountBattle") && foes.len() > 1;
+        if many || team.iter().any(|f| f.stone || f.hp * 10 < f.most * 7) {
+            self.read_menus(q, &team);
+        }
+        // A menu that was kept from an earlier quest may lack a new spell.
+        if !q.fresh && hard(&items, &team, turns, help(&team, &q.menus, &q.goals)).is_some() {
+            team.iter().filter(|f| f.ready).for_each(|f| drop(q.menus.remove(&f.name)));
+            q.fresh = true;
+            self.read_menus(q, &team);
+        }
+        if let Some(why) = hard(&items, &team, turns, help(&team, &q.menus, &q.goals)).filter(|_| !anyway) {
             die(&format!("play: {why}. Look up what the enemies do (ffbe i monster NAME /hpN), plan the fight and go on by hand, or play .. anyway"));
         }
         let usable = |w: &Want| w.left > 0 && match w.need {
@@ -822,7 +891,6 @@ impl Session {
             Need::Item(_) => false,
             _ => true,
         };
-        let foes = enemies(&items);
         let turn = items.iter().find_map(|i| i.3.strip_prefix("turn ")?.parse().ok()).unwrap_or(1);
         let tough = tough(&foes, &team, turn);
         if tough || q.wants.iter().any(usable) {
@@ -847,6 +915,26 @@ impl Session {
         // With `anyway` an enemy that nobody can bring down like that is fought like the others.
         let given_up = |w: &&Want| matches!(&w.need, Need::Kill(who, _) if kill.as_ref().is_some_and(|k| k.0 == *who)) && impossible(std::slice::from_ref(*w), &team, &q.menus).is_some();
         let (kill, prey, keep) = if q.wants.iter().any(|w| given_up(&w)) { (None, None, false) } else { (kill, prey, keep) };
+        // Somebody brings an ally back, but not the only unit that can bring the end which is asked for. A skill
+        // can be shut, for example by silence: then the next one is tried.
+        let end = prey.as_ref().and(kill.as_ref()).map(|k| k.1);
+        let (mut mended, mut tried) = (None, false);
+        for _ in 0..2 {
+            let menders = if self.calm() { mend(&team, &q.menus, &q.goals, only(&team, &q.menus, end)) } else { Vec::new() };
+            tried |= !menders.is_empty();
+            mended = menders.iter().find(|(i, skill)| self.cast(q, &team[*i], skill)).cloned();
+            // A kept menu that has changed is forgotten by now: the new one may have the skill.
+            if mended.is_some() || menders.is_empty() || team.iter().all(|f| !f.ready || q.menus.contains_key(&f.name)) {
+                break;
+            }
+            self.read_menus(q, &team);
+        }
+        if let Some((i, skill)) = mended {
+            done(&mut q.wants, &skill);
+            team[i].ready = false;
+        } else if let Some(f) = team.iter().find(|f| f.hp == 0).filter(|_| tried && !anyway) {
+            die(&format!("play: {} is down and cannot be revived now. Go on by hand, or play .. anyway", f.name.rsplit_once(' ').map_or("", |n| n.0)));
+        }
         // The limit bursts wait for the enemy that has to fall to one. What else is to be done comes
         // before its end, but not from the only unit that can bring it.
         // One that has to fall to magic lets a limit burst pass while it is far from its end.
@@ -856,12 +944,9 @@ impl Session {
         let (goals, tactics) = (saving(save), saving(keep));
         let now: Vec<Want> = q.wants.iter().filter(|w| !filling || !matches!(w.need, Need::Evoke(_))).cloned().collect();
         let mut steps = plan(&now, &team, &q.menus, &goals);
-        if let (Some(_), Some((_, burst))) = (&prey, &kill) {
-            let able: Vec<usize> = (0..team.len()).filter(|i| team[*i].ready && shot(&team[*i], &q.menus, *burst).is_some()).collect();
-            steps.retain(|(i, k)| able != [*i] || q.menus[&team[*i].name][*k].esper);
-        }
-        for (i, k) in steps {
-            let skill = q.menus[&team[i].name][k].clone();
+        let ender = only(&team, &q.menus, end);
+        steps.retain(|(i, k)| ender != Some(*i) || q.menus[&team[*i].name][*k].esper);
+        for (i, skill) in chosen(&team, &q.menus, steps) {
             if self.cast(q, &team[i], &skill) {
                 done(&mut q.wants, &skill);
                 team[i].ready = false;
@@ -872,8 +957,7 @@ impl Session {
         let fills = filling && (prey.is_none() || !fillers(&team, &q.menus, &q.goals).is_empty() && far(&q.wants, &foes, &team));
         if let (Some(prey), Some((_, burst)), false) = (prey, kill, fills) {
             // Healing goes on, but not by the only unit that can bring the end.
-            let able: Vec<usize> = (0..team.len()).filter(|i| team[*i].ready && shot(&team[*i], &q.menus, burst).is_some()).collect();
-            if let Some((i, k)) = heal(&team, &q.menus, &q.goals).filter(|(i, _)| self.fights() && able != [*i]) {
+            if let Some((i, k)) = heal(&team, &q.menus, &q.goals).filter(|(i, _)| self.fights() && only(&team, &q.menus, end) != Some(*i)) {
                 let skill = q.menus[&team[i].name][k].clone();
                 team[i].ready = !self.cast(q, &team[i], &skill);
             }
@@ -885,9 +969,9 @@ impl Session {
         }
         if fills && self.calm() {
             self.fill(q, &mut team);
-        } else if tough && self.fights() {
-            for (i, k) in tactic(&team, &q.menus, &foes, turn, &tactics) {
-                let skill = q.menus[&team[i].name][k].clone();
+        } else {
+            let plan = if tough { tactic(&team, &q.menus, &foes, turn, &tactics) } else { light(&team, &q.menus, &tactics, many) };
+            for (i, skill) in chosen(&team, &q.menus, plan) {
                 if self.calm() {
                     self.prepare(q, &team[i], &skill);
                 }
@@ -939,8 +1023,7 @@ impl Session {
         for (_, f) in team.iter().enumerate().filter(|(i, f)| f.ready && !fillers.is_empty() && fillers.iter().all(|s| s.0 != *i)) {
             self.push(Step::Agent(format!("s {} {} {} {} 200", f.at.0, f.at.1, f.at.0, f.at.1 + 150.0)));
         }
-        for (i, k) in fillers {
-            let skill = q.menus[&team[i].name][k].clone();
+        for (i, skill) in chosen(team, &q.menus, fillers) {
             self.prepare(q, &team[i], &skill);
         }
     }
@@ -972,18 +1055,18 @@ impl Session {
             return false;
         };
         self.tap((row.1, row.2));
-        self.ally();
+        self.ally(name);
         self.tap(f.at);
         true
     }
 
-    /// Where one ally is to be chosen: whoever lacks most HP.
-    fn ally(&mut self) {
+    /// Where one ally is to be chosen: the one for whom this skill is.
+    fn ally(&mut self, skill: &str) {
         self.leave_menu();
         self.close_libra(); // it shows the enemy as soon as it is chosen
         if self.screen.split(' ').next().is_some_and(|scene| scene.contains("TargetSelect")) {
             let team = fighters(&parse_screen(&self.screen));
-            neediest(&team).iter().for_each(|f| self.tap(f.at));
+            whom(skill, &team).iter().for_each(|f| self.tap(f.at));
             self.leave_menu();
         }
         if !self.fights() {
@@ -1015,7 +1098,7 @@ impl Session {
             return false;
         };
         self.tap(at);
-        self.ally();
+        self.ally(&skill.text);
         true
     }
 
@@ -1187,14 +1270,18 @@ mod tests {
     fn a_fight_that_is_not_won_by_attacks_is_noticed() {
         let why = |turn: &str, foe: &str, unit: &str| {
             let items = items(&[turn, foe, unit]);
-            hard(&items, &fighters(&items), 5)
+            hard(&items, &fighters(&items), 5, (false, false))
         };
         assert_eq!(why("turn 2", "Ghoul B 9300/9300 +target", "Miyuki LB100% 1108/1108 60"), None);
         assert_eq!(why("turn 2", "Ghoul B 9300/9300 +target", "Miyuki LB100% 433/1108 60").as_deref(), Some("Miyuki has only 433/1108 HP"));
         assert_eq!(why("turn 6", "Ghoul B 7000/9300", "Miyuki LB100% 1108/1108 60").as_deref(), Some("turn 6 and ghoul b still has 7000/9300 HP"));
         let long = items(&["turn 6", "Ghoul B 7000/9300", "Miyuki LB100% 1108/1108 60"]);
-        assert_eq!(hard(&long, &fighters(&long), 30), None, "the wait for a limit burst");
+        assert_eq!(hard(&long, &fighters(&long), 30, (false, false)), None, "the wait for a limit burst");
         assert_eq!(why("turn 6", "Ghoul B 900/9300", "Miyuki LB100% 1108/1108 60"), None, "as good as won");
+        let helped = |unit: &str, revive, heal| hard(&items(&["turn 2"]), &fighters(&items(&[unit])), 5, (revive, heal)).is_none();
+        let (low, dying, down) = ("Rain LB0% 300/1000 9", "Rain LB0% 100/1000 9", "Rain LB0% 0/1000 9");
+        assert_eq!([helped(low, false, true), helped(low, true, false), helped(low, false, false), helped(dying, true, true)], [true, true, false, false]);
+        assert_eq!([helped(down, true, false), helped(down, false, true)], [true, false]);
     }
 
     #[test]
@@ -1222,6 +1309,66 @@ mod tests {
         let hard = |foe: &str, turn: u32| tough(&enemies(&items(&[foe])), &fighters(&items(&[well, "Xiao LB0% 2286/2286 87"])), turn);
         assert!(sturdy(9300, &fighters(&items(&[well]))) && !sturdy(2000, &fighters(&items(&[well]))));
         assert!(!hard("Shark 3200/3200", 1) && !hard("Shark 3200/3200", 2) && hard("Shark 3200/3200", 3) && hard("Ghoul 9300/9300", 1));
+    }
+
+    #[test]
+    fn an_ally_who_is_down_or_stone_is_brought_back() {
+        let menu = |l: &[&str]| skills(&items(&[&["mp 99"], l].concat()));
+        let menus = HashMap::from([
+            ("Santa Roselia 1564".to_string(), menu(&["Cura Restore HP for all allies mp 7 white 3", "Esunaga Cure poison, blind, and petrification for all allies mp 21 white 6", "Stona Cure stone for one ally mp 5 white 3", "Raise Revive one ally from being KO'd mp 12 white 4"])),
+            ("Rain 900".to_string(), menu(&["Barrier Boost resistance to poison and stone for all allies mp 5"])),
+        ]);
+        let team = |rain: &str| fighters(&items(&["Santa Roselia LB0% 1500/1564 95 cmd=attack", rain, "Cecil LB5% 100/900 9 cmd=attack"]));
+        let used = |rain: &str, ender| mend(&team(rain), &menus, &[], ender).iter().map(|(i, s)| format!("{i} {} {}", s.text.split(' ').next().unwrap(), whom(&s.text, &team(rain)).unwrap().name)).collect::<Vec<_>>();
+        assert_eq!(used("Rain LB5% 500/900 petrify 9", None), ["0 stona Rain 900", "0 esunaga Rain 900"]);
+        assert_eq!(used("Rain LB5% 0/900 9", None), ["0 raise Rain 900"]);
+        assert_eq!(used("Rain LB5% 0/900 petrify 9", None)[..2], ["0 raise Rain 900", "0 stona Rain 900"], "the dead first");
+        assert_eq!(used("Rain LB5% 0/900 9", Some(0)), [""; 0]);
+        assert_eq!(used("Rain LB5% 500/900 poison 9 cmd=attack", None), [""; 0]);
+        let acted = |roselia: &str| help(&fighters(&items(&[roselia, "Rain LB5% 270/900 9 cmd=attack", "Cecil LB5% 0/900 9"])), &menus, &[]);
+        assert_eq!(acted("Santa Roselia LB0% 1500/1564 95"), (true, true), "she has acted in this turn");
+        assert_eq!([acted("Santa Roselia LB0% 1500/1564 6"), acted("Santa Roselia LB0% 0/1564 95"), acted("Santa Roselia LB0% 9/1564 petrify 95")], [(false, false); 3]);
+        let hurt = fighters(&items(&["Santa Roselia LB0% 1500/1564 95 cmd=attack", "Rain LB5% 0/900 9"]));
+        assert_eq!(heal(&hurt, &menus, &[]), None, "nobody heals the dead");
+        assert_eq!(whom("cure restore hp for one ally", &team("Rain LB5% 500/900 9")).unwrap().name, "Cecil 900");
+    }
+
+    #[test]
+    fn who_cannot_revive_now_leaves_it_to_another() {
+        let units = "1 100 1200 Rosa LB0% 800/800 60 cmd=attack\n2 400 1200 Rain LB5% 0/900 9\n3 700 1200 Lid LB0% 700/700 50 cmd=attack\n";
+        let battle = format!("EncountBattleScene 900 1600\n0 450 300 Hornet 50/130 +target\n{units}4 700 1540 auto\n");
+        let menu = |raise: &str| format!("BattleAbilityMenuScene 900 1600\n0 450 200 mp 60\n1 450 400 {raise}\n2 90 1500 list_return\n");
+        let raise = "Raise Revive one ally from being KO'd mp 12 white 4";
+        let (first, second, target) = (menu(&format!("~{raise}")), menu(raise), format!("BattleMagicTargetSelectScene 900 1600\n{units}"));
+        let turn = |rosa: &str, lid: &str| {
+            let screen = std::cell::RefCell::new(battle.clone());
+            let next = [("s 100 1200 350", first.clone()), ("s 700 1200 950", second.clone()), ("Key(4)", battle.clone()), ("t 450 400", target.clone()), ("t 400 1200", battle.clone())];
+            let (mut s, asked) = crate::fake::game(&battle, move |cmd| {
+                if let Some((_, page)) = next.iter().find(|n| cmd.contains(n.0)) {
+                    *screen.borrow_mut() = page.clone();
+                }
+                screen.borrow().clone()
+            });
+            let own = |unit: &str, raise: &str| (unit.to_string(), skill(raise).into_iter().collect());
+            let mut q = Quest { menus: HashMap::from([own("Rosa 800", rosa), own("Lid 700", lid), own("Rain 900", "")]), ..Quest::new("", vec!["use white magic".into()]) };
+            s.turn(&mut q, false);
+            assert_eq!(q.wants[0].left, 0, "it counts for the objective");
+            let asked = asked.borrow();
+            asked.iter().flat_map(|a| a.split(';')).filter(|c| ["s ", "t ", "x ", "Key"].iter().any(|w| c.starts_with(w))).map(String::from).collect::<Vec<_>>()
+        };
+        let (rosa, lid, cast) = ("s 100 1200 350 1200 200", "s 700 1200 950 1200 200", ["t 450 400", "t 400 1200", "t 700 1200", "x 100 1200 0"]);
+        assert_eq!(turn(raise, raise), [&[rosa, "Key(4)", lid], &cast[..]].concat());
+        assert_eq!(turn("", &raise.replace("12", "20")), [&[lid, "Key(4)", lid, "Key(4)", lid], &cast[..]].concat(), "a kept menu with an old cost is read again");
+        assert_eq!(turn("", ""), [&[rosa, "Key(4)", lid, "Key(4)", rosa, "Key(4)", lid], &cast[..]].concat(), "kept menus without the spell are read again before the end");
+        let opens = |screen: String| {
+            let (mut s, asked) = crate::fake::game(&screen.clone(), move |_| screen.clone());
+            s.turn(&mut Quest { menus: HashMap::new(), ..Quest::new("", Vec::new()) }, false);
+            let asked = asked.borrow();
+            asked.iter().any(|a| a.contains("s 100"))
+        };
+        let well = battle.replace("0/900 9", "900/900 9");
+        let two = well.replace("4 700 1540 auto", "4 700 300 Wasp 40/40\n5 700 1540 auto");
+        assert_eq!([opens(well), opens(two.replace("Encount", "Wave")), opens(two)], [false, false, true], "menus open for several enemies on a map");
     }
 
     #[test]
@@ -1272,6 +1419,17 @@ mod tests {
         let edgar = fighters(&items(&["Kefka LB100% 1756/1756 90 cmd=attack", "Edgar LB9% 670/670 30 cmd=attack"]));
         let menus = HashMap::from([("Edgar 670".to_string(), menu(&["Tools Damage all enemies +LB", "Chainsaw Damage all enemies mp 12", "Auto Crossbow Damage all enemies mp 3"]))]);
         assert_eq!(fillers(&edgar, &menus, &[]), [(1, 2)], "the cheapest");
+        let menus = HashMap::from([
+            ("Edgar 670".to_string(), menu(&["Auto Crossbow Damage all enemies mp 3"])),
+            ("Xiao 900".to_string(), menu(&["Kick Damage all enemies mp 9"])),
+            ("Rosa 800".to_string(), menu(&["Cura Restore HP for all allies mp 7 white 3", "Tornado Kick Damage all enemies mp 4"])),
+        ]);
+        let turn = |rosa: &str, xiao: &str, many| light(&fighters(&items(&["Edgar LB9% 670/670 30 cmd=attack", xiao, rosa])), &menus, &[], many);
+        let (well, hurt, rich, poor) = ("Rosa LB0% 800/800 60 cmd=attack", "Rosa LB0% 400/800 60 cmd=attack", "Xiao LB9% 900/900 90 cmd=attack", "Xiao LB9% 900/900 89 cmd=attack");
+        assert_eq!(turn(well, rich, true), [(0, 0), (1, 0), (2, 1)]);
+        assert_eq!(turn(well, poor, true), [(0, 0), (2, 1)], "nine MP are much now");
+        assert_eq!(turn(hurt, poor, true), [(2, 0), (0, 0)], "who heals does not strike");
+        assert_eq!((turn(hurt, rich, false), turn(well, rich, false)), (vec![(2, 0)], vec![]), "one enemy");
     }
 
     #[test]
@@ -1280,7 +1438,7 @@ mod tests {
         let target = "BattleMagicTargetSelectScene 900 1600\n0 200 1200 Rain LB5% 5/9 18\n1 600 1200 Lasswell LB5% 9/9 20\n";
         let battle = "WaveBattleScene 900 1600\n0 700 1540 menu\n";
         let (mut s, asked) = crate::fake::script(menu, &[target, menu, battle]);
-        s.ally();
+        s.ally("cure");
         assert_eq!(*asked.borrow(), ["d 60 300", "m;t 200 1200;d 250 6000 1500", "d 60 300"], "who lacks HP");
         assert!(s.fights());
     }
@@ -1367,7 +1525,7 @@ mod tests {
     fn the_page_of_libra_is_closed_before_the_battle_goes_on() {
         let battle = "WaveBattleScene 900 1600\n0 700 1540 menu\n";
         let (mut s, asked) = crate::fake::script(crate::tests::LIBRA_PAGE, &[battle]);
-        s.ally();
+        s.ally("cure");
         assert_eq!((asked.borrow().len(), s.fights()), (1, true));
     }
 
@@ -1449,6 +1607,7 @@ mod tests {
         let area = |foes: &[&str]| far(&two, &enemies(&items(foes)), &team);
         assert!(area(&["Doga 5000/9000", "Hornet 9/9"]) && area(&["Hornet 9/9"]));
         assert!(!area(&["Doga 300/9000"]) && !area(&["Doga 5000/9000", "Unei 300/9000"]), "each of them counts");
+        assert_eq!([only(&team, &menus, Some(true)), only(&team, &menus, Some(false)), only(&team, &menus, None)], [Some(0), None, None], "one gauge is full, two have spells");
         let healer = HashMap::from([("Cecil 9".to_string(), menu(&["Moon's Protection Boost DEF and SPR for all allies +LB", "Blizzard Ice damage to one enemy mp 9 black 1"]))]);
         assert_eq!(impossible(&[kill(true)], &team[2..], &healer), Some(&kill(true)), "a limit burst that does not strike");
         assert_eq!(impossible(&[kill(false)], &team[2..], &healer), Some(&kill(false)), "5 MP are too few");

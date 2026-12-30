@@ -53,8 +53,10 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               other commands may follow; quote a name that holds a command word (map)
  play [QUEST] [all] [anyway]   play a quest from the open list (the lowest without all its
               stars) or a named one up to its reward, with its objectives: picks the strongest
-              companion, casts and evokes what they ask for, attacks in chains; tough enemies meet the best skills and healing;
-              walks an exploration and takes what lies there, also with keys. all = one after the
+              companion, casts and evokes what they ask for, attacks in chains, revives, cures
+              petrify and heals where a unit can (a heal for all allies); tough enemies meet the
+              best skills, several weak ones on a map cheap skills on all enemies; stops when an
+              ally stays down; walks an exploration and takes what lies there, also with keys. all = one after the
               other; anyway = although an objective or the HP speaks against it. No lapis or
               continues, an item only for an objective; stops at any question that it does not know.
               `play` alone goes on with what has begun. Takes the rest of the line
@@ -294,9 +296,10 @@ left: locked chest at 41,30: 0 keys
 `in 72x59` is the size of the room behind the door. Under `left` stands what a quest still wants, what needs a key, and
 what no open way leads to. Somebody who brings you to a room after a talk is a door too (`talk at 21,9, chest at ..`),
 and a talk that opens the way to something is on the plan, unless it starts a fight, costs a thing or belongs to a
-quest. A thing that is still there after a try comes again once at the end. The time is an estimate. Each line of the
-walk says what the thing gave, or else its first words; a line `also ..` belongs to the thing before, whose page opened
-late.
+quest. A walk that comes to nothing is repeated up to three times, and a thing that is still there comes again once at
+the end. The time is an estimate. Each line of the walk says what the thing gave, or else its first words, `taken` or
+`nothing happened`; a line `also ..` belongs to the thing before, whose page opened late. A thing before which a fight
+comes gets its line after the fight.
 `play` walks explorations by the same plan, but begins and ends no quests and takes no way that a talk opens. Then it goes
 to the goal.
 

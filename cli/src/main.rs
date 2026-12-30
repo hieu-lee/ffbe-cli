@@ -43,8 +43,10 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               other commands may follow; quote a name that holds a command word (map)
  play [QUEST] [all] [anyway]   play a quest from the open list (the lowest without all its
               stars) or a named one up to its reward, with its objectives: picks the strongest
-              companion, casts and evokes what they ask for, attacks in chains; tough enemies meet the best skills and healing;
-              walks an exploration and takes what lies there, also with keys. all = one after the
+              companion, casts and evokes what they ask for, attacks in chains, revives, cures
+              petrify and heals where a unit can (a heal for all allies); tough enemies meet the
+              best skills, several weak ones on a map cheap skills on all enemies; stops when an
+              ally stays down; walks an exploration and takes what lies there, also with keys. all = one after the
               other; anyway = although an objective or the HP speaks against it. No lapis or
               continues, an item only for an objective; stops at any question that it does not know.
               `play` alone goes on with what has begun. Takes the rest of the line

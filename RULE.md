@@ -401,6 +401,8 @@ boss that waits for such a talk is yours. The talk of a quest that it begins or 
 party that is ready.
 In an exploration it leaves the goal to you (`go goal`) or to `play`, which takes the rest but begins
 and ends no quests and takes no way that a talk opens. The rest of this section is for what it leaves.
+Both fight what comes on the way and stop when an ally stays down. Bring a unit with a heal for all allies, one that
+revives and one that cures petrify: they use it.
 
 The last line of a map screen lists the places with their tiles. `ffbe go chest`, `go harvest`,
 `go 25,13`; `ffbe map 20` draws the surroundings when a way is unclear.

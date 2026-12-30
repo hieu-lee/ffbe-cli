@@ -410,7 +410,6 @@ fn stops(rooms: &Rooms, world: &World, order: &Order, db: &Db) -> (Vec<Stop>, Ve
             stops.push(Stop { id: format!("g{room}:{},{}", at.0, at.1), what: "goal".into(), room, at, yes: false, goal: true });
         }
     }
-    stops.retain(|s| !order.skip.contains(&s.id));
     (stops, left)
 }
 
@@ -693,19 +692,23 @@ fn openers(rooms: &Rooms, world: &World, now: &BTreeMap<i32, Open>, stops: &[Sto
 
 /// The plan as text. For each stop a line "stop ID yes|no SECONDS WAY | what": the way is each door with the
 /// room and the tile behind it ("62,48>74:16,31", with "?" before ">" when it takes a talk), then the tile
-/// (`visit` takes it like that); yes: the thing's own question is answered with yes. Then "left ID what: why".
+/// (`visit` takes it like that); yes: the thing's own question is answered with yes. Then "left ID what: why". Before them
+/// "still ID" for each thing that is to be left out and is still there.
 fn text(rooms: &Rooms, start: Spot, world: &World, order: &Order, db: &Db) -> String {
-    let (mut stops, mut left) = stops(rooms, world, order, db);
+    let (stops, mut left) = stops(rooms, world, order, db);
+    let (mut skipped, mut stops): (Vec<Stop>, Vec<Stop>) = stops.into_iter().partition(|s| order.skip.contains(&s.id));
     // `play` leaves talks to the player.
     let open = open(rooms, world, !order.goal);
     if !order.goal {
         let mut openers = openers(rooms, world, &open, &stops, start);
-        openers.retain(|o| !order.skip.contains(&o.id) && !stops.iter().any(|s| (s.room, s.at) == (o.room, o.at)));
-        stops.extend(openers);
+        openers.retain(|o| !stops.iter().any(|s| (s.room, s.at) == (o.room, o.at)));
+        let (tried, new): (Vec<Stop>, Vec<Stop>) = openers.into_iter().partition(|o| order.skip.contains(&o.id));
+        skipped.extend(tried);
+        stops.extend(new);
     }
     let (plan, reached) = plan(&open, &stops, start);
     let place = |room: i32, (x, y): (i32, i32)| if room == start.0 { format!("{x},{y}") } else { format!("{x},{y} in {}x{}", rooms[&room].w, rooms[&room].h) };
-    let mut out = String::new();
+    let mut out: String = skipped.iter().map(|s| format!("still {}\n", s.id)).collect();
     for p in &plan {
         let s = &stops[p.stop];
         let legs: String = p.legs.iter().map(|((x, y), (room, to), talk)| format!("{x},{y}{}>{room}:{},{} ", if *talk { "?" } else { "" }, to.0, to.1)).collect();
@@ -918,6 +921,9 @@ mod tests {
         let world = World { on: [40].into(), items: [(106, 2)].into(), ..World::default() };
         assert_eq!(plan(&world, false), ["stop c3 no 2 0,0 | chest at 0,0", "left c5 locked chest at 5,0: 2 keys, opened by tour keys"]);
         assert_eq!(plan(&world, true).iter().filter(|l| l.starts_with("stop")).count(), 2);
+        let skip = Order { skip: ["c3".to_string(), "c4".to_string()].into(), ..Order::default() };
+        let left = planned(&script, (1, (3, 0)), &world, &skip, &Db::new(g.to_string()));
+        assert_eq!(left, ["still c3", "left c5 locked chest at 5,0: 2 keys, opened by tour keys"], "c4 is taken");
     }
 
     #[test]
@@ -1037,7 +1043,7 @@ mod tests {
         let wall = (0, (3, 0), true, 9, vec![], vec![]);
         assert_eq!(plan(vec![alone, wall, person(&[&say, &turn(1)]), gate.clone()], &Order::default()), [opener, shut], "who can be reached counts");
         let skip = Order { skip: ["o1:1,0".to_string()].into(), ..Order::default() };
-        assert_eq!(plan(vec![person(&[&say, &turn(1)]), gate], &skip), [shut]);
+        assert_eq!(plan(vec![person(&[&say, &turn(1)]), gate], &skip), ["still o1:1,0", shut]);
     }
 
     #[test]

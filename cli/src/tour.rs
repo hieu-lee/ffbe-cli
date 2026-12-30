@@ -22,7 +22,16 @@ pub struct Reply {
     /// What is left to take, in the order of the plan, and what stays and why. None: something else
     /// than the map is open.
     pub plan: Option<(Vec<Stop>, Vec<Left>)>,
+    /// What `tour` was told to leave out and is still there.
+    still: Vec<String>,
     pub screen: String,
+}
+
+impl Reply {
+    /// Whether the place still has this thing.
+    fn has(&self, id: &str) -> bool {
+        self.still.iter().any(|s| s == id) || self.plan.iter().any(|(stops, left)| stops.iter().any(|s| s.id == id) || left.iter().any(|l| l.id == id))
+    }
 }
 
 pub fn read(reply: &str) -> Reply {
@@ -39,6 +48,9 @@ pub fn read(reply: &str) -> Reply {
             r.plan.get_or_insert_default().0.push(stop);
         } else if let Some(left) = line.strip_prefix("left ").and_then(|l| l.split_once(' ')) {
             r.plan.get_or_insert_default().1.push(Left { id: left.0.into(), why: left.1.into() });
+        } else if let Some(id) = line.strip_prefix("still ") {
+            r.plan.get_or_insert_default();
+            r.still.push(id.into());
         } else if line == "nothing" {
             r.plan.get_or_insert_default();
         } else {
@@ -70,11 +82,6 @@ fn got(page: &Items) -> Option<String> {
     (!words.is_empty() && !page.iter().any(|i| i.3 == "[tuto_close_btn]")).then(|| format!("got: {}", words.join(", ")))
 }
 
-/// The same, or else the first line.
-fn gained(said: &[String]) -> String {
-    gives(said).unwrap_or_else(|| said.first().map_or("nothing happened".into(), |l| short(l)))
-}
-
 /// `tour plan` as it is printed.
 fn shown((stops, left): &(Vec<Stop>, Vec<Left>)) -> Vec<String> {
     let mut all: Vec<String> = stops.iter().enumerate().map(|(n, s)| format!("{} {}{} ({} s)", n + 1, doors(&s.way), s.what, s.seconds)).collect();
@@ -93,7 +100,7 @@ fn doors(way: &str) -> String {
 
 /// How often each thing was tried. One that is still there after a try comes again at the end, once.
 #[derive(Default)]
-pub struct Tries { of: HashMap<String, u32>, again: bool }
+pub struct Tries { of: HashMap<String, u32>, vain: HashMap<String, u32>, again: bool }
 
 impl Tries {
     pub fn count(&mut self, id: &str) {
@@ -102,6 +109,13 @@ impl Tries {
     /// Something came between.
     pub fn undo(&mut self, id: &str) {
         self.of.entry(id.into()).and_modify(|n| *n -= 1);
+    }
+    /// Whether a walk that came to nothing is no try: something can break it off, like a fight that begins. Three
+    /// times for each thing.
+    fn vain(&mut self, id: &str) -> bool {
+        let n = self.vain.entry(id.into()).or_insert(0);
+        *n += 1;
+        *n <= 3
     }
     /// How many of the things that were tried do not stay. A talk that opened a way ("o..") is none.
     fn taken(&self, left: &[Left]) -> usize {
@@ -115,6 +129,18 @@ impl Tries {
     }
 }
 
+/// The line about a thing after the walk to it, from what was said. `off`: the walk was broken off, then only what
+/// somebody gave counts.
+fn line(said: &[String], off: bool) -> Option<String> {
+    gives(said).or(said.first().filter(|_| !off).map(|l| short(l)))
+}
+
+fn say(line: String) {
+    println!("{line}");
+    #[cfg(test)]
+    tests::SAID.with_borrow_mut(|s| s.push(line));
+}
+
 impl Session {
     pub fn tour(&mut self, keys: bool, only_plan: bool) {
         let flags = if keys { " keys" } else { "" };
@@ -122,12 +148,13 @@ impl Session {
             self.settle_pending();
             let r = read(&self.dev.agent(&format!("tour{flags}")));
             let Some(plan) = r.plan else { die(&format!("tour: {}", r.error.unwrap_or("no reply from agent".into()))) };
-            shown(&plan).iter().for_each(|l| println!("{l}"));
+            shown(&plan).into_iter().for_each(say);
             return;
         }
         self.flush();
         let (start, mut tries, mut others) = (Instant::now(), Tries::default(), 0);
-        let mut now: Option<Stop> = None;
+        // Where the walk goes, and the thing before when it said nothing: whether its try was taken back.
+        let (mut now, mut silent): (Option<Stop>, Option<(Stop, bool)>) = (None, None);
         // What is open now may be a talk. A question in it was not raised by `tour`: it stays open.
         let mut reply = read(&self.dev.agent(&format!("visit ask ask;tour{flags}")));
         self.ran = true;
@@ -145,15 +172,30 @@ impl Session {
                 let said = std::mem::take(&mut reply.said);
                 reply.before.extend(said);
             }
-            gives(&reply.before).iter().for_each(|g| println!("  also {g}"));
-            match stop {
-                // A fight on the way is no try. A page is one: the thing may open it each time.
-                Some(stop) if fought || late => {
+            gives(&reply.before).iter().for_each(|g| say(format!("  also {g}")));
+            if let Some(stop) = stop {
+                // A fight on the way is no try, nor is a page that opened before it.
+                let off = fought || late;
+                if off {
                     tries.undo(&stop.id);
-                    gives(&reply.said).iter().for_each(|g| println!("{}: {g}", stop.what));
                 }
-                Some(stop) => println!("{}: {}", stop.what, gained(&reply.said)),
-                None => gives(&reply.said).iter().for_each(|g| println!("{g}")), // after a fight or a page
+                match line(&reply.said, off) {
+                    Some(line) => say(format!("{}: {line}", stop.what)),
+                    None => silent = Some((stop, off)),
+                }
+            } else {
+                gives(&reply.said).into_iter().for_each(say); // after a fight or a page
+            }
+            // Only a plan tells whether a thing that said nothing is still there.
+            if let Some((thing, off)) = silent.take_if(|_| reply.plan.is_some()) {
+                if !reply.has(&thing.id) {
+                    say(format!("{}: taken", thing.what));
+                } else if !off && tries.vain(&thing.id) {
+                    tries.undo(&thing.id);
+                    reply.plan = None; // it was made without this thing
+                } else if !off {
+                    say(format!("{}: nothing happened", thing.what));
+                }
             }
             let next = match reply.plan.take() {
                 None => "visit no no;".to_string(),
@@ -176,10 +218,10 @@ impl Session {
         };
         // Now with what was tried: it may still be there, or its way may be shut.
         let (still, mut left) = read(&self.dev.agent(&format!("tour{flags}"))).plan.unwrap_or((Vec::new(), last));
-        left.extend(still.into_iter().map(|s| Left { why: format!("{}: still there after two tries", s.what), id: s.id }));
+        left.extend(still.into_iter().map(|s| Left { why: format!("{}: still there after several tries", s.what), id: s.id }));
         let taken = tries.taken(&left);
-        println!("tour: {taken} taken, {} s{}", start.elapsed().as_secs(), if left.is_empty() { ", nothing left" } else { "" });
-        left.iter().for_each(|l| println!("left: {}", l.why));
+        say(format!("tour: {taken} taken, {} s{}", start.elapsed().as_secs(), if left.is_empty() { ", nothing left" } else { "" }));
+        left.iter().for_each(|l| say(format!("left: {}", l.why)));
         self.live = false;
     }
 
@@ -251,6 +293,13 @@ mod tests {
     use super::*;
     use crate::fake::script;
 
+    thread_local!(pub static SAID: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) });
+
+    /// The lines that `tour` has printed in this test, but the last ones, with the time.
+    fn said() -> Vec<String> {
+        SAID.take().into_iter().take_while(|l| !l.starts_with("tour: ")).collect()
+    }
+
     #[test]
     fn each_thing_takes_one_request_and_the_plan_comes_with_it() {
         let (mut s, asked) = script("", &[
@@ -317,6 +366,7 @@ mod tests {
         s.tour(false, false);
         let asked = asked.borrow();
         assert!(asked[3].contains("t 450 1280"), "the result is tapped on: {asked:?}");
+        assert_eq!(said(), ["chest at 61,41: Potion obtained."], "only after the fight");
         assert_eq!(asked[5..], ["visit no no;tour", "visit no no 61,41;tour c1", "tour", "tour"], "no try was used up");
     }
 
@@ -349,6 +399,36 @@ mod tests {
     }
 
     #[test]
+    fn a_walk_that_comes_to_nothing_is_no_try() {
+        let (one, two) = ("stop c1 no 5 61,41 | chest at 61,41\n", "stop c2 no 5 3,3 | chest at 3,3\n");
+        let off: &str = format!("still c1\n{two}").leak();
+        let (mut s, asked) = script("", &[one, off, one, "> Potion obtained.\nstop c2 no 5 3,3 | chest at 3,3\n", "nothing\n", "nothing\n", "nothing\n"]);
+        s.tour(false, false);
+        assert_eq!(asked.borrow()[1..], ["visit no no 61,41;tour c1", "visit no no;tour", "visit no no 61,41;tour c1", "visit no no 3,3;tour c1 c2", "tour", "tour"]);
+        assert_eq!(said(), ["chest at 61,41: Potion obtained.", "chest at 3,3: taken"]);
+        // Taken just before the fight.
+        let fight = "EncountBattleScene 900 1600\n0 450 200 battle_result\n";
+        let error: &str = format!("!no map to walk on is open\n{fight}").leak();
+        let (mut s, asked) = script("", &[one, error, fight, "MapScene 900 1600\nmap 9x9 at 1,1\n", "MapScene 900 1600\nmap 9x9 at 1,1\n", "nothing\n", "nothing\n", "nothing\n"]);
+        s.tour(false, false);
+        assert_eq!(asked.borrow()[5..], ["visit no no;tour", "tour", "tour"]);
+        assert_eq!(said(), ["chest at 61,41: taken"], "known after the fight");
+        // The plan comes one reply later.
+        let (page, map) = ("MapScene 900 1600\n0 98 1510 menu\nmap 9x9 at 1,1\n", "stop c1 no 5 61,41 | chest at 61,41\n");
+        let error: &str = format!("!no map to walk on is open\n{page}").leak();
+        let (mut s, asked) = script("", &[one, error, page, map, "nothing\n", "nothing\n", "nothing\n", "nothing\n"]);
+        s.tour(false, false);
+        assert_eq!(asked.borrow()[1..6], ["visit no no 61,41;tour c1", "d 300 5000", "visit no no;tour c1", "visit no no;tour", "tour"]);
+        assert_eq!(said(), [""; 0]);
+        // One that never opens: three walks more, and one at the end.
+        let (walk, plan, still) = ("visit no no 61,41;tour c1", "visit no no;tour", "still c1\n");
+        let (mut s, asked) = script("", &[one, still, one, still, one, still, one, still, one, still, one]);
+        s.tour(false, false);
+        assert_eq!(asked.borrow()[1..], [walk, plan, walk, plan, walk, plan, walk, "tour", walk, "tour"]);
+        assert_eq!(said(), ["chest at 61,41: nothing happened"; 2]);
+    }
+
+    #[test]
     fn a_page_that_opens_before_the_first_step_is_no_try() {
         let chest = "stop c1 no 5 61,41 | chest at 61,41\n";
         let page = "EquipItemDetailScene 900 1600\n0 450 90 Murasame\n1 450 1400 ok\n";
@@ -365,16 +445,20 @@ mod tests {
         assert_eq!((r.error.as_deref(), &r.said[..], r.plan, r.screen.as_str()), (Some("asks"), &["one".to_string()][..], None, "MapScene 900 1600\n0 1 2 Yes\n"));
         let r = read(">> got: Potion x3\n> one\nnothing\n");
         assert_eq!((r.before, r.said), (vec!["got: Potion x3".to_string()], vec!["one".to_string()]));
+        let r = read("still c1\nstill c2\n");
+        assert_eq!(r.plan, Some((Vec::new(), Vec::new())));
+        let r = read("still c1\nstop c2 no 5 3,3 | chest at 3,3\nleft c3 chest at 1,1: no way there now\n");
+        assert_eq!(["c1", "c2", "c3", "c4"].map(|id| r.has(id)), [true, true, true, false]);
         assert_eq!(read("nothing\n").plan, Some((Vec::new(), Vec::new())));
     }
 
     #[test]
     fn the_line_of_a_thing_says_what_it_gave() {
-        let said = |l: &[&str]| gained(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        assert_eq!(said(&["It appears to be locked.", "Deshell obtained."]), "Deshell obtained.");
-        assert_eq!(said(&["Oh dear,<br>my hammer. "]), "Oh dear, my hammer.");
-        assert_eq!(said(&["Hm.", "got: Potion x3"]), "got: Potion x3");
-        assert_eq!(said(&[]), "nothing happened");
+        let said = |l: &[&str]| gives(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(said(&["It appears to be locked.", "Deshell obtained."]).as_deref(), Some("Deshell obtained."));
+        let hammer = ["Oh dear,<br>my hammer. ".to_string()];
+        assert_eq!([line(&hammer, false).as_deref(), line(&hammer, true).as_deref(), line(&[], false).as_deref()], [Some("Oh dear, my hammer."), None, None]);
+        assert_eq!(said(&["Hm.", "got: Potion x3"]).as_deref(), Some("got: Potion x3"));
         let page = |s: &str| got(&parse_screen(s));
         assert_eq!(page("EquipItemDetailScene 900 1600\n0 450 90 Murasame\n1 450 300 [equip_1]\n2 450 500 ATK 61\n3 450 1400 ok\n").as_deref(), Some("got: Murasame, ATK 61"));
         assert_eq!(["0 450 200 Tap a door.\n1 450 1400 [tuto_close_btn]", "0 450 1400 ok"].map(|p| page(&format!("PictureTutoScene 900 1600\n{p}\n"))), [None, None]);
