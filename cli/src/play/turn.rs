@@ -1,6 +1,7 @@
 //! `turn`: one turn of a battle as it was planned by hand. Every command is set and checked before the first unit acts,
 //! and a unit that is not named does not act: the game may still hold its command of an earlier turn.
 
+use super::salvo::spoken;
 use super::*;
 
 /// How long the attacks of the enemies may take until the next turn.
@@ -248,10 +249,9 @@ impl Session {
         let names = units(&team.iter().collect::<Vec<_>>(), &companion);
         let (mut all, mut asked) = (vec![0; parts.len()], Vec::new());
         for (n, (p, skill)) in parts.iter().zip(skills).enumerate() {
-            // An esper is no attack of the unit; the tables have abilities with the names of theirs.
             let name = match (&p.what, skill) {
-                (What::Attack, _) => format!("unit {}", names[p.place - 1]),
-                (_, Some(skill)) if !skill.esper => format!("row {}", spelled(&skill.text)),
+                (What::Attack, _) => spoken(None, &names[p.place - 1]),
+                (_, Some(skill)) => spoken(Some(skill), ""),
                 _ => String::new(),
             };
             match p.frame {

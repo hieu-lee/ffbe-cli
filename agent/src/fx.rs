@@ -661,6 +661,25 @@ pub fn skill(db: &Db, id: &str, depth: u8, refs: &mut Vec<String>) -> String {
     o + &weaker + &only
 }
 
+/// How many times ATK²/DEF (or MAG²/SPR) a skill deals, from its line: 1.87 for "enemies: phys x1.4 7hit ignore 25% DEF".
+/// A limit burst counts as at its first level, as nobody knows here how far it is; where the line does not tell that, as about
+/// two thirds.
+pub fn power(line: &str) -> f32 {
+    let number = |s: &str| s[..s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len())].parse::<f32>().ok();
+    let (line, levels) = line.split_once("; L1:").unwrap_or((line, ""));
+    let first = levels.split(' ').find_map(|w| number(w.strip_prefix('x')?));
+    let one = |effect: &str| {
+        let after = |word: &str| number(effect.split_once(word)?.1);
+        let hybrid = || Some((after(" ATK x")? + after("/MAG x")?) / 2.0);
+        let deals = ["phys x", "mag x", "hybrid x"].iter().find_map(|k| after(k)).or_else(hybrid)?;
+        let ignored = effect.split_once(" ignore ").and_then(|i| number(i.1)).unwrap_or(0.0).min(99.0);
+        Some((deals, deals / (1.0 - ignored / 100.0)))
+    };
+    let all: Vec<(f32, f32)> = line.split("; ").filter_map(one).collect();
+    let grown = first.zip(all.first()).map_or(if levels.contains("other effects") { 0.65 } else { 1.0 }, |(first, now)| first / now.0);
+    all.iter().map(|d| d.1).sum::<f32>() * grown
+}
+
 /// "; L1: 12900LB x150, L40: x150" = cost and damage of a limit burst at the levels (level, cost,
 /// effects) before the last one, as far as they differ from it: the words of the effects that are
 /// others there, of more than three only the damage ("x500 other effects").
@@ -750,6 +769,19 @@ mod tests {
         let (db, mut refs, mut o) = (Db::new(String::new()), Vec::new(), String::new());
         fx(&db, &mut refs, params).render(template, &mut o);
         tidy(&o)
+    }
+
+    #[test]
+    fn the_power_of_a_skill_is_read_from_its_line() {
+        let round = |line| (power(line) * 100.0).round() / 100.0;
+        assert_eq!(round("3MP; enemies: phys x1.3 5hit"), 1.3);
+        assert_eq!(round("12MP; enemies: phys x1.4 7hit ignore 25% DEF"), 1.87);
+        assert_eq!(round("1200LB; 1 enemy: phys x2.9 12hit; L1: x2.2"), 2.2);
+        assert_eq!(round("1400LB; enemies: phys x3.35 12hit; inflict poison+59%; L1: 1300LB x2.4 poison+40%"), 2.4);
+        assert_eq!(round("9MP; 1 enemy: phys x1 fire; mag x2 ice"), 3.0);
+        assert_eq!(round("900LB; 1 enemy: hybrid 9hit ATK x2/MAG x3"), 2.5);
+        assert_eq!(round("900LB; 1 enemy: phys x2 9hit; L1: other effects"), 1.3);
+        assert_eq!(round("7MP; allies: HP+600"), 0.0);
     }
 
     #[test]

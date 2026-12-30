@@ -342,9 +342,13 @@ Zadehl Westersands - Bug Territory
 ```
 
 `NOT COVERED` = `play` cannot do it and does not start (without `anyway`). It does not depart either when nobody in the party
-could do what is asked for when their menus were seen last; the same command once more departs, and looks again. An enemy that has to fall to a limit burst is first brought to 45% of its HP, with cheap skills of many hits
-on one frame, which fill the gauges best; then the full gauges are spent one after the other until it falls. When several
-bursts are asked for, they wait for each other in the last wave and come on one frame, as the first could end it. `play`
+could do what is asked for when their menus were seen last; the same command once more departs, and looks again. An enemy that has to fall to a limit burst is hurt first,
+until all full gauges together, the companion's too, surely end it: then all of them are set and go off in one chain, on
+the frames of the solver. What they take is reckoned from the blows before (how much HP one time ATK²/DEF took), and for the
+companion from its ATK in the list and the enemy's DEF in the tables; a fifth is left as a margin. Before anything is known,
+45% of the HP counts. While gauges are missing, cheap skills of many hits fill them, as many as the enemy stands; after
+three turns with less than a full volley `play` says that it cannot wait any longer, and strikes. When several
+bursts are asked for, they wait for each other in the last wave and come at once, as the first could end it. `play`
 does not poison who has to fall to something else or must not fall yet, unless an objective can be met in no other way.
 
 `ffbe tour` takes all of a town or an exploration in one call: the agent reads the rooms, doors, chests, harvest

@@ -600,6 +600,8 @@ struct Session {
     ran: bool,
     /// Since when `play` only waits.
     waiting: Option<std::time::Instant>,
+    /// What the solver answered in this turn of `play`, by the question.
+    solved: std::cell::RefCell<HashMap<String, String>>,
 }
 
 impl Session {
@@ -1038,7 +1040,7 @@ fn main() {
         dev.start();
     }
     let fresh = connected(&*dev, needs, &hold);
-    let mut s = Session { dev, printed: parse_screen(&last), screen: last, live: false, queue: Vec::new(), coords, ran: false, waiting: None };
+    let mut s = Session { dev, printed: parse_screen(&last), screen: last, live: false, queue: Vec::new(), coords, ran: false, waiting: None, solved: Default::default() };
     if let Some(live) = fresh {
         s.accept(live);
     }

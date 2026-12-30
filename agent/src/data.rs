@@ -1503,6 +1503,15 @@ fn attack_in<T>(root: &str, q: &str, decode: impl Fn(&str) -> Option<T>) -> Opti
     found.iter().find_map(|m| Some((format!("{} {} {}", m.id, m.kind.tag, m.name), decode(&db.mst(m.kind.mst.0, m.kind.mst.1).get(&m.id))?)))
 }
 
+/// See `fx::power`, for what `attack` found: "201420 abi Auto Crossbow". The normal attack of a unit has 1.
+pub fn power(found: &str) -> f32 {
+    match found.split(' ').collect::<Vec<_>>()[..] {
+        [_, "unit", ..] => 1.0,
+        [id, ..] => crate::fx::power(&skill(&Db::kept(&package_dir()), id, 0, &mut Vec::new())),
+        _ => 0.0,
+    }
+}
+
 /// The skill in this row of a menu in battle: "blizzard ice damage to one enemy mp 3 black 1", ".. +lb". The one with this
 /// description counts, and of these the one with this cost, as there are namesakes (forms of a unit, monsters), else
 /// the longest name. The forms of a unit can share a limit burst with other frames; its number is that of the form: an

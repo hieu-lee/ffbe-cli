@@ -128,13 +128,17 @@ fn effect(row: &str) -> Option<i32> {
 /// `taps row TEXT / unit NAME / finish row TEXT ..`: when each unit of a turn is tapped. Attacks with many hits build
 /// the chain, and the one with the fewest lands on its top unless another one is marked. What deals no damage comes
 /// first, so that a break or a boost counts for all of them. The first line tells what each is, '-' = no attack, '?' = the
-/// tables do not tell: it is tapped at once, and nobody waits for it.
+/// tables do not tell: it is tapped at once, and nobody waits for it. The last line, "deals 5.61 0 4.20 last @95", tells what
+/// comes of each with this chain, in multiples of ATK²/DEF, and when the last hit comes. `taps close ..`: all of them are tapped before the first one hits, as that can
+/// end the wave; `taps same ..`: on one frame.
 pub fn turn(q: &str, speed: Option<u32>) -> String {
+    let (when, q) = [("close ", When::Close), ("same ", When::Same)].into_iter().find_map(|(word, when)| Some((when, q.strip_prefix(word)?))).unwrap_or((When::Best, q));
     let parts = marked(q);
     let found: Vec<Option<(String, Attack)>> = parts.iter().map(|p| data::attack(p.1, attack).filter(|f| whole(p.1, &f.0))).collect();
     let others: Vec<Option<i32>> = parts.iter().zip(&found).map(|(p, f)| if f.is_some() || p.1.starts_with("unit ") { None } else { data::attack(p.1, effect).map(|e| e.1) }).collect();
     let marks: Vec<bool> = parts.iter().map(|p| p.0).collect();
-    order_turn(&found, &marks, &others, speed.unwrap_or(1))
+    let powers: Vec<f32> = found.iter().map(|f| f.as_ref().map_or(0.0, |f| data::power(&f.0))).collect();
+    order_turn(&found, &marks, &others, &powers, speed.unwrap_or(1), when)
 }
 
 /// Whether what was found for "unit NAME" has just this name: "Dark" is a player, whose companion stands there, and not
@@ -149,8 +153,8 @@ fn marked(q: &str) -> Vec<(bool, &str)> {
     q.split('/').map(str::trim).map(|p| p.strip_prefix("finish ").map_or((false, p), |p| (true, p))).collect()
 }
 
-/// `others`: when the last effect of each has come that is no attack.
-fn order_turn(found: &[Option<(String, Attack)>], marks: &[bool], others: &[Option<i32>], speed: u32) -> String {
+/// `others`: when the last effect of each has come that is no attack; `powers`: what each deals without a chain.
+fn order_turn(found: &[Option<(String, Attack)>], marks: &[bool], others: &[Option<i32>], powers: &[f32], speed: u32, when: When) -> String {
     let places: Vec<usize> = (0..found.len()).filter(|i| found[*i].is_some()).collect();
     let mut attacks: Vec<Attack> = found.iter().flatten().map(|a| a.1.clone()).collect();
     let marked = places.iter().position(|i| marks[*i]);
@@ -159,7 +163,7 @@ fn order_turn(found: &[Option<(String, Attack)>], marks: &[bool], others: &[Opti
     if let Some(i) = last {
         attacks[i].weight = 10.0;
     }
-    let mut plan = plan(&attacks, speed);
+    let mut plan = plan(&attacks, speed, when);
     let start = plan.taps.iter().zip(&attacks).map(|(t, a)| *t as i32 + a.lead).min().unwrap_or(0);
     let wait = others.iter().flatten().max().map_or(0, |b| (b + 1 - start).max(0)) as u32;
     let mut taps = vec![0; found.len()];
@@ -170,7 +174,9 @@ fn order_turn(found: &[Option<(String, Attack)>], marks: &[bool], others: &[Opti
     });
     let weak = last.is_some_and(|l| attacks[l].crowded() && plan.mults.iter().any(|m| *m > plan.mults[l]));
     let note = if weak { ", the finish gets less: its own hits follow each other, and that breaks a chain" } else { "" };
-    format!("{}\n{plan}{note}\n", found.iter().enumerate().map(name).collect::<Vec<_>>().join(" / "))
+    let end = places.iter().zip(&attacks).map(|(i, a)| plan.taps[*i] as i32 + a.lead + a.hits.iter().map(|h| h.tick).max().unwrap_or(0)).max().unwrap_or(0);
+    let deals: String = powers.iter().enumerate().map(|(i, p)| format!(" {:.2}", p * places.iter().position(|n| *n == i).map_or(1.0, |n| plan.mults[n]))).collect();
+    format!("{}\n{plan}{note}\ndeals{deals} last @{end}\n", found.iter().enumerate().map(name).collect::<Vec<_>>().join(" / "))
 }
 
 impl Attack {
@@ -233,18 +239,33 @@ fn play(attacks: &[Attack], taps: &[i32]) -> Plan {
     p
 }
 
+/// When the attackers may be tapped.
+#[derive(Clone, Copy, PartialEq)]
+pub enum When {
+    Best,
+    /// The last tap comes before the first hit.
+    Close,
+    /// All on one frame.
+    Same,
+}
+
 /// Best tap times for the attackers at battle speed 1-3. A tap can arrive one frame early or
 /// late, so a time counts with its neighbours.
-pub fn plan(attacks: &[Attack], speed: u32) -> Plan {
+pub fn plan(attacks: &[Attack], speed: u32, when: When) -> Plan {
     let speed = speed.clamp(1, 3) as i32;
     let mut taps: Vec<i32> = Vec::new();
-    let gain = |taps: &[i32]| play(&attacks[..taps.len()], taps).mults.iter().zip(attacks).map(|(m, a)| m * a.weight).sum::<f32>();
+    let far = |taps: &[i32]| {
+        let first = taps.iter().zip(attacks).map(|(t, a)| t + a.lead + a.hits[0].tick).min();
+        first <= taps.iter().copied().max()
+    };
+    let deal = |taps: &[i32]| play(&attacks[..taps.len()], taps).mults.iter().zip(attacks).map(|(m, a)| m * a.weight).sum::<f32>();
+    let gain = |taps: &[i32]| if when == When::Close && far(taps) { 0.0 } else { deal(taps) };
     for round in 0..3 {
         for u in 0..attacks.len() {
             if round == 0 {
                 taps.push(0);
             }
-            if u == 0 {
+            if u == 0 || when == When::Same {
                 continue;
             }
             let end = |a: &Attack| a.lead + a.hits.iter().map(|h| h.tick).max().unwrap_or(0);
@@ -311,7 +332,7 @@ pub fn command(q: &str, speed: Option<u32>) -> String {
         return "!chain: 2 to 6 attacks expected, for example chain bolting strike / 100000202\n".into();
     }
     let note = if speed.is_none() { "planned for speed x1: the speed of the game cannot be read now\n" } else { "" };
-    format!("{}\n{}\n{note}", names.join(" / "), plan(&attacks, speed.unwrap_or(1)))
+    format!("{}\n{}\n{note}", names.join(" / "), plan(&attacks, speed.unwrap_or(1), When::Best))
 }
 
 #[cfg(test)]
@@ -332,7 +353,7 @@ mod tests {
         let many = |id: &str| Some((format!("{id} abi Bolting Strike"), get(BOLTING)));
         let one = || Some(("9 unit Cecil".to_string(), attack(&row("4", "0", "0,0,0,0,0,0,0,0", "42:100:2:2")).unwrap()));
         let taps = |found: &[Option<(String, Attack)>], marks: &[bool], others: &[Option<i32>]| {
-            let text = order_turn(found, marks, others, 1);
+            let text = order_turn(found, marks, others, &vec![2.0; found.len()], 1, When::Best);
             let (names, taps) = text.split_once('\n').unwrap();
             (names.to_string(), taps.split(':').next().unwrap().split(" @").skip(1).map(|t| t.parse().unwrap()).collect::<Vec<i32>>())
         };
@@ -347,11 +368,21 @@ mod tests {
         assert_eq!(marked("row fire fire damage mp 3 / finish unit Finish Xiao"), [(false, "row fire fire damage mp 3"), (true, "unit Finish Xiao")]);
         // One whose hits come on frames that follow each other cannot stand on the top.
         let burst = Some(("7 lb Mugen".to_string(), attack(&row("4", "0", "0,0,0,0,0,0,0,0", &(42..52).map(|f| format!("{f}:10:2:2")).collect::<Vec<_>>().join("-"))).unwrap()));
-        assert!(order_turn(&[burst, many("1"), many("2")], &[true, false, false], &[None; 3], 1).ends_with("the finish gets less: its own hits follow each other, and that breaks a chain\n"));
-        assert!(!order_turn(&[one(), many("1"), many("2")], &[false; 3], &[None; 3], 1).contains("less"));
-        assert!(!order_turn(&[many("1"), many("2")], &[true, false], &[None; 2], 1).contains("less"), "a little less for another reason");
+        assert!(order_turn(&[burst, many("1"), many("2")], &[true, false, false], &[None; 3], &[1.0; 3], 1, When::Best).contains("the finish gets less: its own hits follow each other, and that breaks a chain\n"));
+        assert!(!order_turn(&[one(), many("1"), many("2")], &[false; 3], &[None; 3], &[1.0; 3], 1, When::Best).contains("less"));
+        assert!(!order_turn(&[many("1"), many("2")], &[true, false], &[None; 2], &[1.0; 2], 1, When::Best).contains("less"), "a little less for another reason");
         assert!(taps(&[one(), many("1")], &[false, true], &[None; 2]).0.starts_with("9 unit Cecil / finish 1"));
         assert_eq!(taps(&[None, one()], &[false; 2], &[None; 2]), ("? / 9 unit Cecil".into(), vec![0, 0]), "alone it needs no chain");
+        // What may end the wave with its first hit comes when all are tapped.
+        let long = || Some(("3 lb Tools".to_string(), attack(&row("4", "0", "0,0,0,0,0,0,0,0", "5:14:2:2-20:14:2:2-35:14:2:2-50:14:2:2-65:14:2:2-80:14:2:2-95:14:2:2")).unwrap()));
+        let late = |when| {
+            let text = order_turn(&[long(), long(), one()], &[false; 3], &[None; 3], &[1.0; 3], 1, when);
+            text.split(':').next().unwrap().split(" @").skip(1).map(|t| t.parse::<i32>().unwrap()).max().unwrap()
+        };
+        let first = 13 + 5;
+        assert!(late(When::Best) >= first && late(When::Close) < first, "{} {} {first}", late(When::Best), late(When::Close));
+        assert_eq!(late(When::Same), 0);
+        assert!(order_turn(&[None, one()], &[false; 2], &[None; 2], &[0.0, 1.5], 1, When::Best).ends_with("\ndeals 0.00 1.50 last @55\n"));
         assert_eq!(taps(&[None, None], &[false; 2], &[Some(50), None]), ("- / ?".into(), vec![0, 0]));
         assert_eq!(effect(r#"{"Af2Pc0Jz":"4","PI18xnkD":"10@0","a9DvZ70c":"60:100:2:2@40:50:2:2-90:50:2:2"}"#), Some(103));
         assert_eq!(effect("{}"), Some(13));
@@ -400,7 +431,7 @@ mod tests {
         assert_eq!((burst.lead + 509, burst.sure), (566, true), "measured in battle");
         let twice = get(BOLTING).then(&get(BOLTING));
         let finish = Attack { limit: 200, weight: 10.0, ..burst };
-        let p = plan(&[twice.clone(), twice, finish], 1);
+        let p = plan(&[twice.clone(), twice, finish], 1, When::Best);
         assert_eq!((p.mults[2], p.peak), (6.0, 6.0));
         // It is tapped first, because it takes longest.
         assert_eq!(p.taps[2], 0);
@@ -431,20 +462,20 @@ mod tests {
 
     #[test]
     fn same_family_taps_together_and_sparks() {
-        let p = plan(&[get(BOLTING), get(BOLTING)], 1);
+        let p = plan(&[get(BOLTING), get(BOLTING)], 1, When::Best);
         assert_eq!((p.taps, p.hits, p.chain, p.sparks), (vec![0, 0], 18, 17, 9));
     }
 
     #[test]
     fn walking_unit_is_tapped_11_ticks_earlier() {
         let walk = BOLTING.replace(r#""Af2Pc0Jz":"4""#, r#""Af2Pc0Jz":"1""#);
-        assert_eq!(plan(&[get(BOLTING), get(&walk)], 1).taps, [11, 0]);
+        assert_eq!(plan(&[get(BOLTING), get(&walk)], 1, When::Best).taps, [11, 0]);
     }
 
     #[test]
     fn unequal_families_line_up() {
         // The first hits are 28 ticks apart and both have a 6 tick rhythm.
-        let p = plan(&[get(BOLTING), get(EQUITY)], 1);
+        let p = plan(&[get(BOLTING), get(EQUITY)], 1, When::Best);
         assert_eq!((p.taps, p.hits), (vec![22, 0], 17));
         assert_eq!((p.chain, p.sparks), (16, 8));
     }
@@ -454,7 +485,7 @@ mod tests {
         let a = get(BOLTING);
         let two = a.clone().then(&a);
         assert_eq!((two.hits[9].tick, two.hits[17].tick), (95, 143));
-        let p = plan(&[two.clone(), two], 1);
+        let p = plan(&[two.clone(), two], 1, When::Best);
         assert_eq!((p.taps, p.chain), (vec![0, 0], 35));
     }
 }
