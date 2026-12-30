@@ -110,9 +110,15 @@ fn need<'a>(name: &str, x: Option<&'a str>) -> &'a str {
     x.unwrap_or_else(|| die(&format!("{name}: missing argument")))
 }
 
+/// Where the files of the game in this folder are kept ("" = no folder was named): what one game
+/// shows must not give the ids of another one.
+fn cache_of(game: &str) -> PathBuf {
+    PathBuf::from(var("HOME", "/tmp")).join(".cache/ffbe").join(game.trim_end_matches('/').replace('/', "_"))
+}
+
 /// A file that this program keeps between runs.
 fn cached(name: &str) -> PathBuf {
-    let dir = std::env::var_os("FFBE_CACHE").map_or_else(|| PathBuf::from(var("HOME", "/tmp")).join(".cache/ffbe"), PathBuf::from);
+    let dir = std::env::var_os("FFBE_CACHE").map_or_else(|| cache_of(&var("FFBE_PC", "")), PathBuf::from);
     let _ = std::fs::create_dir_all(&dir);
     dir.join(name)
 }
@@ -1128,6 +1134,13 @@ mod tests {
         let s = "MapScene 900 1552\n0 112 70 skip\nmap 29x24 at 14,11: exit 13,13\n";
         assert_eq!(render(s, false), "Map\n0 skip\nmap 29x24 at 14,11: exit 13,13\n");
         assert_eq!(parse_screen(s).len(), 1);
+    }
+
+    #[test]
+    fn each_folder_of_the_game_has_its_own_cache() {
+        let [none, game, same, copy] = ["", "/mnt/c/Games/Exvius", "/mnt/c/Games/Exvius/", "/mnt/c/Games/Exvius-test"].map(cache_of);
+        assert!(none.ends_with(".cache/ffbe") && game.ends_with(".cache/ffbe/_mnt_c_Games_Exvius"));
+        assert!(game == same && game != copy);
     }
 
     #[test]

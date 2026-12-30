@@ -1,6 +1,6 @@
 //! Agent for FFBE (cocos2d-x 3.16, libgame.so arm64): inside the Android app (`phone`), or beside
 //! the Windows port of the game (`pc`). Reads the scene graph with fault-safe memory reads and
-//! serves a compact text view on 127.0.0.1:47123. Offsets come from the exported getters of the
+//! serves a compact text view on 127.0.0.1:47123 (Windows: see `port_of`). Offsets come from the exported getters of the
 //! shipped libgame.so.
 
 mod chain;
@@ -2305,6 +2305,14 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
     }
 }
 
+/// The port of the agent for the game in this folder. Every folder has its own: a copy of the game,
+/// for tests, must not answer for the one that is played.
+#[cfg(any(windows, test))]
+fn port_of(folder: &str) -> u16 {
+    let hash = folder.to_lowercase().bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    47200 + (hash % 1000) as u16
+}
+
 /// One request per connection: ';'-separated commands in, their replies out (on an error:
 /// the error, then the current screen). "q" stops the server so that a newer agent can
 /// take the port.
@@ -2357,6 +2365,14 @@ mod tests {
     fn decoration_is_not_reported() {
         assert!(["battle_unit_wait", "battle_unit_off", "unit_exp_gauge", "unit_status_up_mini", "battle_icon_buff_attack", "battle_icon_debuff_mind", "commonR_AreaTitle_dungeon-2", "Expedition_TitleSub_Plate"].iter().all(|f| decor(f)));
         assert!(["unit_wait_icon_on", "battle_com_auto_btn", "quest_missionstar_mini"].iter().all(|f| !decor(f)));
+    }
+
+    #[test]
+    fn each_folder_of_the_game_has_its_own_port() {
+        let [game, same, copy, other] = [r"C:\Users\me\Exvius", r"c:\users\me\exvius", r"C:\Users\me\Exvius-test", r"C:\Users\me\ReVision"].map(port_of);
+        assert_eq!(game, same);
+        assert!(game != copy && game != other && copy != other);
+        assert!((47200..48200).contains(&game));
     }
 
     #[test]

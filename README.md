@@ -344,23 +344,23 @@ during development.
 | `FFBE_ADB` | `/mnt/c/Program Files/BlueStacks_polar/HD-Adb.exe` (WSL plus BlueStacks) |
 | `FFBE_SERIAL` | `127.0.0.1:6610` |
 | `FFBE_PKG` | `com.exvius.offline.test` |
-| `FFBE_CACHE` | `~/.cache/ffbe` (last screen, the agent `.so` to push) |
+| `FFBE_CACHE` | `~/.cache/ffbe` (last screen, the agent `.so` to push), with `FFBE_PC` a folder in it for each game |
 
 The Windows version has to be newer than 0.2.13-2, which takes no touches from other programs. The CLI
 runs in WSL and puts its agent into `ffbe-cli/` in the folder of the game. The window may be covered and
 needs no focus; minimised, the game sleeps, and the next command brings it back. The mouse stays free, but a
 click into the window counts as a touch as well.
 
-The Windows version of FFBE ReVision is another game in a folder of its own. Give each game its own cache:
+The Windows version of FFBE ReVision is another game in a folder of its own:
 
 ```
-FFBE_PC=/mnt/c/Users/$USER/ReVision FFBE_CACHE=~/.cache/ffbe-rv ffbe
+FFBE_PC=/mnt/c/Users/$USER/ReVision ffbe
 ```
 
 Everything that works on the screen works there, and `i` for what the tables of the game hold: units, abilities, gear,
 materia, recipes, espers, quests with their objectives. The rest is on the server. So `own`, `st`, `opt`, `i banner`, `i event`
 and the filters `/new`, `/board`, `/drop`, `/banner`, `/ai` and `/hpN` say that they cannot know, `i monster` has only its kind and text (no HP, resistances, drops or AI), and `to`
-finds no banners and no folders of the vortex. Both games can run at the same time.
+finds no banners and no folders of the vortex. Both games, and copies of them in other folders, can run at the same time.
 
 For the emulator, enable ADB in the BlueStacks settings first. For portrait fullscreen on BlueStacks Desktop,
 close BlueStacks and set `bst.freeform_launch="0"` in `Users/<SID>/user.conf` under its data
@@ -368,7 +368,7 @@ directory. This affects all apps. Resizing after launch can crop or freeze the g
 
 ## How it works
 
-- `agent/` serves `127.0.0.1:47123` (47124 for FFBE ReVision). In the app it is a `cdylib` loaded with `cmd activity
+- `agent/` serves `127.0.0.1:47123` (for a Windows version a port of its folder, 47200 to 48199). In the app it is a `cdylib` loaded with `cmd activity
   attach-agent` (`phone.rs`). For the Windows version, which runs the same `libgame.so`, it is a
   program of its own (`pc.rs`): it reads the memory of the game from outside, and a Windows task starts
   it, and with it the game, on the desktop. It walks `Director::_runningScene`, projects
