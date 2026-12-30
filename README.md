@@ -343,7 +343,9 @@ Zadehl Westersands - Bug Territory
 
 `NOT COVERED` = `play` cannot do it and does not start (without `anyway`). It does not depart either when nobody in the party
 could do what is asked for when their menus were seen last; the same command once more departs, and looks again. An enemy that has to fall to a limit burst is first brought to 45% of its HP, with cheap skills of many hits
-on one frame, which fill the gauges best; then the full gauges are spent one after the other until it falls.
+on one frame, which fill the gauges best; then the full gauges are spent one after the other until it falls. When several
+bursts are asked for, they wait for each other in the last wave and come on one frame, as the first could end it. `play`
+does not poison who has to fall to something else or must not fall yet, unless an objective can be met in no other way.
 
 `ffbe tour` takes all of a town or an exploration in one call: the agent reads the rooms, doors, chests, harvest
 points and people of the whole place from the scripts that the game has loaded, with the switches that say what is taken,

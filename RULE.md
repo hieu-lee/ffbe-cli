@@ -85,7 +85,7 @@ the slow objective is done. If a hit would kill too soon, let the others `defend
 
 | Objective | How |
 | --- | --- |
-| Use a limit burst, "N or more" | Wait until `LB100%`, then `sw UNIT r250 t +LB t UNIT`. Fill faster with skills that fill LB (`i UNIT /LB+`) and by defending while foes attack |
+| Use a limit burst, "N or more" | Wait until `LB100%`, then `sw UNIT r250 t +LB t UNIT`. Fill faster with skills that fill LB (`i UNIT /LB+`) and by defending while foes attack. In the last wave wait until enough gauges are full and use them together: the first one can end it |
 | Use a named spell or skill ("Use Fire") | Exactly that one: Fira does not count for Fire. `i Fire` tells who learns it; take that unit along for the quest |
 | Use magic / white / black / green magic | Any spell of that colour. The skill list shows it: `mp 10 black 3`. `Cura` counts as white |
 | Deal fire (ice, ..) damage | A spell or skill of that element. "2 or more times" counts uses. An `En-` spell (`Enfira`) gives the element to normal attacks |
@@ -93,7 +93,7 @@ the slow objective is done. If a hit would kill too soon, let the others `defend
 | Defeat X with a limit burst, magic, an esper | Weaken X with the others to 45% for a burst (one that leaves it alive empties the gauge), else to half, then finish it with that. Keep the rest on `defend`. Skills with many hits, all on one frame, fill the limit gauges best; for the evoke gauge let them hit one after the other |
 | No magic, no items, no limit bursts, no recovery magic | Do not use `auto` with units that would. Plain attacks are safe |
 | Clear without an ally being KO'd | Heal in time, `defend` before big attacks; units that are too weak stay home |
-| Party of N or less, only units of a kind | Change the party on the start page |
+| Party of N or less, only units of a kind | Change the party on the start page. With `(companion included)`, and in `5 or less`, the companion counts as one more: `Depart without companion` stands at the end of their list |
 | Clear within N turns | Buff on turn 1, then full damage |
 | No continues | Never continue; it costs lapis anyway |
 
