@@ -168,10 +168,19 @@ fn order_turn(found: &[Option<(String, Attack)>], marks: &[bool], others: &[Opti
     let name = |(i, f): (usize, &Option<(String, Attack)>)| f.as_ref().map_or(if others[i].is_some() { "-" } else { "?" }.into(), |(name, a)| {
         format!("{}{}{name}", if last.is_some_and(|l| places[l] == i) { "finish " } else { "" }, if a.sure { "" } else { "~" })
     });
-    format!("{}\n{plan}\n", found.iter().enumerate().map(name).collect::<Vec<_>>().join(" / "))
+    let weak = last.is_some_and(|l| attacks[l].crowded() && plan.mults.iter().any(|m| *m > plan.mults[l]));
+    let note = if weak { ", the finish gets less: its own hits follow each other, and that breaks a chain" } else { "" };
+    format!("{}\n{plan}{note}\n", found.iter().enumerate().map(name).collect::<Vec<_>>().join(" / "))
 }
 
 impl Attack {
+    /// Whether much of it comes on frames that follow each other, as with Mugen, which hits nine times on nine frames: no
+    /// other hit fits between them.
+    fn crowded(&self) -> bool {
+        let close: i32 = self.hits.windows(2).filter(|h| h[1].tick - h[0].tick == 1).map(|h| h[1].share).sum();
+        close * 3 > self.hits.iter().map(|h| h.share).sum::<i32>()
+    }
+
     /// Add the next cast of the same unit (dual cast, or the second round of dual wield).
     pub fn then(mut self, next: &Attack) -> Attack {
         let d = self.last + RECOVERY + next.lead;
@@ -336,6 +345,11 @@ mod tests {
         assert_eq!(["Dark", "dark fina", "Dark Fina X"].map(|n| whole(&format!("unit {n}"), "8 unit Dark Fina")), [false, true, false]);
         assert!(whole("unit Alice Half-Nightmare", "7 unit Alice/Half-Nightmare") && whole("row fire fire damage mp 3", "13 abi Fire"));
         assert_eq!(marked("row fire fire damage mp 3 / finish unit Finish Xiao"), [(false, "row fire fire damage mp 3"), (true, "unit Finish Xiao")]);
+        // One whose hits come on frames that follow each other cannot stand on the top.
+        let burst = Some(("7 lb Mugen".to_string(), attack(&row("4", "0", "0,0,0,0,0,0,0,0", &(42..52).map(|f| format!("{f}:10:2:2")).collect::<Vec<_>>().join("-"))).unwrap()));
+        assert!(order_turn(&[burst, many("1"), many("2")], &[true, false, false], &[None; 3], 1).ends_with("the finish gets less: its own hits follow each other, and that breaks a chain\n"));
+        assert!(!order_turn(&[one(), many("1"), many("2")], &[false; 3], &[None; 3], 1).contains("less"));
+        assert!(!order_turn(&[many("1"), many("2")], &[true, false], &[None; 2], 1).contains("less"), "a little less for another reason");
         assert!(taps(&[one(), many("1")], &[false, true], &[None; 2]).0.starts_with("9 unit Cecil / finish 1"));
         assert_eq!(taps(&[None, one()], &[false; 2], &[None; 2]), ("? / 9 unit Cecil".into(), vec![0, 0]), "alone it needs no chain");
         assert_eq!(taps(&[None, None], &[false; 2], &[Some(50), None]), ("- / ?".into(), vec![0, 0]));

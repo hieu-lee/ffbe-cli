@@ -197,7 +197,10 @@ impl Session {
         match (asks_whom(&self.screen), p.ally) {
             (true, ally) => {
                 let ally = ally.map(|a| team[a - 1].at);
-                let to = ally.or(foe.filter(|_| text.contains("enem"))).ok_or(if text.contains("enem") { "tap the enemy first: t NAME turn .." } else { "for whom? Write >PLACE behind it" })?;
+                // A burst for all allies can ask too: then any of them will do.
+                let all = Some(at).filter(|_| text.contains("all allies") && !["enem", "one ally"].iter().any(|w| text.contains(w)));
+                let to = ally.or(all).or(foe.filter(|_| text.contains("enem")))
+                    .ok_or(if text.contains("enem") { "tap the enemy first: t NAME turn .." } else { "for whom? Write >PLACE behind it" })?;
                 self.tap(to);
                 self.leave_menu();
                 if asks_whom(&self.screen) {
@@ -296,7 +299,7 @@ mod tests {
     use super::*;
 
     const TEAM: [&str; 4] = ["Edgar LB9% 670/670 30 cmd=attack", "Edgar LB100% 670/670 30 cmd=ability", "Rosa LB9% 800/800 40 cmd=attack", "Cecil LB9% 0/900 9"];
-    const MENU: &str = "BattleAbilityMenuScene 900 1600\n0 450 200 mp 60\n1 450 400 Fire Fire damage to one enemy mp 3 black 1\n2 450 500 Fire Breath Fire damage to all enemies mp 9\n3 450 600 Royal Shock Damage all enemies +LB\n4 450 700 Cura Restore HP for one ally mp 7 white 3\n5 450 800 ~Raise Revive one ally mp 90 white 4 (MP low)\n6 450 900 Hellfire Deal fire damage to all Ifrit enemies\n7 450 1000 Thunder Lightning damage to one enemy mp 3 black 1\n8 90 1500 list_return\n";
+    const MENU: &str = "BattleAbilityMenuScene 900 1600\n0 450 200 mp 60\n1 450 400 Fire Fire damage to one enemy mp 3 black 1\n2 450 500 Fire Breath Fire damage to all enemies mp 9\n3 450 600 Royal Shock Damage all enemies +LB\n4 450 700 Cura Restore HP for one ally mp 7 white 3\n5 450 800 ~Raise Revive one ally mp 90 white 4 (MP low)\n6 450 900 Hellfire Deal fire damage to all Ifrit enemies\n7 450 1000 Thunder Lightning damage to one enemy mp 3 black 1\n8 450 1100 Curaja Restore HP for all allies mp 20 white 6\n9 450 1140 Rally Damage to one enemy and boost ATK for all allies mp 8\n10 450 1180 Share Restore HP for one ally and MP for all allies mp 9\n11 90 1500 list_return\n";
     const ITEMS: &str = "BattleItemMenuScene 900 1600\n0 450 200 mp 60\n1 450 450 Potion x 6\n2 90 1500 list_return\n";
 
     fn battle(units: &[String]) -> String {
@@ -329,7 +332,7 @@ mod tests {
                     }
                 }
                 ["t", "400", "1200", ..] if screen.starts_with("BattleM") => {} // who is down cannot be cured
-                ["t", "450", "700" | "450" | "1000", ..] => *screen = "BattleMagicTargetSelectScene 900 1600\n0 300 1200 LB5%\n".into(),
+                ["t", "450", "700" | "450" | "1000" | "1100" | "1140" | "1180", ..] => *screen = "BattleMagicTargetSelectScene 900 1600\n0 300 1200 LB5%\n".into(),
                 ["t", "450", ..] | ["t", _, "1200", ..] => {
                     set(*open, "magic");
                     *screen = String::new();
@@ -400,6 +403,15 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_for_all_allies_needs_no_target() {
+        assert_eq!(asked(&["2=rally@0"], 0)[2], "t 450 300", "the enemy that is marked");
+        let mut s = game(0).0;
+        let team = fighters(&parse_screen(&s.screen));
+        assert!(s.order(&mut known(), &part("2=share").unwrap(), &team, Some((450.0, 300.0))).unwrap_err().starts_with("for whom?"));
+        assert_eq!(asked(&["2=curaja@0"], 0), ["s 200 1200 450 1200 200", "t 450 1100", "t 200 1200", "x 200 1200 0", "hits"]);
+    }
+
+    #[test]
     fn only_an_attack_finishes_the_chain() {
         for word in ["3=finish cura>1", "3=finish esper", "3=finish def"] {
             let (mut s, asked) = game(0);
@@ -455,7 +467,7 @@ mod tests {
             let team = fighters(&parse_screen(&s.screen));
             let mut q = Quest { menus, ..known() };
             assert_eq!(s.order(&mut q, &part("1=fire breath").unwrap(), &team, None), Ok(Some(skill("Fire Breath Fire damage to all enemies mp 9").unwrap())));
-            assert_eq!(q.menus["Edgar 670"].len(), 7);
+            assert_eq!(q.menus["Edgar 670"].len(), 10);
         }
     }
 
