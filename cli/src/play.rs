@@ -256,8 +256,23 @@ fn menus_kept(text: &str) -> HashMap<String, Vec<Skill>> {
     text.split('#').filter_map(one).collect()
 }
 
+/// Where they are kept. An older file "menus" has only the first page of each.
+const KEPT: &str = "skills";
+
 fn kept_menus() -> HashMap<String, Vec<Skill>> {
-    menus_kept(&std::fs::read_to_string(cached("menus")).unwrap_or_default())
+    menus_kept(&std::fs::read_to_string(cached(KEPT)).unwrap_or_default())
+}
+
+/// Add what this page of a menu has. The kind of a spell can be missing at the edge of a page ("fira .. mp 9", and on the
+/// next page "fira .. mp 9 black 2"): then the whole one counts.
+fn collect(all: &mut Vec<Skill>, page: Vec<Skill>) {
+    let part = |a: &Skill, b: &Skill| a.magic.is_empty() && !b.magic.is_empty() && b.text.strip_prefix(a.text.as_str()).is_some_and(|rest| rest.starts_with(' '));
+    for s in page {
+        if !all.iter().any(|a| *a == s || part(&s, a)) {
+            all.retain(|a| !part(a, &s));
+            all.push(s);
+        }
+    }
 }
 
 /// Does this text of a skill deal damage of the element: "ice damage to all enemies", "deal ice magic
@@ -1487,13 +1502,47 @@ impl Session {
         for f in &new {
             self.menu(f.at);
             if self.screen.starts_with("BattleAbilityMenu") {
-                q.menus.insert(f.name.clone(), skills(&self.all_rows()));
+                let mut all = Vec::new();
+                self.through(["page -1", "page 1"], |rows| {
+                    collect(&mut all, skills(rows));
+                    None::<()>
+                });
+                q.menus.insert(f.name.clone(), all);
             }
             self.close_menu();
         }
         if !new.is_empty() {
-            let _ = std::fs::write(cached("menus"), menus_text(&q.menus));
+            let _ = std::fs::write(cached(KEPT), menus_text(&q.menus));
         }
+    }
+
+    /// Look through the open list, page by page in these directions, until `find` has what it wants. A list draws only
+    /// the rows near the screen.
+    fn through<T>(&mut self, pages: [&str; 2], mut find: impl FnMut(&Items) -> Option<T>) -> Option<T> {
+        for page in pages {
+            for _ in 0..60 {
+                let (mut rows, top) = drawn(&self.dev.agent("a"));
+                if let Some(top) = top {
+                    // A row that has gone over the top of the list lies over what stands there, as the MP of the unit.
+                    let mut all = parse_screen(&self.screen);
+                    all.retain(|i| i.2 < top);
+                    all.extend(rows.into_iter().filter(|i| i.2 >= top));
+                    rows = all;
+                }
+                if let Some(found) = find(&rows) {
+                    return Some(found);
+                }
+                if top.is_none() {
+                    return None;
+                }
+                let before = self.screen.clone();
+                self.scroll(page);
+                if self.screen == before {
+                    break;
+                }
+            }
+        }
+        None
     }
 
     /// Use an item on whoever lacks most HP.
@@ -1539,10 +1588,9 @@ impl Session {
     /// Choose a skill in the menu of a unit. A menu that has it no more is forgotten, to be read anew.
     fn prepare(&mut self, q: &mut Quest, f: &Fighter, skill: &Skill) -> bool {
         self.menu(f.at);
-        let rows = self.all_rows();
-        let row = entries(&rows).into_iter().find(|e| e.1 == *skill).map(|e| e.0);
+        let row = self.through(["page 1", "page -1"], |rows| entries(rows).into_iter().find(|e| e.1 == *skill).map(|e| e.0.to_string()));
         let gone = row.is_none(); // not only disabled for now
-        let at = row.filter(|r| !r.starts_with('~')).and_then(|r| self.show(r));
+        let at = row.filter(|r| !r.starts_with('~')).and_then(|r| self.show(&r));
         let Some(at) = at else {
             if gone {
                 q.menus.remove(&f.name);
@@ -1902,6 +1950,56 @@ mod tests {
         assert_eq!(outlook(&["no continues", "use magic", "evoke siren", "defeat the ochu with a limit burst", "use an item", "dance"].map(String::from), &menus), [
             "no continues: nothing to do", "use magic: Rosa", "evoke siren: nobody whose menu is known", "defeat the ochu with a limit burst: Edgar", "use an item: from the item set of the party", "dance: NOT COVERED",
         ]);
+    }
+
+    #[test]
+    fn a_menu_is_read_and_used_to_the_end_of_its_list() {
+        // Each page draws only its own rows; the list is left in the middle by who used it last.
+        const PAGES: [&str; 3] = [
+            "0 450 200 mp 147\n1 450 400 Burst Magic damage to all enemies +LB\n2 450 600 Fire Fire damage to one enemy mp 3 black 1\n3 450 800 Fira Fire damage to all enemies mp 9\n",
+            "0 450 200 mp 147\n3 450 400 Fira Fire damage to all enemies mp 9\n4 450 440 black 2\n5 450 600 Thunder Lightning damage to one enemy mp 3 black 1\n",
+            "0 450 200 mp 147\n5 450 400 Thunder Lightning damage to one enemy mp 3 black 1\n6 450 600 Thundara Lightning damage to all enemies mp 9 black 2\n",
+        ];
+        let battle = "WaveBattleScene 900 1600\n0 450 300 Jelly 90/90 +target\n1 100 1200 Shantotto LB0% 1664/1664 147 cmd=attack\n9 700 1540 auto\n";
+        let state = std::cell::Cell::new((1, false)); // the page, and whether the menu is open
+        let (mut s, asked) = crate::fake::game(battle, move |cmd| {
+            let (page, open) = state.get();
+            let (page, open) = match cmd {
+                c if c.contains("s 100 1200") => (page, true),
+                c if c.contains("Key(4)") || c.contains("t 450") => (page, false),
+                c if c.contains("page 1") => ((page + 1).min(2), open),
+                c if c.contains("page -1") => (page - usize::from(page > 0), open),
+                _ => (page, open),
+            };
+            state.set((page, open));
+            // In the view of everything a row over the top of the list takes the MP into its label.
+            let all = |page: usize| if page == 0 { PAGES[0].into() } else { PAGES[page].replace("0 450 200 mp 147", "0 450 250 Burst Magic damage to all enemies +LB mp 147") };
+            match (open, cmd) {
+                (true, "a") => format!("BattleAbilityMenuScene 900 1600 list 300 1500\n{}", all(page)),
+                (true, _) => format!("BattleAbilityMenuScene 900 1600\n{}", PAGES[page]),
+                _ => battle.into(),
+            }
+        });
+        let team = fighters(&parse_screen(battle));
+        let mut q = Quest { menus: HashMap::new(), ..Quest::new("", Vec::new()) };
+        s.read_menus(&mut q, &team);
+        let mut names: Vec<String> = q.menus["Shantotto 1664"].iter().map(|s| format!("{} {}", s.text.split(' ').next().unwrap(), s.magic)).collect();
+        names.sort();
+        assert_eq!(names, ["burst ", "fira black", "fire black", "thundara black", "thunder black"]);
+        let skill = |name: &str| q.menus["Shantotto 1664"].iter().find(|s| s.text.starts_with(name)).unwrap().clone();
+        let (first, last) = (skill("burst"), skill("thundara"));
+        for (skill, tap, page) in [(&first, "t 450 400", "page -1"), (&last, "t 450 600", "page 1")] {
+            asked.borrow_mut().clear();
+            assert!(s.prepare(&mut q, &team[0], skill) && [tap, page].iter().all(|what| asked.borrow().iter().any(|a| a.contains(what))), "{page} to {tap}");
+        }
+        let page = |l: &str| skills(&items(&["mp 9", l]));
+        for order in [["fira burns mp 9", "fira burns mp 9 black 2"], ["fira burns mp 9 black 2", "fira burns mp 9"]] {
+            let mut all = Vec::new();
+            order.iter().for_each(|l| collect(&mut all, page(l)));
+            assert_eq!(all, page("fira burns mp 9 black 2"), "a row that was cut");
+        }
+        let gone = Skill { text: "blizzard".into(), ..first };
+        assert!(!s.prepare(&mut q, &team[0], &gone) && q.menus.is_empty(), "forgotten, to be read anew");
     }
 
     #[test]

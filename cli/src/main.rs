@@ -437,6 +437,13 @@ fn unit_menu(screen: &str) -> bool {
     screen.starts_with("BattleAbilityMenu") || screen.starts_with("BattleItemMenu")
 }
 
+/// The reply to `a`: everything that is drawn, also beyond the edge of a list, and where a list begins that can have more
+/// rows than that.
+fn drawn(reply: &str) -> (Items, Option<f32>) {
+    let top = reply.lines().next().and_then(|l| l.split_once(" list ")?.1.split(' ').next()?.parse().ok());
+    (parse_screen(&reply.replace(" @", " ")), top)
+}
+
 /// Where the choices begin in the menu of a unit: over them stand the enemy, the unit and its MP.
 fn choices(items: &Items) -> Option<usize> {
     items.iter().position(|i| i.3.starts_with("mp ")).map(|i| i + 1)
@@ -707,7 +714,7 @@ impl Session {
     }
     /// Everything on the page, also what a list has beyond its edge.
     fn all_rows(&self) -> Items {
-        parse_screen(&self.dev.agent("a").replace(" @", " "))
+        drawn(&self.dev.agent("a")).0
     }
     /// Turn the stones for an esper until the one of this whole name can be tapped.
     fn turn_to(&mut self, t: &str) -> Option<(f32, f32)> {
@@ -751,7 +758,7 @@ impl Session {
         }
     }
     fn lists(&self) -> bool {
-        self.dev.agent("a").lines().next().unwrap_or("").contains(" list ")
+        drawn(&self.dev.agent("a")).1.is_some()
     }
     /// Page through a list that draws only the rows near the screen, down and then up; then
     /// down again for a part of a word, if one was seen.
