@@ -161,6 +161,12 @@ fn frames() -> &'static HashMap<&'static str, Vec<Frame>> {
         m
     })
 }
+/// The atlas of a texture that the game draws but lists no more, as after the first download of
+/// FFBE ReVision: the only one with exactly this frame.
+fn atlas(r: [f32; 4]) -> Option<&'static str> {
+    let mut with = frames().iter().filter(|(_, fs)| fs.iter().any(|f| f.0 == r)).map(|(tex, _)| *tex);
+    with.next().filter(|_| with.next().is_none())
+}
 /// Name of the smallest atlas frame containing the center of a sprite's texture rect.
 fn frame(tex: &str, r: [f32; 4]) -> Option<&'static str> {
     let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
@@ -258,8 +264,9 @@ fn classify(n: &str) -> (Kind, String) {
     if let Some(i) = cut {
         let c = n[i..].trim_end_matches("_off").trim_end_matches("_on").trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
         if !c.is_empty() && !c.starts_with("bg") && !matches!(c, "base" | "frame" | "glow" | "shadow" | "line" | "effect" | "on" | "off") {
-            // "spd_tab_event2", but "gacha_tab_pay_1": the open tab.
-            let open = n.contains("_tab_") && n.ends_with(if n.starts_with("gacha") { '1' } else { '2' });
+            // "spd_tab_event2", but "gacha_tab_pay_1" and "unit_tab_UOC_units_1": the open tab.
+            let first = n.starts_with("gacha") || n.contains("_UOC_");
+            let open = n.contains("_tab_") && n.ends_with(if first { '1' } else { '2' });
             let open = if open { " +selected" } else { "" };
             return (Kind::Cap, format!("{c}{open}"));
         }
@@ -353,7 +360,9 @@ impl Ctx {
             return String::new();
         }
         let mut known = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(e) = known.as_mut().and_then(|k| k.get_mut(&t)) else { return String::new() };
+        let Some(e) = known.as_mut().and_then(|k| k.get_mut(&t)) else {
+            return rd(n + SPR_RECT).and_then(atlas).unwrap_or_default().into();
+        };
         if e.2.is_empty() {
             e.2 = sstr(e.0 + 0x10);
         }
@@ -394,7 +403,8 @@ impl Ctx {
             if self.view == View::Raw {
                 return Some((Kind::Img, format!("{path}@{},{},{},{} {}", rc[0], rc[1], rc[2], rc[3], frame(path, rc).unwrap_or("")), r));
             }
-            if path.starts_with(WIDE) {
+            // The bar of the phone: clock, battery.
+            if path.starts_with(WIDE) || path.contains("/systembar/") || path.starts_with("font/sys_num") {
                 return None;
             }
             self.list |= path.contains("window/scroll_b") || path.contains("window/scroll2_b");
@@ -433,6 +443,7 @@ impl Ctx {
                 // Just under the unit that it is about.
                 Some("unit_chara_label_party") => Some((Kind::Cap, "party".into(), [r[0], r[1] - 0.6 * (r[3] - r[1]), r[2], r[3] - 0.6 * (r[3] - r[1])])),
                 Some(f) if decor(f) => None,
+                Some(f) if f.starts_with("homeBanner_") => route::old_tile(f).map(|t| (Kind::Cap, t, r)),
                 Some(f) => {
                     let (k, s) = classify(f);
                     Some((k, s, r))
@@ -465,6 +476,13 @@ impl Ctx {
                     // Unit portraits read as the unit's name.
                     if let Some(name) = stem.strip_prefix("unit_ills_").and_then(data::unit_name) {
                         return Some((Kind::Cap, name, r));
+                    }
+                    if let Some(tile) = route::old_tile(stem) {
+                        return Some((Kind::Cap, tile, r));
+                    }
+                    // A hand that shows what to do moves about: only the words are listed, with what is below.
+                    if stem == "tutorial_animation" && rc == [2.0, 2.0, 272.0, 136.0] {
+                        return Some((Kind::Cap, "(swipe right)".into(), r));
                     }
                     if path.starts_with("image/icon/") {
                         let (k, s) = classify(stem); // "icon_lapis"
@@ -1302,6 +1320,9 @@ fn snapshot(view: View) -> String {
     route::caption(&mut cx.out);
     show_sliders(&mut cx.out);
     count_things(&mut cx.out);
+    if scene.ends_with("HomeScene") {
+        cover_party(&mut cx.out);
+    }
     if scene.contains("Beast") {
         espers(&mut cx.out, view == View::All);
     }
@@ -1327,6 +1348,19 @@ fn snapshot(view: View) -> String {
     // Tells the CLI that there may be more rows than drawn, and between which heights they show.
     let ([_, y0, _, y1], _) = cx.scroll.unwrap_or_default();
     if view == View::All && cx.list { s.replacen('\n', &format!(" list {y0} {y1}\n"), 1) } else { s }
+}
+
+/// The Home of FFBE ReVision, the one with a tile for duels, draws its tiles over the names and the HP
+/// of the party.
+fn cover_party(els: &mut Vec<El>) {
+    let Some(tile) = els.iter().position(|e| e.k == Kind::Cap && e.s == "duel") else { return };
+    let [_, top, _, end] = els[tile].r;
+    let mut i = 0;
+    // What is drawn after the tile, like the text of a notice, lies over it.
+    els.retain(|e| {
+        i += 1;
+        i > tile || e.k != Kind::Text || !(top..end).contains(&center(&e.r).1)
+    });
 }
 
 /// A named picture takes the count written on it: "VIP Coin" "x50" -> "VIP Coin x50".
@@ -1879,11 +1913,11 @@ fn waiting(states: &[i32]) -> usize {
 }
 
 /// A screen with nothing but pictures (or nothing at all) is still loading; so is a list of
-/// companions with neither a friend nor "Depart without companion" (a tab without friends shows
+/// companions with neither anybody's stats nor "Depart without companion" (a tab without friends shows
 /// that at once, a long list only at its end), and a battle in which not every one of the
 /// `waiting` units shows its command yet.
 fn loading(s: &str, waiting: usize) -> bool {
-    s.matches(" cmd=").count() < waiting || (s.starts_with("SupportSelect") && ![" friend ", " Depart without companion"].iter().any(|t| s.contains(t))) || s.lines().skip(1).all(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with('[')))
+    s.matches(" cmd=").count() < waiting || (s.starts_with("SupportSelect") && ![" friend ", " Depart without companion", " spr "].iter().any(|t| s.contains(t))) || s.lines().skip(1).all(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with('[')))
 }
 
 /// Whether two screens list the same items at the same places, but for the few pixels that a
@@ -2211,6 +2245,7 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         ("mv", _) => moves(finger, &cmd.split_whitespace().skip(1).collect::<Vec<_>>()),
         ("own" | "st" | "opt", _) if host::online() => format!("!{}\n", data::NO_SAVE),
         ("i", _) => data::info(cmd[1..].trim()),
+        ("goals", _) => data::objectives(cmd[5..].trim()),
         ("own", _) => data::own(cmd[3..].trim()),
         ("hits", _) => chains(&HITS.lock().unwrap_or_else(|e| e.into_inner())),
         ("chain", _) => {
@@ -2531,9 +2566,19 @@ mod tests {
         assert!(loading("LoginScene 900 1600\n", 0) && loading("LoginScene 900 1600\n0 450 775 [common_animation]\n", 0));
         assert!(!loading("PictureTutoScene 900 1600\n0 855 261 [tuto_close_btn]\n1 32 775 arrow_large_l\n", 0));
         assert!(loading("SupportSelectScene 900 1600\n0 89 56 return\n", 0) && !loading("SupportSelectScene 900 1600\n0 89 56 friend Lan 200\n", 0));
+        assert!(!loading("SupportSelectScene 900 1600\n0 89 56 Yatos 19 hp 1117 mp 46 atk 42 def 41 mag 37 spr 37\n", 0), "companions who are no friends");
         assert!(!loading("SupportSelectScene 1800 1013\n0 119 56 return\n1 900 700 Depart without companion\n", 0));
         assert!(loading("WaveBattleScene 900 1600\n0 9 900 Rain LB5% 9/9 20 cmd=attack\n1 9 990 Lan LB5% 9/9 20\n", 2));
         assert!(!loading("WaveBattleScene 900 1600\n0 9 900 Rain LB5% 9/9 20\n1 9 990 Lan LB5% 9/9 20 cmd=attack\n", 1));
+    }
+
+    #[test]
+    fn a_texture_without_a_path_is_known_by_its_frame() {
+        assert_eq!(atlas([644.0, 578.0, 100.0, 100.0]), Some("image/ui/footer/footer.png"));
+        assert_eq!(atlas([60.0, 0.0, 60.0, 75.0]), None, "digits of two fonts");
+        assert_eq!(atlas([1.0, 2.0, 3.0, 4.0]), None);
+        let tiles = ["homeBanner_02", "homeBanner_03_blank", "duel-home-en", "home_bg_blurgradation"].map(route::old_tile);
+        assert_eq!(tiles, [Some("world".into()), Some("vortex (locked)".into()), Some("duel".into()), None]);
     }
 
     #[test]
@@ -2541,7 +2586,7 @@ mod tests {
         assert_eq!(classify("middlebutton_label_close").1, "close");
         assert_eq!(classify("footer_btn_home_off").1, "home");
         assert_eq!(classify("sq_label_quest2").1, "quest");
-        assert_eq!(["spd_tab_event2", "spd_tab_enemy1", "gacha_tab_pay_1", "gacha_tab_free_2"].map(|n| classify(n).1), ["event +selected", "enemy", "pay +selected", "free"]);
+        assert_eq!(["spd_tab_event2", "spd_tab_enemy1", "gacha_tab_pay_1", "gacha_tab_free_2", "unit_tab_UOC_units_1", "unit_tab_UOC_unitprism_2"].map(|n| classify(n).1), ["event +selected", "enemy", "pay +selected", "free", "UOC_units +selected", "UOC_unitprism"]);
         assert_eq!(classify("battle_com_auto_btn").1, "auto");
         assert_eq!(classify("event_skipbutton").1, "skip");
         assert_eq!(["unit_btn9_text_all_1", "unit_btn9_text_buttlesupport_1", "unit_btn9_text_statussupport_2", "unit_btn9_text_magic_2"].map(|n| classify(n).1), ["all", "battle support", "status support +selected", "magic +selected"]);
@@ -3035,6 +3080,22 @@ mod tests {
         assert!(collapsed(&[450.0, 800.0, 450.0, 800.0], "home"));
         assert!(!collapsed(&[300.0, 1020.0, 300.0, 1030.0], "LB0%"));
         assert!(!collapsed(&[300.0, 1020.0, 340.0, 1050.0], "home"));
+    }
+
+    #[test]
+    fn the_party_under_the_tiles_of_home_is_left_out() {
+        let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
+        let duel = el(Kind::Cap, [727.0, 1248.0, 856.0, 1406.0], "duel");
+        let mut els = vec![el(Kind::Text, [385.0, 1282.0, 427.0, 1300.0], "Miyuki"), el(Kind::Text, [100.0, 90.0, 200.0, 120.0], "RANK 3"), el(Kind::Cap, [465.0, 1248.0, 698.0, 1406.0], "world"), duel];
+        cover_party(&mut els);
+        assert_eq!(els.iter().map(|e| e.s.as_str()).collect::<Vec<_>>(), ["RANK 3", "world", "duel"]);
+        els.push(el(Kind::Text, [385.0, 1300.0, 527.0, 1330.0], "OK"));
+        cover_party(&mut els);
+        assert_eq!(els.pop().map(|e| e.s).as_deref(), Some("OK"), "a notice lies over the tiles");
+        els.pop();
+        els.push(el(Kind::Text, [385.0, 1282.0, 427.0, 1300.0], "Miyuki"));
+        cover_party(&mut els);
+        assert_eq!(els.len(), 3, "another Home keeps its texts");
     }
 
     #[test]

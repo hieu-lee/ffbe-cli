@@ -752,7 +752,7 @@ impl Show<'_> {
     /// Shorten a list (unless it is wanted `whole`), or keep the entries of a long one that the
     /// filter wants.
     fn cut(&self, names: &mut Vec<String>, whole: bool) {
-        let wanted = |n: &String| n.to_lowercase().contains(&self.filter);
+        let wanted = |n: &String| plain(n).contains(&self.filter);
         if self.filter.is_empty() {
             shorten(names, whole);
         } else if names.len() > 20 && names.iter().any(wanted) {
@@ -1129,6 +1129,11 @@ struct Match {
     name: String,
 }
 
+/// A name as it is compared: in lower case, with the apostrophe of the keyboard.
+pub fn plain(s: &str) -> String {
+    s.replace('\u{2019}', "'").to_lowercase()
+}
+
 /// How well a name fits: 0 exact, 1 prefix, 2 substring, 3 all words. `want` is lower case.
 pub fn fit(name: &str, want: &str) -> Option<u8> {
     let (n, w) = (name.as_bytes(), want.as_bytes());
@@ -1160,7 +1165,7 @@ fn near(name: &str, want: &str) -> Option<u8> {
 
 /// All things whose id is `q`, or whose name matches it by `fit`.
 fn search(db: &Db, q: &str, only: Option<&'static Kind>, owned: &dyn Fn(&str) -> bool, fit: fn(&str, &str) -> Option<u8>) -> Vec<Match> {
-    let want = q.to_lowercase().replace('\u{2019}', "'");
+    let want = plain(q);
     let by_id = !q.is_empty() && q.bytes().all(|c| c.is_ascii_digit());
     let mut v: Vec<Match> = Vec::new();
     for (i, k) in KINDS.iter().enumerate().filter(|(_, k)| only.is_none_or(|o| o.tag == k.tag)) {
@@ -1214,7 +1219,7 @@ fn search(db: &Db, q: &str, only: Option<&'static Kind>, owned: &dyn Fn(&str) ->
             let end = find(&l[start..], b"\"").map_or(l.len(), |e| start + e);
             let Ok(raw) = std::str::from_utf8(&l[start..end]) else { return true };
             let level = if raw.is_ascii() && !raw.contains('\\') { fit(raw, &want) } else {
-                std::str::from_utf8(l).ok().and_then(|l| field(l, "v")).and_then(|n| fit(&n.replace('\u{2019}', "'"), &want))
+                std::str::from_utf8(l).ok().and_then(|l| field(l, "v")).and_then(|n| fit(&plain(&n), &want))
             };
             if let Some((level, id)) = level.and_then(|x| Some((x, table.id(l)?))) {
                 let name = std::str::from_utf8(l).ok().and_then(|l| field(l, "v")).unwrap_or_default();
@@ -1237,6 +1242,27 @@ pub fn info(q: &str) -> String {
         }
     }
     info_in(&package_dir(), q)
+}
+
+/// The objectives in these lines of a screen, parted by '|', where each has its reward behind it; one
+/// line each, empty for one that no table knows. In the letters of `plain`.
+pub fn objectives(lines: &str) -> String {
+    objectives_in(&package_dir(), lines)
+}
+
+fn objectives_in(root: &str, lines: &str) -> String {
+    let lines: Vec<String> = lines.split('|').map(plain).collect();
+    let mut found = vec![String::new(); lines.len()];
+    Db::new(root.into()).texts("CHALLENGE_NAME", "MST_CHALLENGE_NAME_").each(|row| {
+        let Some(name) = field(row, "v").map(|v| plain(&clean(&v))).filter(|n| !n.is_empty()) else { return };
+        for (line, best) in lines.iter().zip(&mut found) {
+            // "use magic break", not "use magic".
+            if name.len() > best.len() && line.strip_prefix(name.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')) {
+                best.clone_from(&name);
+            }
+        }
+    });
+    found.join("\n") + "\n"
 }
 
 pub const NO_SAVE: &str = "FFBE ReVision keeps your units, items and progress on its server: own, st, opt, /new and /board cannot read them";
@@ -1303,12 +1329,40 @@ fn info_in(root: &str, q: &str) -> String {
         found.sort_by_key(|m| m.rank);
         found.dedup_by(|a, b| a.id == b.id);
     }
+    // A level of a quest: that quest, with only the levels of this name.
+    let whole = filter.is_empty();
+    let mut level = plain(name.trim_start_matches("quest "));
+    if found.is_empty() && !level.bytes().all(|c| c.is_ascii_digit()) {
+        let mut levels: Vec<(u8, u64)> = Vec::new();
+        db.texts("MISSION", "MST_MISSION_NAME_").each(|l| {
+            let id = field(l, "key").and_then(|k| k.strip_prefix("MST_MISSION_NAME_")?.parse().ok());
+            levels.extend(id.and_then(|id| Some((fit(&plain(&field(l, "v")?), &level)?, id))));
+        });
+        levels.sort_unstable();
+        let best = levels.first().copied();
+        // Many quests may have a level of this name.
+        let missions = db.mst("MISSION", "qo3PECw6");
+        let mut quests: Vec<String> = Vec::new();
+        for id in levels.iter().take_while(|l| Some(l.0) == best.map(|b| b.0)).filter_map(|l| field(&missions.get(&l.1.to_string()), "U9iHsau3")) {
+            if !quests.contains(&id) {
+                quests.push(id);
+            }
+        }
+        found = quests.iter().flat_map(|id| search(&db, id, kind("quest"), &owned, fit)).collect();
+        // Only some words of it were asked for: its whole name is what the lines have in one piece.
+        if let Some((3, id)) = best {
+            level = plain(&clean(&db.text("MISSION", "MST_MISSION_NAME_", &id.to_string())));
+        }
+        if !found.is_empty() && filter.is_empty() {
+            filter = &level;
+        }
+    }
     if found.is_empty() {
         found = search(&db, name, None, &owned, near);
     }
     let Some(best) = found.first() else { return "!no match\n".into() };
     let k = best.kind;
-    let mut show = Show { db: &db, lines: Vec::new(), seen: HashSet::new(), refs: Vec::new(), num: k.num, drops: filter.starts_with("drop"), new: !k.num.is_empty() && ["new", "new all"].contains(&filter.to_lowercase().as_str()), filter: filter.to_lowercase(), currency: String::new() };
+    let mut show = Show { db: &db, lines: Vec::new(), seen: HashSet::new(), refs: Vec::new(), num: k.num, drops: filter.starts_with("drop"), new: !k.num.is_empty() && ["new", "new all"].contains(&filter.to_lowercase().as_str()), filter: plain(filter), currency: String::new() };
     let row = db.mst(k.mst.0, k.mst.1).get(&best.id);
     let head = show.row(&best.id, &row, k.fields, false);
     // Things of one name are often one thing for a player: the rarities of a unit, the moogles.
@@ -1347,11 +1401,11 @@ fn info_in(root: &str, q: &str) -> String {
     o.push('\n');
     // The objectives and hints of a mission go with its name.
     let more = |l: &String| k.tag == "quest" && ["objectives: ", "hints"].iter().any(|p| l.starts_with(p));
-    for lines in show.lines.chunk_by(|_, next| more(next)).filter(|lines| lines.iter().any(|l| l.to_lowercase().contains(&show.filter))) {
+    for lines in show.lines.chunk_by(|_, next| more(next)).filter(|lines| lines.iter().any(|l| plain(l).contains(&show.filter))) {
         o.push_str(&lines.join("\n"));
         o.push('\n');
     }
-    if filter.is_empty() {
+    if whole {
         o.push_str(&others(&found));
     }
     o
@@ -2093,6 +2147,15 @@ pub mod tests {
     }
 
     #[test]
+    fn an_objective_is_told_from_its_reward() {
+        let g = game("objectives");
+        let names = ["Use Cura", "Use magic", "Use Magic Break", "No KO\u{2019}s"];
+        g.write("data/static/text_decoded/F_TEXT_CHALLENGE_NAME.ndjson", &names.map(|n| format!("{{\"key\":\"MST_CHALLENGE_NAME_1\",\"v\":[\"{n}\"]}}\n")).concat());
+        let lines = "Use Cura Superior Medicine x 1|Use Magic Break Lapis x 20|Use magic Power Pot x 1|No KO's Lapis x 20|Use Curaga Lapis x 20";
+        assert_eq!(objectives_in(&g, lines), "use cura\nuse magic break\nuse magic\nno ko's\n\n");
+    }
+
+    #[test]
     fn equal_missions_share_a_line_and_long_lists_are_cut() {
         let g = game("quest");
         let rows = |n: std::ops::Range<u32>, row: &dyn Fn(u32) -> String| n.map(row).collect::<String>();
@@ -2107,8 +2170,20 @@ pub mod tests {
         assert!(o.ends_with("Room 31: 5NRG\n+2 more\n"), "{o}");
         assert_eq!(info_in(&g, "quest 33"), o, "the number of a level shows its quest");
         assert_eq!(info_in(&g, "33"), "!no match\n", "only when asked for a quest");
+        assert_eq!(info_in(&g, "quest room 13"), "1 quest Chamber\nRoom 13: 5NRG\n", "a level by its name");
+        assert_eq!(info_in(&g, "room 13"), "1 quest Chamber\nRoom 13: 5NRG\n");
+        g.write("data/static/text_decoded/F_TEXT_DUNGEON_NAME.ndjson", "{\"key\":\"MST_DUNGEONS_NAME_1\",\"v\":[\"Chamber\"]}\n{\"key\":\"MST_DUNGEONS_NAME_2\",\"v\":[\"Tower\"]}\n");
+        let missions = |tower: u32| rows(10..34, &|i| format!("{{\"qo3PECw6\":\"{i}\",\"U9iHsau3\":\"{}\",\"B6kyCQ9M\":\"5\"}}\n", 1 + (i == tower) as u32));
+        g.write("data/static/mst_decoded/F_MISSION_MST.ndjson", &missions(12));
+        assert!(info_in(&g, "quest room 12").ends_with("also:\n2 quest Tower\n"), "two quests have a level of this name: {}", info_in(&g, "quest room 12"));
+        g.write("data/static/mst_decoded/F_MISSION_MST.ndjson", &missions(0));
+        assert_eq!(info_in(&g, "quest 13 room"), "1 quest Chamber\nRoom 13: 5NRG\n", "its words in any order");
         assert!(info_in(&g, "quest chamber /room").ends_with("Room 33: 5NRG\n"), "a filter leaves nothing out");
         assert_eq!(info_in(&g, "quest chamber /room 12"), "1 quest Chamber\nx3 Room 12: 5NRG\nobjectives: No items = lapis x20\n", "a mission stays whole");
+        g.write("data/static/text_decoded/F_TEXT_MISSION.ndjson", "{\"key\":\"MST_MISSION_NAME_13\",\"v\":[\"Suzume\u{2019}s Teaching\"]}\n");
+        assert_eq!(info_in(&g, "quest suzume's"), "1 quest Chamber\nSuzume\u{2019}s Teaching: 5NRG\n");
+        assert_eq!(info_in(&g, "quest suzume\u{2019}s teaching"), info_in(&g, "quest suzume's"));
+        assert_eq!(info_in(&g, "quest chamber /suzume\u{2019}s"), info_in(&g, "quest suzume's"));
     }
 
     #[test]

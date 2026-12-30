@@ -4,7 +4,9 @@
 
 mod pc;
 mod phone;
+mod play;
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -27,7 +29,7 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               summon up to the list of its results; from that list, closes it; from the results
               of a quest, a lost battle, or a fight on a map, taps through all their pages (never
               answers a question);
-              ends the show of an awakening
+              ends the show of an awakening; closes picture hints
  start        launch the game; wake it when it sleeps, relaunch it when it hangs
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
               world, or vortex event by name or id; stops where its quests are listed (a quest: at
@@ -35,9 +37,16 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               home, unit, item, shop, gacha, friend, craft, espers, equipment, expedition, arena;
               banner NAME|ID = the page of a summon banner;
               other commands may follow; quote a name that holds a command word (map)
+ play [QUEST] [all] [anyway]   play a quest from the open list (the lowest without all its
+              stars) or a named one up to its reward, with its objectives: picks the strongest
+              companion, casts what they ask for, attacks; tough enemies meet the best skills and healing;
+              walks an exploration and takes what lies there, also with keys. all = one after the
+              other; anyway = although an objective or the HP speaks against it. No lapis or
+              continues, an item only for an objective; stops at any question that it does not know.
+              `play` alone goes on with what has begun. Takes the rest of the line
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
-              as 'id kind name'; /TEXT = only lines with that text, of a quest whole missions
-              (/from, /chain, /drop;
+              as 'id kind name'; the name of a stage shows its quest with only the stages of that
+              name; /TEXT = only lines with that text, of a quest whole missions (/from, /chain, /drop;
               /new = quest objectives with this reward that you have not met yet, /new all;
               /ai = the rules a monster follows, /hp9000 = its version with that HP;
               /board = the way to the killers on an esper's board, /board atk+ = to other nodes)
@@ -66,7 +75,7 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               fight that ends without a command
  raw          debug node dump         pull DEV LOCAL  copy a game data file out
 T = id from the last printed screen | x,y | label text (case-insensitive; exact, then
-    prefix, then substring), looked up on the live screen after earlier steps settle;
+    prefix, then the start of a word in it), looked up on the live screen after earlier steps settle;
     in a list type whole words: a part of a word is slow, it searches the whole list first
 -c  show item centers (x y); the screen counts as 900 wide at any size,
     or 1800 in the wide picture of the PC version
@@ -239,9 +248,10 @@ fn frame(s: &str) -> Option<(f32, f32)> {
 }
 
 /// Label lookup, case-insensitive: exact match, then the name before a number, then
-/// prefix, then substring (plain labels before [pictures]), and of equal ones a ~disabled or
-/// covered item last. Of a piece that a unit wears, a free copy is taken if one shows. `sure` takes whole words only: not "Curada" for "Cura", which may be further
-/// up or down.
+/// prefix, then the start of a later word (plain labels before [pictures]), and of equal ones a ~disabled or
+/// covered item last. A word may be cut short but not begun late: "Leo" is not "Cleome". Of a piece
+/// that a unit wears, a free copy is taken if one shows. `sure` takes whole words only: not
+/// "Curada" for "Cura", which may be further up or down.
 fn find_label(items: &Items, t: &str, sure: bool) -> Option<(f32, f32)> {
     let t = t.to_lowercase();
     let best = items.iter().filter_map(|i| Some(((rank(&i.3, &t, sure)?, i.3.starts_with('~')), i))).min_by_key(|x| x.0)?.1;
@@ -274,7 +284,7 @@ fn rank(l: &str, t: &str, sure: bool) -> Option<u8> {
     // Who wears a piece is no part of its name.
     let l = if t.contains(WORN) { l } else { l.split_once(WORN).map_or(l, |s| s.0) }.to_lowercase();
     let whole = |i: usize| !word(l[..i].chars().next_back()) && !word(l[i + t.len()..].chars().next());
-    let at = l.match_indices(t).map(|m| m.0).find(|i| whole(*i)).or_else(|| l.find(t).filter(|_| !sure))?;
+    let at = l.match_indices(t).map(|m| m.0).find(|i| whole(*i)).or_else(|| l.match_indices(t).map(|m| m.0).find(|i| !sure && !word(l[..*i].chars().next_back())))?;
     Some(match at {
         _ if l == t => 0,
         // The whole name before a number: "Soldier 90/90" for "Soldier", not "Soldier A 90/90".
@@ -389,7 +399,7 @@ fn is_move(m: &str) -> bool {
 
 /// The words of a name, up to the next command; a quoted name may hold any word.
 fn name<'a>(cmd: &str, a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
-    const COMMANDS: [&str; 20] = ["s", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
+    const COMMANDS: [&str; 21] = ["s", "play", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
     let mut words = vec![need(cmd, a.next())];
     while let Some(w) = a.next_if(|w| !COMMANDS.contains(w)) {
         words.push(w);
@@ -465,6 +475,8 @@ struct Session {
     coords: bool,
     /// Whether steps ran this invocation.
     ran: bool,
+    /// Since when `play` only waits.
+    waiting: Option<std::time::Instant>,
 }
 
 impl Session {
@@ -517,6 +529,7 @@ impl Session {
         }
         let out = self.dev.steps(settled(std::mem::take(&mut self.queue)));
         self.ran = true;
+        self.waiting = None;
         self.accept(out);
     }
     /// Before a command that prints something else: run pending steps and show the screen
@@ -668,6 +681,82 @@ impl Session {
             same += i32::from(self.screen == before);
         }
     }
+    /// `n`: skip or read on through talk, films, results and summons.
+    fn go_on(&mut self) {
+        self.refresh();
+        // Skip a cutscene when offered, else tap the dialog; a short gap between lines
+        // gets one more settle before giving up. A summon plays on at each tap, up to the
+        // whole list of its results.
+        let mut waited = false;
+        let (results, mut same) = (results(&self.screen), 0);
+        for step in 0..200 {
+            let items = parse_screen(&self.screen);
+            let at = |what: &str| items.iter().find(|i| i.3 == what).map(|i| (i.1, i.2));
+            let shows = |scene: &str| self.screen.starts_with(scene);
+            let aside = frame(&self.screen).map(|(w, h)| (0.5 * w, 0.9 * h)); // a tap on a unit shows its details
+            let play = match at("Next") {
+                _ if ["GachaEffect", "GachaVisionCardEffect", "UnitGet", "UnitExClassUp", "Sublimation"].into_iter().any(shows) => aside,
+                None if shows("GachaResult") => aside,
+                next if shows("GachaResult") && step == 0 => next,
+                _ if shows("VisionCardDetail") && step > 0 => at("[tuto_close_btn]"),
+                _ if shows("PictureTuto") => at("[tuto_close_btn]"),
+                _ => None,
+            };
+            if let Some((x, y)) = play {
+                waited = false;
+                // The film of a summon is long and skips a piece at each tap. One tap at a time: the next
+                // one could open the page of the unit that has come.
+                let settle = if shows("GachaEffect") { "d 60 120" } else { "d 300 700" };
+                let out = self.dev.agent(&format!("t {x} {y};{settle}")); // it never settles
+                self.ran = true;
+                self.accept(out);
+                continue;
+            }
+            if results {
+                let Some((x, y)) = past_results(&self.screen).filter(|_| same < 4) else { break };
+                let before = self.screen.clone();
+                self.push(Step::Agent(format!("t {x} {y}")));
+                self.flush();
+                same = if self.screen == before { same + 1 } else { 0 };
+                continue;
+            }
+            let next = items.iter().find(|i| i.3 == "skip").or_else(|| items.iter().find(|i| i.3.starts_with('»')));
+            let Some(i) = next.cloned() else {
+                if waited {
+                    break;
+                }
+                waited = true;
+                let out = self.dev.agent("d 500 3000");
+                self.accept(out);
+                continue;
+            };
+            waited = false;
+            let before = self.screen.clone();
+            if i.3.starts_with('»') {
+                // One tap brings the next line, another one shows it whole; the words change, so
+                // nothing has to settle for long. After the last line the second tap would hit what
+                // lies behind the talk. The mark, and a time to react, make the agent wait
+                // through a scene without words.
+                self.ran = true;
+                self.waiting = None;
+                let out = self.dev.agent(&format!("m;t {} {};d 60 120 1", i.1, i.2));
+                self.accept(out);
+                let now = parse_screen(&self.screen);
+                if self.screen != before && now.iter().any(|n| n.3.starts_with('»') && (n.1, n.2) == (i.1, i.2)) && !now.iter().any(|n| ["yes", "no", "ok", "skip"].contains(&n.3.to_lowercase().as_str())) {
+                    let out = self.dev.agent(&format!("t {} {};d 150 400", i.1, i.2));
+                    self.accept(out);
+                }
+                if self.screen != before {
+                    continue;
+                }
+            }
+            self.push(Step::Agent(format!("t {} {}", i.1, i.2)));
+            self.flush();
+            if self.screen == before {
+                break; // the dialog does not advance (it waits for a choice)
+            }
+        }
+    }
     fn push(&mut self, st: Step) {
         self.queue.push(st);
         self.live = false;
@@ -698,7 +787,7 @@ fn main() {
     }
     let fresh = dev.ensure_agent();
     let last = std::fs::read_to_string(cached("screen")).unwrap_or_default();
-    let mut s = Session { dev, printed: parse_screen(&last), screen: last, live: false, queue: Vec::new(), coords, ran: false };
+    let mut s = Session { dev, printed: parse_screen(&last), screen: last, live: false, queue: Vec::new(), coords, ran: false, waiting: None };
     if let Some(live) = fresh {
         s.accept(live);
     }
@@ -797,58 +886,12 @@ fn main() {
                 print!("{r}");
                 exit(i32::from(r.starts_with('!')));
             }
-            "n" => {
-                s.refresh();
-                // Skip a cutscene when offered, else tap the dialog; a short gap between lines
-                // gets one more settle before giving up. A summon plays on at each tap, up to the
-                // whole list of its results.
-                let mut waited = false;
-                let (results, mut same) = (results(&s.screen), 0);
-                for step in 0..90 {
-                    let items = parse_screen(&s.screen);
-                    let at = |what: &str| items.iter().find(|i| i.3 == what).map(|i| (i.1, i.2));
-                    let shows = |scene: &str| s.screen.starts_with(scene);
-                    let aside = frame(&s.screen).map(|(w, h)| (0.5 * w, 0.9 * h)); // a tap on a unit shows its details
-                    let play = match at("Next") {
-                        _ if ["GachaEffect", "GachaVisionCardEffect", "UnitGet", "UnitExClassUp", "Sublimation"].into_iter().any(shows) => aside,
-                        None if shows("GachaResult") => aside,
-                        next if shows("GachaResult") && step == 0 => next,
-                        _ if shows("VisionCardDetail") && step > 0 => at("[tuto_close_btn]"),
-                        _ => None,
-                    };
-                    if let Some((x, y)) = play {
-                        waited = false;
-                        let out = s.dev.agent(&format!("t {x} {y};d 300 700")); // it never settles
-                        s.ran = true;
-                        s.accept(out);
-                        continue;
-                    }
-                    if results {
-                        let Some((x, y)) = past_results(&s.screen).filter(|_| same < 4) else { break };
-                        let before = s.screen.clone();
-                        s.push(Step::Agent(format!("t {x} {y}")));
-                        s.flush();
-                        same = if s.screen == before { same + 1 } else { 0 };
-                        continue;
-                    }
-                    let next = items.iter().find(|i| i.3 == "skip").or_else(|| items.iter().find(|i| i.3.starts_with('»')));
-                    let Some(i) = next.cloned() else {
-                        if waited {
-                            break;
-                        }
-                        waited = true;
-                        let out = s.dev.agent("d 500 3000");
-                        s.accept(out);
-                        continue;
-                    };
-                    waited = false;
-                    let before = s.screen.clone();
-                    s.push(Step::Agent(format!("t {} {}", i.1, i.2)));
-                    s.flush();
-                    if s.screen == before {
-                        break; // the dialog does not advance (it waits for a choice)
-                    }
-                }
+            "n" => s.go_on(),
+            "play" => {
+                let mut words: Vec<&str> = a.by_ref().collect();
+                let mut flag = |w: &str| words.iter().position(|x| *x == w).map(|i| words.remove(i)).is_some();
+                let (all, anyway) = (flag("all"), flag("anyway"));
+                s.play(&play::Order { name: words.join(" ").replace(';', " "), all, anyway });
             }
             "w" => {
                 let t = need("w", a.next()).parse::<f32>().ok().filter(|t| (0.0..=600000.0).contains(t));
@@ -982,6 +1025,7 @@ mod tests {
         let names = parse_screen("S 1 1\n0 1 1 Boost accuracy\n1 2 2 Embracer of Freedom Sabin lv 1\n2 3 3 ~Curada\n3 4 4 ~Rain LB25%\n");
         assert_eq!((find_label(&names, "cura", true), find_label(&names, "sabin", true)), (None, Some((2.0, 2.0))));
         assert_eq!(find_label(&names, "rain lb", true), Some((4.0, 4.0)));
+        assert_eq!(find_label(&parse_screen("S 1 1\n0 1 1 Akstar & Cleome lv 7\n"), "leo", false), None);
         let options = parse_screen("S 1 1\n0 1 1 Auto Battle Settings\n1 2 2 (off) Auto\n2 3 3 (on) Repeat\n");
         assert_eq!(["auto", "repeat"].map(|t| find_label(&options, t, true)), [Some((2.0, 2.0)), Some((3.0, 3.0))], "the mark is no part of the name");
     }

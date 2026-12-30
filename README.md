@@ -43,16 +43,23 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               summon up to the list of its results; from that list, closes it; from the results
               of a quest, a lost battle, or a fight on a map, taps through all their pages (never
               answers a question);
-              ends the show of an awakening
+              ends the show of an awakening; closes picture hints
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
               world, or vortex event by name or id; stops where its quests are listed (a quest: at
               its start page). KIND = dungeon town quest area land world. Also the game's pages:
               home, unit, item, shop, gacha, friend, craft, espers, equipment, expedition, arena;
               banner NAME|ID = the page of a summon banner;
               other commands may follow; quote a name that holds a command word (map)
+ play [QUEST] [all] [anyway]   play a quest from the open list (the lowest without all its
+              stars) or a named one up to its reward, with its objectives: picks the strongest
+              companion, casts what they ask for, attacks; tough enemies meet the best skills and healing;
+              walks an exploration and takes what lies there, also with keys. all = one after the
+              other; anyway = although an objective or the HP speaks against it. No lapis or
+              continues, an item only for an objective; stops at any question that it does not know.
+              `play` alone goes on with what has begun. Takes the rest of the line
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
-              as 'id kind name'; /TEXT = only lines with that text, of a quest whole missions
-              (/from, /chain, /drop;
+              as 'id kind name'; the name of a stage shows its quest with only the stages of that
+              name; /TEXT = only lines with that text, of a quest whole missions (/from, /chain, /drop;
               /new = quest objectives with this reward that you have not met yet, /new all;
               /ai = the rules a monster follows, /hp9000 = its version with that HP;
               /board = the way to the killers on an esper's board, /board atk+ = to other nodes)
@@ -83,7 +90,7 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  raw          debug node dump
  pull DEV LOCAL  copy a file from the game's /data/data/ directory out (to refresh tables)
 T = id from the last printed screen | x,y | label text (case-insensitive; exact, then
-    prefix, then substring), looked up on the live screen after earlier steps settle;
+    prefix, then the start of a word in it), looked up on the live screen after earlier steps settle;
     in a list type whole words: a part of a word is slow, it searches the whole list first
 -c  show item centers (x y); the screen counts as 900 wide at any size,
     or 1800 in the wide picture of the PC version
@@ -121,7 +128,8 @@ Steps run in order:
   it searches the list, or on a page without one waits a few seconds more, or up to a minute
   while a loading screen shows. For example,
   `ffbe t menu t Items` works.
-- Exact matches win, then prefixes, then substrings (plain labels before `[pictures]`). If a
+- Exact matches win, then prefixes, then the start of a word in a label (plain labels before
+  `[pictures]`): `eo` finds no `Cleome`. If a
   name is on screen twice, use the id (`t 4`) or a longer text (`t "Rain LB"`). In a list,
   type whole words: `Cura` does not take `Curada` before the whole list has been searched,
   which can take a minute or more in a long one.
@@ -166,7 +174,8 @@ now; `(unavailable)` and the like say why. `brave shift` is the button that chan
 panel afterwards. The turn ends once every unit has acted. One call can do a whole turn, for
 example an LB, a defend, and an attack: `ffbe sw Rain r250 t +LB t Rain sw Lasswell d150 t
 Lasswell t Grim`. `auto` toggles auto battle, `speed` (`speed x1` to `speed x3`) cycles the
-battle speed, and `memory` repeats the last turn's commands. The skill menu also lists the
+battle speed, and `memory` repeats the last turn's commands. `reload` only loads them, also from
+the last battle of the same party; `x` then plays them. The skill menu also lists the
 target's non-zero resistances (`res Fire -50%`). A skill that casts several times (`Triple
 Helt`) takes its picks next, and each shows its order (`+pick1 +pick2`): `t "Triple Helt" t Firaga t
 Firaga t Enlightga`. A pick for an ally asks for its target at once, before the next pick. Espers can be evoked at `evoke gauge 10/10` (no line while it is empty).

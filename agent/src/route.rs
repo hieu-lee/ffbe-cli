@@ -2,7 +2,7 @@
 //! vortex) and the way there: `to NAME` taps, scrolls and goes back until it is reached.
 
 use crate::host::{package_dir, Finger};
-use crate::data::{cached_name, elements, field, fit, members, part, top, Db};
+use crate::data::{cached_name, elements, field, fit, members, part, plain, top, Db};
 use crate::summon::{self, rule_text};
 use crate::{class, game_base, p, rd, scan, scene, El, Kind, View};
 use std::collections::{HashMap, HashSet};
@@ -74,6 +74,14 @@ const N_TAG: u64 = 0x1a0;
 /// The tile that a picture of Home belongs to: "world-base", "december-espers-left".
 pub fn tile(stem: &str) -> Option<&'static str> {
     stem.split('-').find_map(|part| TILES.into_iter().find(|t| *t == part))
+}
+
+/// The tile that a picture of the Home of 2016 belongs to, as in FFBE ReVision: "homeBanner_02",
+/// "homeBanner_03_blank" while it is locked, "duel-home-en".
+pub fn old_tile(stem: &str) -> Option<String> {
+    let tiles = [("homeBanner_01", "arena"), ("homeBanner_02", "world"), ("homeBanner_03", "vortex"), ("duel-home", "duel")];
+    let (picture, name) = tiles.into_iter().find(|t| stem.starts_with(t.0))?;
+    Some(if stem[picture.len()..].starts_with("_blank") { format!("{name} (locked)") } else { name.into() })
 }
 
 /// A place on the way to another.
@@ -193,7 +201,7 @@ fn name(db: &Db, kind: &str, id: &str) -> String {
 
 /// The way to the best match of "[KIND] NAME|ID", from the world down.
 fn route(db: &Db, q: &str) -> Vec<Step> {
-    let q = match q.trim().to_lowercase().replace('\u{2019}', "'") {
+    let q = match plain(q.trim()) {
         q if q == "vortex" => format!("world {VORTEX}"),
         q => q,
     };
@@ -208,7 +216,7 @@ fn route(db: &Db, q: &str) -> Vec<Step> {
 
 /// How well the best match fits (see `fit`), and the way to it.
 fn find(db: &Db, only: Option<&str>, want: &str) -> (u8, Vec<Step>) {
-    let level = |id: &str, name: &str| if id == want { Some(0) } else { fit(&name.replace('\u{2019}', "'"), want) };
+    let level = |id: &str, name: &str| if id == want { Some(0) } else { fit(&plain(name), want) };
     folders(db, |f| {
         let mut best = None;
         for (rank, (_, table, key, names, prefix)) in PLACES.iter().enumerate().filter(|p| only.is_none_or(|k| k == p.1 .0)) {
