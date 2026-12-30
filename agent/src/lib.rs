@@ -2391,6 +2391,7 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         ("chain", _) => {
             chain::command(cmd[5..].trim(), battle_speed())
         }
+        ("taps", _) => chain::turn(cmd[4..].trim(), battle_speed()),
         ("opt", _) => stats::opt::optimize(&host::package_dir(), cmd[3..].trim()),
         ("st", _) => stats::stats(cmd[2..].trim()),
         // Tap / hold at a point, swipe between two.
@@ -2473,7 +2474,7 @@ fn way(line: &str) -> Way {
         let words: Vec<&str> = cmd.split_whitespace().collect();
         match words[..] {
             ["q"] => Way::Quit,
-            ["i" | "own" | "st" | "opt" | "chain", ..] => Way::Data,
+            ["i" | "own" | "st" | "opt" | "chain" | "taps", ..] => Way::Data,
             ["goals" | "ahead", ..] => Way::Plan,
             // With a third number `d` waits for the effect of an input.
             ["d", ..] if words.len() > 3 => Way::Act,
@@ -2746,8 +2747,8 @@ mod tests {
 
     #[test]
     fn a_request_is_known_by_what_it_does() {
-        assert_eq!(["i rain", "chain a / b", "v;d", "d 300 5000", "tour plan", "scene;d 100 2000", "m;t 1 2;d 250 6000 1500", "x 1 2 0", "talk;d 100 2000", "d 250 6000 1500", "v;i rain", "q", "to gacha", "ahead;i quest x", "ahead;chain a / b", "goals x"].map(way), [
-            Way::Data, Way::Data, Way::Look, Way::Look, Way::Look, Way::Look, Way::Act, Way::Act, Way::Act, Way::Act, Way::Data, Way::Quit, Way::Act, Way::Plan, Way::Plan, Way::Plan]);
+        assert_eq!(["i rain", "chain a / b", "v;d", "d 300 5000", "tour plan", "scene;d 100 2000", "m;t 1 2;d 250 6000 1500", "x 1 2 0", "talk;d 100 2000", "d 250 6000 1500", "v;i rain", "q", "to gacha", "ahead;i quest x", "ahead;chain a / b", "goals x", "taps a", "ahead;taps a"].map(way), [
+            Way::Data, Way::Data, Way::Look, Way::Look, Way::Look, Way::Look, Way::Act, Way::Act, Way::Act, Way::Act, Way::Data, Way::Quit, Way::Act, Way::Plan, Way::Plan, Way::Plan, Way::Data, Way::Plan]);
     }
 
     #[test]

@@ -112,6 +112,9 @@ acted. The turn ends when all have acted; the next screen comes when the foes ar
   for an ally right after it: `t Prayer t Rain t Prayer t Clive`. `~` = cannot be chosen now.
 - **Brave Shift** (units with it): `sw UNIT r250 t "brave shift" t list_return`. The other form has
   other skills and often its own role; `st "UNIT shift"` shows it.
+- **A whole turn in one call**: `ffbe turn 1=Chainsaw 2=Chainsaw '3=Cura>1' 4=def '5=finish Rockbreaker'`. It works the frames
+  out, checks each command before anybody acts, and prints the damage. Tap a foe first to aim (`t Golem turn ..`). A skill that
+  hits and breaks DEF is an attack for it: to have it before the others, give all of them frames (`'1=Armor Break@0' 2=atk@40`).
 - **Repeat**: `t reload` queues everybody's commands of the last turn, `t memory` carries them out.
 - `auto` attacks without thought. Use it only for foes that cannot hurt you and when no objective
   is open. Set `speed x3` once; it stays.

@@ -1165,6 +1165,13 @@ pub fn fit(name: &str, want: &str) -> Option<u8> {
     }
 }
 
+/// Whether a row of a menu begins with this name, the longest name first. '/' and ';' separate attacks and commands, so
+/// a row has none.
+fn begins(name: &str, row: &str) -> Option<u8> {
+    let name = plain(name).replace(['/', ';'], " ");
+    row.strip_prefix(&name)?.starts_with(' ').then(|| u8::MAX - name.len().min(250) as u8)
+}
+
 /// Does each word of a name (lower case) occur with at most one wrong letter in four?
 fn near(name: &str, want: &str) -> Option<u8> {
     let distance = |a: &[u8], b: &[u8]| {
@@ -1478,17 +1485,53 @@ fn unearned(db: &Db, num: &str, ids: &[String], all: bool) -> Vec<String> {
 
 /// The attack that a name or id stands for, as `decode` reads it from its row: an ability,
 /// limit burst, magic, or the normal attack of a unit, an owned form first; with "id name".
-/// "unit Lightning" is only the unit, as there is an ability of that name.
+/// "unit Lightning" is only the unit, as there is an ability of that name. "row Fira Fire damage to all enemies mp 9" is
+/// the skill whose name begins this row of a menu in battle.
 pub fn attack<T>(q: &str, decode: impl Fn(&str) -> Option<T>) -> Option<(String, T)> {
     attack_in(&package_dir(), q, decode)
 }
 
 fn attack_in<T>(root: &str, q: &str, decode: impl Fn(&str) -> Option<T>) -> Option<(String, T)> {
     let (db, roster) = (Db::kept(root), owned_units(root));
-    let (tags, q): (&[&str], &str) = q.strip_prefix("unit ").map_or((&["abi", "lb", "magic", "unit"], q), |q| (&["unit"], q));
-    let mut found: Vec<Match> = tags.iter().flat_map(|tag| search(&db, q, kind(tag), &|id| roster.contains(id), fit)).collect();
+    let mut found: Vec<Match> = if let Some(row) = q.strip_prefix("row ") {
+        in_row(&db, row, &roster).into_iter().collect()
+    } else {
+        let (tags, q): (&[&str], &str) = q.strip_prefix("unit ").map_or((&["abi", "lb", "magic", "unit"], q), |q| (&["unit"], q));
+        tags.iter().flat_map(|tag| search(&db, q, kind(tag), &|id| roster.contains(id), fit)).collect()
+    };
     found.sort_by_key(|m| m.rank.0); // stable: the better match first, then the kinds in this order
     found.iter().find_map(|m| Some((format!("{} {} {}", m.id, m.kind.tag, m.name), decode(&db.mst(m.kind.mst.0, m.kind.mst.1).get(&m.id))?)))
+}
+
+/// The skill in this row of a menu in battle: "blizzard ice damage to one enemy mp 3 black 1", ".. +lb". The one with this
+/// description counts, and of these the one with this cost, as there are namesakes (forms of a unit, monsters), else
+/// the longest name. The forms of a unit can share a limit burst with other frames; its number is that of the form: an
+/// owned one counts, else the highest, as a companion has. Without a save, as in FFBE ReVision, it is the lowest: the
+/// highest forms are not out there.
+fn in_row(db: &Db, row: &str, roster: &HashSet<String>) -> Option<Match> {
+    let row = plain(row);
+    let magic = row.rsplit_once(' ').and_then(|(rest, level)| level.parse::<u32>().ok().and(rest.rsplit(' ').next())).is_some_and(|kind| ["black", "white", "green"].contains(&kind));
+    let (tag, texts, prefix) = match () {
+        _ if row.ends_with("+lb") => ("lb", "LIMIT_BURST_DES", "MST_LIMITBURST_DESCRIPTION_"),
+        _ if magic => ("magic", "MAGIC_EXPLAIN_SHORT", "MST_MAGIC_SHORTDESCRIPTION_"),
+        _ => ("abi", "ABILITY_EXPLAIN_SHORT", "MST_ABILITY_SHORTDESCRIPTION_"),
+    };
+    let mut found = search(db, &row, kind(tag), &|_| false, begins);
+    // How much of the row its name and its description are.
+    let told = |m: &Match| {
+        let name = plain(&m.name).len();
+        let text = plain(&clean(&db.text(texts, prefix, &m.id))).replace(['/', ';'], " ");
+        if !text.is_empty() && row.get(name..).is_some_and(|rest| rest.trim_start().starts_with(&text)) { name + text.len() } else { 0 }
+    };
+    let cost = row.rsplit_once(" mp ").and_then(|r| r.1.split(' ').next()).unwrap_or("").to_string();
+    let form = |m: &Match| match tag {
+        "lb" if roster.contains(&m.id) => (false, 0),
+        "lb" if !roster.is_empty() => (false, u64::MAX - m.rank.2),
+        // Of skills the one that costs as much.
+        _ => (field(&db.mst(m.kind.mst.0, m.kind.mst.1).get(&m.id), "8cY9hejo").unwrap_or_default() != cost, m.rank.2),
+    };
+    found.sort_by_cached_key(|m| (std::cmp::Reverse(told(m)), m.rank.0, form(m)));
+    found.into_iter().next()
 }
 
 /// The matches after the best one, as "id,id kind name" lines; same names share a line.
@@ -2197,6 +2240,24 @@ pub mod tests {
         g.write("data/static/text_decoded/F_TEXT_ABILITY_NAME.ndjson", "{\"key\":\"MST_ABILITY_NAME_13\",\"v\":[\"Lasswell\"]}\n");
         let name = |q: &str| attack_in(&g, q, |row| Some(row.len())).map(|a| a.0);
         assert_eq!([name("lasswell"), name("unit lasswell")], [Some("13 abi Lasswell".into()), Some("100000202 unit Lasswell".into())]);
+        let texts = |file: &str, rows: &[(&str, &str)]| g.write(&format!("data/static/text_decoded/F_TEXT_{file}.ndjson"), &rows.iter().map(|(key, v)| format!("{{\"key\":\"MST_{key}\",\"v\":[\"{v}\"]}}\n")).collect::<String>());
+        texts("ABILITY_NAME", &[("ABILITY_NAME_12", "Holy"), ("ABILITY_NAME_13", "Fire"), ("ABILITY_NAME_14", "Fire Breath"), ("ABILITY_NAME_16", "Fire Breath"), ("ABILITY_NAME_21", "Steal"), ("ABILITY_NAME_22", "Steal Chance"), ("ABILITY_NAME_23", "Steal"), ("ABILITY_NAME_40", "Warp"), ("ABILITY_NAME_41", "Warp"), ("ABILITY_NAME_19", "Fool\u{2019}s Art"), ("ABILITY_NAME_20", "Fool\u{2019}s Art")]);
+        texts("ABILITY_EXPLAIN_SHORT", &[("ABILITY_SHORTDESCRIPTION_14", "Burn one enemy"), ("ABILITY_SHORTDESCRIPTION_16", "Fire damage to all/most"), ("ABILITY_SHORTDESCRIPTION_20", "Art"), ("ABILITY_SHORTDESCRIPTION_21", "Chance of stealing"), ("ABILITY_SHORTDESCRIPTION_23", "Chance of stealing gil")]);
+        texts("MAGIC_NAME", &[("MAGIC_NAME_17", "Holy"), ("MAGIC_NAME_18", "Fire")]);
+        texts("LIMIT_BURST_NAME", &[("LIMITBURST_NAME_15", "Fire/Ice"), ("LIMITBURST_NAME_30", "Nova"), ("LIMITBURST_NAME_31", "Nova"), ("LIMITBURST_NAME_32", "Nova")]);
+        let nova = |roster: &[&str]| in_row(&Db::new(g.to_string()), "nova damage to all enemies +lb", &roster.iter().map(|id| id.to_string()).collect()).unwrap().id;
+        assert_eq!([nova(&["31"]), nova(&["9"]), nova(&[])], ["31", "32", "30"], "the form of the unit");
+        g.write("data/static/mst_decoded/F_ABILITY_MST.ndjson", "{\"Ga5V42LZ\":\"14\"}\n{\"Ga5V42LZ\":\"16\",\"deals\":\"1\"}\n{\"Ga5V42LZ\":\"40\",\"8cY9hejo\":\"42\"}\n{\"Ga5V42LZ\":\"41\",\"8cY9hejo\":\"45\"}\n");
+        let warp = |mp: u32| in_row(&Db::new(g.to_string()), &format!("warp damage mp {mp}"), &HashSet::new()).unwrap().id;
+        assert_eq!([warp(42), warp(45), warp(9)], ["40", "41", "40"], "what it costs tells namesakes apart");
+        let name = |q: &str| attack_in(&g, q, |_| Some(())).map(|a| a.0);
+        assert_eq!(["row fire breath fire damage to all most mp 9", "row fire breath other mp 9", "row fire ice damage to one enemy +lb"].map(name), ["16 abi Fire Breath", "14 abi Fire Breath", "15 lb Fire/Ice"].map(|n| Some(n.into())));
+        assert_eq!(name("row fool's art art mp 3"), Some("20 abi Fool\u{2019}s Art".into()), "the one that has a description");
+        assert_eq!(["row steal chance of stealing an item mp 1", "row steal chance of stealing gil mp 1"].map(name), ["21 abi Steal", "23 abi Steal"].map(|n| Some(n.into())));
+        assert_eq!(["row holy light damage mp 30 white 7", "row fire fire damage mp 3 black 1"].map(name), ["17 magic Holy", "18 magic Fire"].map(|n| Some(n.into())));
+        assert_eq!(["row firebird mp 3", "row the fire mp 3", "row fire +lb"].map(name), [None, None, None]);
+        assert_eq!(attack_in(&g, "row fire breath other mp 9", |row| field(row, "deals")), None, "no namesake instead of it");
+        assert!(attack_in(&g, "row fire breath fire damage to all most mp 9", |row| field(row, "deals")).is_some());
     }
 
     #[test]

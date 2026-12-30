@@ -7,6 +7,8 @@ use crate::tour::Tries;
 use std::collections::HashSet;
 use std::time::Instant;
 
+pub mod turn;
+
 /// Something to do in the battle for an objective, and how many times it is still to be done.
 #[derive(Clone, Debug, PartialEq)]
 struct Want { need: Need, left: u32 }
@@ -747,12 +749,23 @@ fn chained(names: &[String], solve: impl Fn(&str) -> String) -> Option<Vec<u32>>
         if known.len() < before {
             continue;
         }
-        let frames: Vec<u32> = taps.strip_prefix("x @")?.split(':').next()?.split(" @").map_while(|t| t.parse().ok()).collect();
+        let (frames, _) = tap_frames(taps)?;
         let mut all = vec![0; names.len()];
         known.iter().zip(frames).for_each(|(i, f)| all[*i] = f);
         return Some(all);
     }
     Some(at_once(names.len()))
+}
+
+/// Whether the battle asks for the target of a command.
+fn asks_whom(screen: &str) -> bool {
+    screen.split(' ').next().is_some_and(|scene| scene.contains("TargetSelect"))
+}
+
+/// The frames of the line "x @0 @22: 17 hits chain 16 .." of the solver, and what stands behind them.
+fn tap_frames(reply: &str) -> Option<(Vec<u32>, &str)> {
+    let (taps, told) = reply.lines().next()?.strip_prefix('x')?.split_once(':')?;
+    Some((taps.split_whitespace().map(|t| t.strip_prefix('@')?.parse().ok()).collect::<Option<_>>()?, told.trim()))
 }
 
 /// Without a chain: one after the other, as fast as the taps are told apart.
@@ -1579,25 +1592,31 @@ impl Session {
 
     /// Use an item on whoever lacks most HP.
     fn item(&mut self, f: &Fighter, name: &str) -> bool {
-        let (x, y) = f.at;
-        self.push(Step::Agent(format!("s {x} {y} {} {y} 200", x - 250.0)));
-        self.flush();
-        let row = self.through(["page 1", "page -1"], |rows| rows.iter().find(|i| i.3.contains(" x ") && plain(&i.3).starts_with(name)).map(|i| i.3.clone()));
-        let Some(at) = row.and_then(|row| self.show_row(&row)) else {
+        if !self.choose_item(f, |item| item.starts_with(name)) {
             self.close_menu();
             return false;
-        };
-        self.tap(at);
+        }
         self.ally(name);
         self.tap(f.at);
         true
+    }
+
+    /// Tap the item of this name in the menu of a unit: "Potion x 6".
+    fn choose_item(&mut self, f: &Fighter, named: impl Fn(&str) -> bool) -> bool {
+        let (x, y) = f.at;
+        self.push(Step::Agent(format!("s {x} {y} {} {y} 200", x - 250.0)));
+        self.flush();
+        let fits = |label: &str| label.rsplit_once(" x ").is_some_and(|item| named(&plain(item.0)));
+        let row = self.through(["page 1", "page -1"], |rows| rows.iter().map(|i| &i.3).find(|l| fits(l)).cloned());
+        let at = row.and_then(|row| self.show_row(&row));
+        at.map(|at| self.tap(at)).is_some()
     }
 
     /// Where one ally is to be chosen: the one for whom this skill is.
     fn ally(&mut self, skill: &str) {
         self.leave_menu();
         self.close_libra(); // it shows the enemy as soon as it is chosen
-        if self.screen.split(' ').next().is_some_and(|scene| scene.contains("TargetSelect")) {
+        if asks_whom(&self.screen) {
             let team = fighters(&parse_screen(&self.screen));
             whom(skill, &team).iter().for_each(|f| self.tap(f.at));
             self.leave_menu();
@@ -1617,8 +1636,17 @@ impl Session {
         there
     }
 
-    /// Choose a skill in the menu of a unit. A menu that has it no more is forgotten, to be read anew.
+    /// Choose a skill in the menu of a unit, and the ally for whom it is.
     fn prepare(&mut self, q: &mut Quest, f: &Fighter, skill: &Skill) -> bool {
+        let there = self.choose(q, f, skill);
+        if there {
+            self.ally(&skill.text);
+        }
+        there
+    }
+
+    /// Tap a skill in the menu of a unit. A menu that has it no more is forgotten, to be read anew.
+    fn choose(&mut self, q: &mut Quest, f: &Fighter, skill: &Skill) -> bool {
         self.menu(f.at);
         let row = self.through(["page 1", "page -1"], |rows| entries(rows).into_iter().find(|e| e.1 == *skill).map(|e| e.0.to_string()));
         let gone = row.is_none(); // not only disabled for now
@@ -1631,7 +1659,6 @@ impl Session {
             return false;
         };
         self.tap(at);
-        self.ally(&skill.text);
         true
     }
 

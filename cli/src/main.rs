@@ -55,6 +55,16 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               an objective; stops at any question that it does not know. `play` alone goes on with what
               has begun. Takes the rest of the line
  play QUEST plan   only show the open objectives and which known units can do them
+ turn PLACE=SKILL[@FRAME][>ALLY] ..   one turn of a battle as you planned it: turn 1=Chainsaw 2=atk
+              '3=Cura>1' 4=def '5=finish Rockbreaker'. PLACE = 1-6 as the units stand on the screen, also ALLY;
+              SKILL = the start of its row in the menu, lb, esper, atk, def, or item NAME; quote what has a
+              space or >; not a skill with several picks (Dualcast): set those by hand. Sets and checks
+              every command before the first unit acts; who is not named does not act. FRAME = when the
+              unit is tapped, as for x: for all who do not defend, or for none.
+              Then the attacks chain: what deals no damage comes first, the attack with the fewest hits
+              (or the one with finish) lands on the top. Prints the taps, the `hits`, and the screen: that
+              of the next turn when all who can act were named. Other commands may follow, also the next
+              turn
  tour [plan] [keys] [skip X,Y ..]   take everything on the open town or exploration on the
               shortest way, which is known before the first step: chests, harvest points, and people with a quest that
               begins or can be finished, or who open a way in a talk (says Yes to them, never for
@@ -508,9 +518,11 @@ fn is_move(m: &str) -> bool {
     m.len() > 1 && m.starts_with(['u', 'd', 'l', 'r']) && m[1..].chars().all(|c| c.is_ascii_digit())
 }
 
+/// All commands but `to`, which names hold too, and `pull`.
+const COMMANDS: [&str; 24] = ["s", "play", "turn", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
+
 /// The words of a name, up to the next command; a quoted name may hold any word.
 fn name<'a>(cmd: &str, a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
-    const COMMANDS: [&str; 23] = ["s", "play", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
     let mut words = vec![need(cmd, a.next())];
     while let Some(w) = a.next_if(|w| !COMMANDS.contains(w)) {
         words.push(w);
@@ -1145,6 +1157,14 @@ fn main() {
                 let (all, anyway, plan, steal) = (flag("all"), flag("anyway"), flag("plan"), flag("steal"));
                 let party = play::party_word(&mut words);
                 s.play(&play::Order { name: words.join(" ").replace(';', " "), all, anyway, plan, steal, party });
+            }
+            "turn" => {
+                let words: Vec<&str> = std::iter::from_fn(|| a.next_if(|w| play::turn::is_part(w))).collect();
+                // "1=Auto Crossbow" without quotes would do half of the turn.
+                if let Some(w) = a.peek().filter(|w| !COMMANDS.contains(w) && !["to", "pull"].contains(w)) {
+                    die(&format!("turn: '{w}' is no PLACE=SKILL: a skill with a space in its name needs quotes, '1=Auto Crossbow'. Nobody has acted"));
+                }
+                s.planned_turn(&words);
             }
             "tour" => {
                 let words: Vec<&str> = std::iter::from_fn(|| a.next_if(|w| of_tour(w))).collect();

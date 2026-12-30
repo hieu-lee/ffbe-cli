@@ -1,0 +1,496 @@
+//! `turn`: one turn of a battle as it was planned by hand. Every command is set and checked before the first unit acts,
+//! and a unit that is not named does not act: the game may still hold its command of an earlier turn.
+
+use super::*;
+
+/// How long the attacks of the enemies may take until the next turn.
+const ENEMIES: Duration = Duration::from_secs(40);
+
+#[derive(Clone, Debug, PartialEq)]
+enum What {
+    Attack,
+    Guard,
+    /// The start of its row in the menu, "lb", or "esper".
+    Skill(String),
+    Item(String),
+}
+
+/// What one unit does: "3=finish Rockbreaker@22", "2=Cura>4". Places count from 1, in the order of the screen.
+#[derive(Clone, Debug, PartialEq)]
+struct Part { place: usize, what: What, frame: Option<u32>, ally: Option<usize>, finish: bool }
+
+/// Whether a word of the command line belongs to `turn`.
+pub fn is_part(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(place, _)| place.parse::<usize>().is_ok())
+}
+
+fn part(word: &str) -> Result<Part, String> {
+    let wrong = || format!("turn: PLACE=SKILL[@FRAME][>ALLY] expected, not '{word}'");
+    let place = |p: &str| p.trim().parse().ok().filter(|p| (1..=6).contains(p)).ok_or_else(wrong);
+    let (at, rest) = word.split_once('=').ok_or_else(wrong)?;
+    let (rest, ally) = match rest.rsplit_once('>') {
+        Some((rest, ally)) => (rest, Some(place(ally)?)),
+        None => (rest, None),
+    };
+    let (rest, frame) = match rest.rsplit_once('@') {
+        Some((rest, frame)) => (rest, Some(frame.trim().parse().ok().filter(|f| *f <= 1800).ok_or_else(wrong)?)),
+        None => (rest, None),
+    };
+    let rest = plain(rest.trim());
+    let (finish, name) = rest.strip_prefix("finish ").map_or((false, rest.as_str()), |name| (true, name.trim()));
+    let what = match name {
+        "" => return Err(wrong()),
+        "atk" | "attack" => What::Attack,
+        "def" | "defend" | "guard" => What::Guard,
+        name => name.strip_prefix("item ").map_or_else(|| What::Skill(name.into()), |item| What::Item(item.trim().into())),
+    };
+    if ally.is_some() && [What::Attack, What::Guard].contains(&what) {
+        return Err(format!("turn: '{word}': an attack or a defence has no target behind '>': tap the enemy first"));
+    }
+    Ok(Part { place: place(at)?, what, frame, ally, finish })
+}
+
+/// The whole turn, checked as far as that goes without a tap.
+fn parts(words: &[&str], team: &[Fighter]) -> Result<Vec<Part>, String> {
+    let all: Vec<Part> = words.iter().map(|w| part(w)).collect::<Result<_, _>>()?;
+    if all.is_empty() {
+        return Err("turn: what does each unit do? For example turn 1=Chainsaw 2=atk '3=Cura>1' 4=def".into());
+    }
+    for (n, p) in all.iter().enumerate() {
+        let there = |place: usize| team.get(place - 1).ok_or(format!("turn: there is no unit at place {place}"));
+        if !there(p.place)?.ready {
+            return Err(format!("turn: {} cannot act now", called(team, p.place)));
+        }
+        p.ally.map_or(Ok(()), |a| there(a).map(|_| ()))?;
+        if all[..n].iter().any(|b| b.place == p.place) {
+            return Err(format!("turn: place {} stands there twice", p.place));
+        }
+    }
+    let free = |p: &&Part| p.frame.is_none() && p.what != What::Guard;
+    if all.iter().any(|p| p.frame.is_some()) && all.iter().any(|p| free(&p)) {
+        return Err("turn: give a @FRAME to every unit that does not defend, or to none".into());
+    }
+    if all.iter().filter(|p| p.finish).count() > 1 {
+        return Err("turn: only one attack can land on the top of the chain (finish)".into());
+    }
+    Ok(all)
+}
+
+/// "3 Edgar".
+fn called(team: &[Fighter], place: usize) -> String {
+    format!("{place} {}", team[place - 1].name.rsplit_once(' ').map_or("", |n| n.0))
+}
+
+/// What a unit does, as it was asked for.
+fn said(what: &What) -> String {
+    match what {
+        What::Attack => "atk".into(),
+        What::Guard => "def".into(),
+        What::Skill(name) => name.clone(),
+        What::Item(name) => format!("item {name}"),
+    }
+}
+
+/// The skill of a unit that is meant by the start of its row.
+fn meant(name: &str, menu: &[Skill]) -> Result<Skill, String> {
+    let starts = |text: &str| text.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+    let fit: Vec<&Skill> = menu.iter().filter(|s| match name {
+        "lb" => s.lb,
+        "esper" => s.esper,
+        _ => starts(&s.text),
+    }).collect();
+    let short = |rows: &[&Skill]| rows.iter().map(|s| s.text.chars().take(40).collect::<String>()).collect::<Vec<_>>().join(" | ");
+    match fit[..] {
+        [] => Err(format!("it is not in the menu: {}", short(&menu.iter().collect::<Vec<_>>()))),
+        [one] => Ok(one.clone()),
+        _ => Err(format!("several rows begin so, write more of the one that you mean: {}", short(&fit))),
+    }
+}
+
+/// The command that a unit holds: "attack", "defense", "ability" ..
+fn command(items: &Items, at: (f32, f32)) -> Option<&str> {
+    items.iter().find(|i| (i.1, i.2) == at)?.3.rsplit_once(" cmd=").map(|c| c.1)
+}
+
+impl Session {
+    /// Do this turn, tell what it did, and wait until the next one.
+    pub fn planned_turn(&mut self, words: &[&str]) {
+        self.do_turn(&mut Quest::new("", Vec::new()), words).unwrap_or_else(|e| die(&e));
+    }
+
+    /// `q`: with the menus that are known. After an error nobody has acted.
+    fn do_turn(&mut self, q: &mut Quest, words: &[&str]) -> Result<(), String> {
+        self.refresh();
+        self.back_to_field();
+        let items = parse_screen(&self.screen);
+        let team = fighters(&items);
+        if !self.screen.split(' ').next().is_some_and(|scene| scene.contains("Battle")) || team.is_empty() || self.screen.contains('»') {
+            return Err("turn: no battle waits for commands".into());
+        }
+        let parts = parts(words, &team)?;
+        let foe = enemies(&items).into_iter().find(|e| e.target).map(|e| e.at);
+        let mut skills = Vec::new();
+        for p in &parts {
+            match self.order(q, p, &team, foe) {
+                Ok(skill) => skills.push(skill),
+                Err(why) => {
+                    self.back_to_field();
+                    return Err(format!("turn: {}: {why}. Nobody has acted", called(&team, p.place)));
+                }
+            }
+        }
+        let frames = self.frames_of(&parts, &skills, &team)?;
+        let taps: String = parts.iter().zip(frames).map(|(p, f)| format!(" {} {} {f}", team[p.place - 1].at.0, team[p.place - 1].at.1)).collect();
+        self.push(Step::Agent(format!("x{taps}")));
+        self.flush();
+        self.close_libra();
+        print!("{}", self.dev.agent("hits"));
+        // Without the others the turn is not over.
+        if team.iter().enumerate().all(|(i, f)| !f.ready || parts.iter().any(|p| p.place == i + 1)) {
+            self.next_turn();
+        }
+        Ok(())
+    }
+
+    /// Close a menu, or the choice of a target.
+    fn back_to_field(&mut self) {
+        for _ in 0..3 {
+            if !asks_whom(&self.screen) && !unit_menu(&self.screen) {
+                return;
+            }
+            self.push(Step::Key(4));
+            self.flush();
+        }
+    }
+
+    /// Give a unit its command, and see that it has it; gives the skill that was chosen.
+    fn order(&mut self, q: &mut Quest, p: &Part, team: &[Fighter], foe: Option<(f32, f32)>) -> Result<Option<Skill>, String> {
+        let f = &team[p.place - 1];
+        let at @ (x, y) = f.at;
+        let holds = |s: &Session| command(&parse_screen(&s.screen), at).unwrap_or("none").to_string();
+        let (skill, text) = match &p.what {
+            What::Attack | What::Guard => {
+                let want = if p.what == What::Attack { "attack" } else { "def" };
+                match &p.what {
+                    _ if holds(self).starts_with(want) => {}
+                    What::Attack => self.push(Step::Agent(format!("s {x} {y} {x} {} 200", y - 150.0))),
+                    _ => self.guard(f),
+                }
+                self.flush();
+                let now = holds(self);
+                return if now.starts_with(want) { Ok(None) } else { Err(format!("it holds the command '{now}'")) };
+            }
+            What::Skill(name) => {
+                let skill = self.choose_named(q, f, name)?;
+                let text = skill.text.clone();
+                (Some(skill), text)
+            }
+            What::Item(name) => {
+                if !self.choose_item(f, |item| item == name) {
+                    return Err("the party has none in its item set".into());
+                }
+                (None, name.clone())
+            }
+        };
+        self.leave_menu();
+        self.close_libra(); // it shows the enemy as soon as it is chosen
+        match (asks_whom(&self.screen), p.ally) {
+            (true, ally) => {
+                let ally = ally.map(|a| team[a - 1].at);
+                let to = ally.or(foe.filter(|_| text.contains("enem"))).ok_or(if text.contains("enem") { "tap the enemy first: t NAME turn .." } else { "for whom? Write >PLACE behind it" })?;
+                self.tap(to);
+                self.leave_menu();
+                if asks_whom(&self.screen) {
+                    return Err("it cannot be used on that one".into());
+                }
+            }
+            (false, Some(_)) => return Err("it asks for no target".into()),
+            (false, None) => {}
+        }
+        match holds(self).as_str() {
+            "none" | "attack" => Err("it did not take the command".into()),
+            now if now.starts_with("def") => Err("it did not take the command".into()),
+            _ => Ok(skill),
+        }
+    }
+
+    /// Tap the skill that begins so in the menu of a unit. The menus are those that `play` keeps.
+    fn choose_named(&mut self, q: &mut Quest, f: &Fighter, name: &str) -> Result<Skill, String> {
+        // A kept menu may be older than a new skill, or than the loss of one.
+        for again in [false, true] {
+            let known = q.menus.contains_key(&f.name);
+            self.read_menus(q, std::slice::from_ref(f));
+            let menu = q.menus.get(&f.name).ok_or("its menu does not open")?;
+            let skill = match meant(name, menu) {
+                Ok(skill) => skill,
+                Err(_) if known && !again => {
+                    q.menus.remove(&f.name);
+                    continue;
+                }
+                Err(why) => return Err(why),
+            };
+            if self.choose(q, f, &skill) {
+                return Ok(skill);
+            }
+            if q.menus.contains_key(&f.name) {
+                return Err("it cannot be chosen now, for example for want of MP".into());
+            }
+        }
+        Err("its row does not come into view".into())
+    }
+
+    /// When each of them is tapped: as it was said, else as the attacks chain best.
+    fn frames_of(&self, parts: &[Part], skills: &[Option<Skill>], team: &[Fighter]) -> Result<Vec<u32>, String> {
+        let companion = std::fs::read_to_string(cached("companion")).unwrap_or_default();
+        let names = units(&team.iter().collect::<Vec<_>>(), &companion);
+        let (mut all, mut asked) = (vec![0; parts.len()], Vec::new());
+        for (n, (p, skill)) in parts.iter().zip(skills).enumerate() {
+            // An esper is no attack of the unit; the tables have abilities with the names of theirs.
+            let name = match (&p.what, skill) {
+                (What::Attack, _) => format!("unit {}", names[p.place - 1]),
+                (_, Some(skill)) if !skill.esper => format!("row {}", spelled(&skill.text)),
+                _ => String::new(),
+            };
+            match p.frame {
+                Some(f) => all[n] = f,
+                None if !name.is_empty() => asked.push((n, format!("{}{name}", if p.finish { "finish " } else { "" }))),
+                None => {}
+            }
+        }
+        let mut names: Vec<String> = parts.iter().map(|p| said(&p.what)).collect();
+        let mut told = String::new();
+        if !asked.is_empty() {
+            let reply = self.dev.agent(&format!("ahead;taps {}", asked.iter().map(|a| a.1.as_str()).collect::<Vec<_>>().join(" / ")));
+            let known = reply.split_once('\n').and_then(|(_, taps)| tap_frames(taps)).filter(|t| t.0.len() == asked.len());
+            let (frames, chain) = known.ok_or_else(|| format!("turn: no frames, give each unit its @FRAME: {}. Nobody has acted", reply.trim()))?;
+            asked.iter().zip(frames).for_each(|((n, _), f)| all[*n] = f);
+            asked.iter().zip(reply.lines().next().unwrap_or("").split(" / ")).for_each(|((n, _), name)| names[*n] = name.into());
+            told = format!(" | {chain}");
+        }
+        // What cannot land on the top would come first.
+        if let Some((p, _)) = parts.iter().zip(&names).find(|(p, name)| p.finish && p.frame.is_none() && (["-", "?"].contains(&name.as_str()) || asked.iter().all(|a| parts[a.0].place != p.place))) {
+            return Err(format!("turn: {}: no attack whose hits are known, so it cannot finish the chain: give each unit its @FRAME. Nobody has acted", called(team, p.place)));
+        }
+        println!("{}{told}", parts.iter().zip(all.iter().zip(&names)).map(|(p, (f, name))| format!("{}@{f} {name}", p.place)).collect::<Vec<_>>().join(" | "));
+        Ok(all)
+    }
+
+    /// Wait until the units have commands again, or the battle is over or tells something.
+    fn next_turn(&mut self) {
+        let (since, mut before) = (Instant::now(), String::new());
+        while since.elapsed() < ENEMIES {
+            let team = fighters(&parse_screen(&self.screen));
+            // One that is in the air gets no command: then nothing changes any more.
+            let due = team.iter().any(|f| f.ready) && (whole(&team) || self.screen == before);
+            if due || !self.screen.contains("Battle") || self.screen.contains('»') || results(&self.screen) || fight_over(&self.screen) {
+                return;
+            }
+            before = self.screen.clone();
+            self.wait();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEAM: [&str; 4] = ["Edgar LB9% 670/670 30 cmd=attack", "Edgar LB100% 670/670 30 cmd=ability", "Rosa LB9% 800/800 40 cmd=attack", "Cecil LB9% 0/900 9"];
+    const MENU: &str = "BattleAbilityMenuScene 900 1600\n0 450 200 mp 60\n1 450 400 Fire Fire damage to one enemy mp 3 black 1\n2 450 500 Fire Breath Fire damage to all enemies mp 9\n3 450 600 Royal Shock Damage all enemies +LB\n4 450 700 Cura Restore HP for one ally mp 7 white 3\n5 450 800 ~Raise Revive one ally mp 90 white 4 (MP low)\n6 450 900 Hellfire Deal fire damage to all Ifrit enemies\n7 450 1000 Thunder Lightning damage to one enemy mp 3 black 1\n8 90 1500 list_return\n";
+    const ITEMS: &str = "BattleItemMenuScene 900 1600\n0 450 200 mp 60\n1 450 450 Potion x 6\n2 90 1500 list_return\n";
+
+    fn battle(units: &[String]) -> String {
+        let rows: String = units.iter().enumerate().map(|(n, u)| format!("{} {} 1200 {u}\n", n + 1, 100 * (n + 1))).collect();
+        format!("RbBattleScene 900 1600\n0 450 300 Golem 900/900 +target\n{rows}9 700 1540 auto\n")
+    }
+
+    /// A battle; `slow`: so many looks go by until the units have commands again.
+    fn game(slow: usize) -> (Session, crate::fake::Asked) {
+        let mut units: Vec<String> = TEAM.iter().map(|u| u.to_string()).collect();
+        let first = battle(&units);
+        let state = std::cell::RefCell::new((first.clone(), 0, slow, std::mem::take(&mut units)));
+        crate::fake::game(&first, move |cmd| {
+            let cmd = cmd.strip_prefix("m;").unwrap_or(cmd);
+            let (screen, open, slow, units) = &mut *state.borrow_mut();
+            let mut set = |n: usize, cmd: &str| units[n] = format!("{} cmd={cmd}", units[n].split(" cmd=").next().unwrap());
+            match cmd.split(&[' ', ';']).collect::<Vec<_>>()[..] {
+                ["ahead", "taps", ..] => {
+                    let names = cmd.split(" / ").map(|n| if n.contains("cura") { "-" } else { "1 abi A" }).collect::<Vec<_>>();
+                    return format!("{}\nx{}: 9 hits\n", names.join(" / "), " @5".repeat(names.len()));
+                }
+                ["hits"] => return "@30-40 500, 3 hit frames, most 200 @30\n".into(),
+                ["s", x, "1200", tx, ty, ..] => {
+                    *open = x.parse::<usize>().unwrap() / 100 - 1;
+                    match (tx.parse::<i32>().unwrap() - x.parse::<i32>().unwrap(), ty) {
+                        (0, "1050") => set(*open, "attack"),
+                        (0, _) => set(*open, "defense"),
+                        (250, _) => *screen = MENU.into(),
+                        _ => *screen = ITEMS.into(),
+                    }
+                }
+                ["t", "400", "1200", ..] if screen.starts_with("BattleM") => {} // who is down cannot be cured
+                ["t", "450", "700" | "450" | "1000", ..] => *screen = "BattleMagicTargetSelectScene 900 1600\n0 300 1200 LB5%\n".into(),
+                ["t", "450", ..] | ["t", _, "1200", ..] => {
+                    set(*open, "magic");
+                    *screen = String::new();
+                }
+                ["Key(4)", ..] => *screen = String::new(),
+                ["x", ..] => (0..3).for_each(|n| units[n] = units[n].split(" cmd=").next().unwrap().into()),
+                ["d", ..] if *slow > 0 => {
+                    *slow -= 1;
+                    if *slow == 0 {
+                        (0..3).for_each(|n| units[n] = format!("{} cmd=attack", units[n]));
+                    }
+                }
+                _ => {}
+            }
+            if screen.starts_with("BattleA") || screen.starts_with("BattleI") || screen.starts_with("BattleM") { screen.clone() } else { battle(units) }
+        })
+    }
+
+    fn known() -> Quest {
+        let menu = skills(&parse_screen(MENU));
+        Quest { menus: HashMap::from([("Edgar 670".to_string(), menu.clone()), ("Rosa 800".into(), menu)]), ..Quest::new("", Vec::new()) }
+    }
+
+    /// What the game is asked for by this turn.
+    fn asked(words: &[&str], slow: usize) -> Vec<String> {
+        let (mut s, asked) = game(slow);
+        s.do_turn(&mut known(), words).unwrap();
+        let asked = asked.borrow();
+        asked.iter().filter(|a| *a != "a").map(|a| if a.starts_with("ahead") { a.clone() } else { a.split(';').find(|c| *c != "m").unwrap().into() }).collect()
+    }
+
+    #[test]
+    fn without_frames_nobody_acts() {
+        for reply in ["!agent error: timeout\n", "a / b\nx @0: 1 hits\n", ""] {
+            let units = battle(&TEAM.map(String::from));
+            let (mut s, asked) = crate::fake::game(&units.clone(), move |cmd| if cmd.starts_with("ahead;taps") { reply.into() } else { units.clone() });
+            assert!(s.do_turn(&mut known(), &["1=atk", "3=atk"]).unwrap_err().starts_with("turn: no frames") && asked.borrow().len() == 1, "{reply}");
+        }
+    }
+
+    #[test]
+    fn a_battle_that_is_over_or_tells_something_is_not_waited_for() {
+        let talk = battle(&["Edgar LB9% 670/670 30".into()]) + "10 450 900 »You!\n";
+        for screen in ["ResultSummaryScene 900 1600\n0 450 90 Results\n", "RbResultScene 900 1600\n0 450 90 WIN\n", "EncountBattleScene 900 1600\n0 450 90 battle_result\n", "MapScene 900 1600\n0 450 90 exit\n", &talk] {
+            let (mut s, asked) = crate::fake::game(screen, |_| panic!("it does not wait"));
+            s.next_turn();
+            assert!(asked.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_unit_in_the_air_is_not_waited_for() {
+        let units = |cmd: &str| battle(&[format!("Edgar LB9% 670/670 30{cmd}"), "Kain LB9% 900/900 9".into()]);
+        let (first, next) = (units(""), units(" cmd=attack"));
+        let (mut s, asked) = crate::fake::game(&first, move |_| next.clone());
+        s.next_turn();
+        assert_eq!(asked.borrow().len(), 2, "a second look that shows the same");
+    }
+
+    #[test]
+    fn every_command_is_set_before_the_units_act_together() {
+        let all = asked(&["1=finish fire breath", "2=atk", "3=Cura>1"], 2);
+        assert_eq!(all, [
+            "s 100 1200 350 1200 200", "t 450 500", "s 200 1200 200 1050 200", "s 300 1200 550 1200 200", "t 450 700", "t 100 1200",
+            "ahead;taps finish row fire breath fire damage to all enemies mp 9 / unit Edgar / row cura restore hp for one ally mp 7 white 3",
+            "x 100 1200 5 200 1200 5 300 1200 5", "hits", "d 300 5000", "d 300 5000",
+        ]);
+    }
+
+    #[test]
+    fn only_an_attack_finishes_the_chain() {
+        for word in ["3=finish cura>1", "3=finish esper", "3=finish def"] {
+            let (mut s, asked) = game(0);
+            let error = s.do_turn(&mut known(), &["1=fire breath", word]).unwrap_err();
+            assert!(error.starts_with("turn: 3 Rosa: no attack") && asked.borrow().iter().all(|a| !a.contains("x ")), "{error}");
+        }
+        assert_eq!(asked(&["1=fire breath@0", "3=finish cura@9>1"], 0).pop().unwrap(), "hits", "as it was said");
+    }
+
+    #[test]
+    fn an_evocation_is_no_part_of_the_chain() {
+        let all = asked(&["1=esper", "3=fire breath"], 0);
+        assert_eq!(all[1], "t 450 900");
+        assert_eq!(all[4..6], ["ahead;taps row fire breath fire damage to all enemies mp 9", "x 100 1200 0 300 1200 5"]);
+    }
+
+    #[test]
+    fn frames_that_were_said_count_and_who_is_not_named_does_not_act() {
+        assert_eq!(asked(&["2=LB@22", "1=def"], 0), ["s 200 1200 450 1200 200", "t 450 600", "s 100 1200 100 1350 200", "x 200 1200 22 100 1200 0", "hits"], "the turn is not over");
+        assert_eq!(asked(&["3=Item Potion@7>2"], 0), ["s 300 1200 50 1200 200", "t 450 450", "t 200 1200", "x 300 1200 7", "hits"]);
+    }
+
+    #[test]
+    fn a_command_that_cannot_be_set_is_told() {
+        let of = |word: &str| {
+            let (mut s, asked) = game(0);
+            let whole = s.do_turn(&mut known(), &["2=lb", word]).unwrap_err();
+            assert!(whole.starts_with("turn: 1 Edgar: ") && whole.ends_with("Nobody has acted"), "{whole}");
+            assert!(asked.borrow().iter().all(|a| !a.contains("x ")) && s.screen.starts_with("RbBattle"), "nor the one that has its command");
+            let team = fighters(&parse_screen(&s.screen));
+            let r = s.order(&mut known(), &part(word).unwrap(), &team, None);
+            r.map_err(|e| e.chars().take(24).collect::<String>())
+        };
+        assert_eq!(of("1=Cura>4"), Err("it cannot be used on tha".into()));
+        let thunder = |foe| {
+            let mut s = game(0).0;
+            let team = fighters(&parse_screen(&s.screen));
+            s.order(&mut known(), &part("1=thunder").unwrap(), &team, foe).map(|_| ())
+        };
+        assert_eq!([thunder(None), thunder(Some((450.0, 300.0)))], [Err("tap the enemy first: t NAME turn ..".into()), Ok(())]);
+        assert_eq!([of("1=Cura"), of("1=Fire Breath>2"), of("1=raise"), of("1=item ether")], ["for whom? Write >PLACE be", "it asks for no target", "it cannot be chosen now, for", "the party has none in its"].map(|e| Err(e.chars().take(24).collect())));
+        let (mut s, _) = crate::fake::game(&battle(&TEAM.map(String::from)), |_| battle(&TEAM.map(String::from)));
+        let team = fighters(&parse_screen(&s.screen));
+        let mut of = |word: &str| s.order(&mut Quest { menus: HashMap::new(), ..known() }, &part(word).unwrap(), &team, None).unwrap_err();
+        assert_eq!([of("1=fire breath"), of("1=def"), of("2=atk")], ["its menu does not open", "it holds the command 'attack'", "it holds the command 'ability'"], "a game that takes no swipe");
+    }
+
+    #[test]
+    fn a_menu_that_is_not_known_or_old_is_read() {
+        let old = vec![Skill { text: "steal steal an item mp 4".into(), lb: false, esper: false, mp: 4, magic: String::new() }];
+        for menus in [HashMap::new(), HashMap::from([("Edgar 670".to_string(), old)])] {
+            let (mut s, _) = game(0);
+            let team = fighters(&parse_screen(&s.screen));
+            let mut q = Quest { menus, ..known() };
+            assert_eq!(s.order(&mut q, &part("1=fire breath").unwrap(), &team, None), Ok(Some(skill("Fire Breath Fire damage to all enemies mp 9").unwrap())));
+            assert_eq!(q.menus["Edgar 670"].len(), 7);
+        }
+    }
+
+    #[test]
+    fn a_menu_that_is_open_is_closed_first() {
+        let (mut s, asked) = game(0);
+        s.menu((100.0, 1200.0));
+        s.do_turn(&mut known(), &["3=atk@0"]).unwrap();
+        assert_eq!(asked.borrow()[1..], ["m;Key(4);d 250 6000 1500", "m;x 300 1200 0;d 250 6000 1500", "hits"]);
+    }
+
+    #[test]
+    fn a_turn_is_read_and_checked_before_a_tap() {
+        let of = |what, frame, ally, finish| Ok(Part { place: 3, what, frame, ally, finish });
+        assert_eq!(part("3=finish Rockbreaker@22"), of(What::Skill("rockbreaker".into()), Some(22), None, true));
+        assert_eq!(part("3=Item Potion@5>2"), of(What::Item("potion".into()), Some(5), Some(2), false));
+        assert_eq!([part("3=ATK"), part("3=defend")], [of(What::Attack, None, None, false), of(What::Guard, None, None, false)]);
+        assert!(["3=", "0=atk", "7=atk", "3=atk@x", "3=Cura>Rosa", "3=atk>2", "3=def>1"].iter().all(|w| part(w).is_err()));
+        assert!(is_part("3=atk") && !is_part("s") && !is_part("a=b"));
+        let team = fighters(&parse_screen(&battle(&TEAM.map(String::from))));
+        let wrong = |words: &[&str]| parts(words, &team).unwrap_err();
+        assert_eq!([wrong(&["5=atk"]), wrong(&["4=atk"]), wrong(&["1=Cura>5"]), wrong(&["1=atk", "1=def"])], [
+            "turn: there is no unit at place 5", "turn: 4 Cecil cannot act now", "turn: there is no unit at place 5", "turn: place 1 stands there twice",
+        ]);
+        assert!(wrong(&["1=atk@3", "2=atk"]).contains("@FRAME") && wrong(&["1=finish a", "2=finish b"]).contains("top") && wrong(&[]).contains("For example"));
+        assert!(parts(&["1=atk@3", "2=def"], &team).is_ok(), "who defends needs no frame");
+    }
+
+    #[test]
+    fn a_row_is_found_by_the_start_of_it() {
+        let menu = skills(&parse_screen(MENU));
+        let find = |name: &str| meant(name, &menu).map(|s| s.text);
+        assert_eq!(["fire breath", "fire fire", "lb"].map(|n| find(n).unwrap()), ["fire breath fire damage to all enemies mp 9", "fire fire damage to one enemy mp 3 black 1", "royal shock damage all enemies +lb"]);
+        assert!(find("fire").unwrap_err().starts_with("several rows"));
+        assert!(find("cur").unwrap_err().starts_with("it is not in the menu: fire fire damage"));
+        assert_eq!((tap_frames("x @0 @22: 9 hits chain 8\nplanned for x1\n"), tap_frames("!bad command")), (Some((vec![0, 22], "9 hits chain 8")), None));
+    }
+}

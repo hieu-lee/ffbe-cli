@@ -17,9 +17,9 @@ const RECOVERY: i32 = 40;
 /// each hits.
 const MEASURED: [(&str, i32); 2] = [("207002407", 33), ("100042407", 0)];
 /// Effect types that deal damage (F_TEXT_PROCESS_TYPE_EXPLAIN_LONG). Others never chain.
-const DAMAGE: [&str; 22] = [
+const DAMAGE: [&str; 24] = [
     "1", "10", "15", "21", "22", "23", "25", "40", "41", "42", "43", "70", "72", "81", "102", "103", "105", "112", "113",
-    "124", "126", "1016",
+    "124", "126", "159", "1007", "1016",
 ];
 
 /// Takes a share of the HP (Graviga, Heartless Angel): seen in battle at the frame that its row says. Beside real
@@ -87,19 +87,88 @@ pub fn attack(row: &str) -> Option<Attack> {
         }
     }
     hits.sort_by_key(|h| h.tick);
-    // Move type of the skill, else of the unit. 12 ticks of walking, none when it stays.
-    let mv = field(row, "Af2Pc0Jz").or_else(|| field(row, "rtw4F6hn")).unwrap_or_default();
-    let (lead, sure) = match mv.as_str() {
-        "1" | "6" => (24, true),
-        "2" | "3" => (25, false),
-        "5" => (16, false),
-        _ => (13, true),
-    };
+    let (lead, sure) = walk(row);
     // A unit row names its limit burst too.
     let burst = field(row, "PR2HIc71").filter(|_| field(row, "3HriTp6B").is_none());
     let late = burst.as_ref().and_then(|id| MEASURED.iter().find(|m| m.0 == id)).map(|m| m.1);
     let (lead, sure) = (lead + late.unwrap_or(0), sure && (burst.is_none() || late.is_some()));
     (!hits.is_empty()).then_some(Attack { hits, lead, last: 0, sure, tag, limit: 0, weight: 1.0 })
+}
+
+/// Ticks from the tap to the first action start, and whether that is sure: by the move type of the skill, else of the
+/// unit. 12 ticks of walking, none when it stays.
+fn walk(row: &str) -> (i32, bool) {
+    let mv = field(row, "Af2Pc0Jz").or_else(|| field(row, "rtw4F6hn")).unwrap_or_default();
+    match mv.as_str() {
+        "1" | "6" => (24, true),
+        "2" | "3" => (25, false),
+        "5" => (16, false),
+        _ => (13, true),
+    }
+}
+
+/// Effect types that may deal damage, but the row does not tell how: another skill behind a limit of its use, a random
+/// power, the MP or the evoke gauge that is left, a part of the own HP, a song; or that deal it in a later turn, as a
+/// jump.
+const HIDDEN: [&str; 11] = ["13", "29", "39", "52", "99", "130", "131", "134", "157", "169", "1024"];
+
+/// Ticks from the tap until all effects of a skill have come that deals no damage, as a break or a boost.
+fn effect(row: &str) -> Option<i32> {
+    if field(row, "2kq0BpnD").unwrap_or_default().split('@').any(|t| HIDDEN.contains(&t)) {
+        return None;
+    }
+    let (starts, frames) = (field(row, "PI18xnkD").unwrap_or_default(), field(row, "a9DvZ70c").unwrap_or_default());
+    let number = |n: &str| n.parse::<i32>().unwrap_or(0);
+    let starts: Vec<i32> = starts.split('@').map(number).collect();
+    let last = |f: &str| f.split('-').map(|h| number(h.split(':').next().unwrap_or(""))).max().unwrap_or(0);
+    let comes = frames.split('@').enumerate().map(|(i, f)| starts.get(i).copied().unwrap_or(0) + last(f)).max();
+    Some(walk(row).0 + comes.unwrap_or(0))
+}
+
+/// `taps row TEXT / unit NAME / finish row TEXT ..`: when each unit of a turn is tapped. Attacks with many hits build
+/// the chain, and the one with the fewest lands on its top unless another one is marked. What deals no damage comes
+/// first, so that a break or a boost counts for all of them. The first line tells what each is, '-' = no attack, '?' = the
+/// tables do not tell: it is tapped at once, and nobody waits for it.
+pub fn turn(q: &str, speed: Option<u32>) -> String {
+    let parts = marked(q);
+    let found: Vec<Option<(String, Attack)>> = parts.iter().map(|p| data::attack(p.1, attack).filter(|f| whole(p.1, &f.0))).collect();
+    let others: Vec<Option<i32>> = parts.iter().zip(&found).map(|(p, f)| if f.is_some() || p.1.starts_with("unit ") { None } else { data::attack(p.1, effect).map(|e| e.1) }).collect();
+    let marks: Vec<bool> = parts.iter().map(|p| p.0).collect();
+    order_turn(&found, &marks, &others, speed.unwrap_or(1))
+}
+
+/// Whether what was found for "unit NAME" has just this name: "Dark" is a player, whose companion stands there, and not
+/// "8 unit Dark Fina".
+fn whole(asked: &str, found: &str) -> bool {
+    let name = |s: &str| data::plain(s).replace('/', " ");
+    asked.strip_prefix("unit ").is_none_or(|unit| found.split_once(" unit ").is_some_and(|f| name(f.1) == name(unit)))
+}
+
+/// Each part, and whether it has to land on the top.
+fn marked(q: &str) -> Vec<(bool, &str)> {
+    q.split('/').map(str::trim).map(|p| p.strip_prefix("finish ").map_or((false, p), |p| (true, p))).collect()
+}
+
+/// `others`: when the last effect of each has come that is no attack.
+fn order_turn(found: &[Option<(String, Attack)>], marks: &[bool], others: &[Option<i32>], speed: u32) -> String {
+    let places: Vec<usize> = (0..found.len()).filter(|i| found[*i].is_some()).collect();
+    let mut attacks: Vec<Attack> = found.iter().flatten().map(|a| a.1.clone()).collect();
+    let marked = places.iter().position(|i| marks[*i]);
+    let few = || (0..attacks.len()).rev().min_by_key(|i| attacks[*i].hits.len());
+    let last = marked.or_else(few).filter(|_| attacks.len() > 1);
+    if let Some(i) = last {
+        attacks[i].weight = 10.0;
+    }
+    let mut plan = plan(&attacks, speed);
+    let start = plan.taps.iter().zip(&attacks).map(|(t, a)| *t as i32 + a.lead).min().unwrap_or(0);
+    let wait = others.iter().flatten().max().map_or(0, |b| (b + 1 - start).max(0)) as u32;
+    let mut taps = vec![0; found.len()];
+    places.iter().zip(&plan.taps).for_each(|(i, t)| taps[*i] = t + wait);
+    plan.taps = taps;
+    let name = |(i, f): (usize, &Option<(String, Attack)>)| f.as_ref().map_or(if others[i].is_some() { "-" } else { "?" }.into(), |(name, a)| {
+        format!("{}{}{name}", if last.is_some_and(|l| places[l] == i) { "finish " } else { "" }, if a.sure { "" } else { "~" })
+    });
+    format!("{}\n{plan}\n", found.iter().enumerate().map(name).collect::<Vec<_>>().join(" / "))
 }
 
 impl Attack {
@@ -247,6 +316,32 @@ mod tests {
         let dark_lightning = attack(r#"{"Af2Pc0Jz":"0","a4hXTIm0":"1@1","2kq0BpnD":"15@9","PI18xnkD":"0@0","a9DvZ70c":"150:100:2:2@60:100:2:2"}"#).unwrap();
         assert_eq!(dark_lightning.hits.iter().map(|h| h.tick).collect::<Vec<_>>(), [150], "its damage");
         assert_eq!(attack(r#"{"a4hXTIm0":"5@3","2kq0BpnD":"64@9","PI18xnkD":"0@0","a9DvZ70c":"60:100:2:2@60:100:2:2"}"#), None, "it pays with its own HP");
+    }
+
+    #[test]
+    fn a_turn_has_its_breaks_first_and_its_strongest_attack_on_the_top() {
+        let many = |id: &str| Some((format!("{id} abi Bolting Strike"), get(BOLTING)));
+        let one = || Some(("9 unit Cecil".to_string(), attack(&row("4", "0", "0,0,0,0,0,0,0,0", "42:100:2:2")).unwrap()));
+        let taps = |found: &[Option<(String, Attack)>], marks: &[bool], others: &[Option<i32>]| {
+            let text = order_turn(found, marks, others, 1);
+            let (names, taps) = text.split_once('\n').unwrap();
+            (names.to_string(), taps.split(':').next().unwrap().split(" @").skip(1).map(|t| t.parse().unwrap()).collect::<Vec<i32>>())
+        };
+        let (names, plain) = taps(&[one(), many("1"), many("2")], &[false; 3], &[None; 3]);
+        assert_eq!(names, "finish 9 unit Cecil / 1 abi Bolting Strike / 2 abi Bolting Strike");
+        assert!(plain[0] > plain[1] && plain[1].min(plain[2]) == 0, "{plain:?}");
+        // A break in between: tapped at once, and the first attack starts when it has come.
+        let (names, late) = taps(&[one(), None, many("1"), many("2")], &[false; 4], &[None, Some(100), None, None]);
+        assert_eq!((names.as_str(), late), ("finish 9 unit Cecil / - / 1 abi Bolting Strike / 2 abi Bolting Strike", vec![plain[0] + 88, 0, plain[1] + 88, plain[2] + 88]));
+        assert_eq!(["Dark", "dark fina", "Dark Fina X"].map(|n| whole(&format!("unit {n}"), "8 unit Dark Fina")), [false, true, false]);
+        assert!(whole("unit Alice Half-Nightmare", "7 unit Alice/Half-Nightmare") && whole("row fire fire damage mp 3", "13 abi Fire"));
+        assert_eq!(marked("row fire fire damage mp 3 / finish unit Finish Xiao"), [(false, "row fire fire damage mp 3"), (true, "unit Finish Xiao")]);
+        assert!(taps(&[one(), many("1")], &[false, true], &[None; 2]).0.starts_with("9 unit Cecil / finish 1"));
+        assert_eq!(taps(&[None, one()], &[false; 2], &[None; 2]), ("? / 9 unit Cecil".into(), vec![0, 0]), "alone it needs no chain");
+        assert_eq!(taps(&[None, None], &[false; 2], &[Some(50), None]), ("- / ?".into(), vec![0, 0]));
+        assert_eq!(effect(r#"{"Af2Pc0Jz":"4","PI18xnkD":"10@0","a9DvZ70c":"60:100:2:2@40:50:2:2-90:50:2:2"}"#), Some(103));
+        assert_eq!(effect("{}"), Some(13));
+        assert_eq!(effect(r#"{"2kq0BpnD":"130","a9DvZ70c":"137:100:2:2"}"#), None, "an attack that can be used every three turns");
     }
 
     const BOLTING: &str = r#"{"Ga5V42LZ":"1","Af2Pc0Jz":"4","PI18xnkD":"0@0","2kq0BpnD":"21@24","Jn6BbR2P":"0,0,0,0,0,0,0,0","a9DvZ70c":"42:7:2:2-48:7:2:2-54:7:2:2-60:7:2:2-66:7:2:2-72:7:2:2-78:7:2:2-84:7:2:2-90:44:2:2@42:100:2:2"}"#;

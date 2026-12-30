@@ -64,6 +64,16 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               an objective; stops at any question that it does not know. `play` alone goes on with what
               has begun. Takes the rest of the line
  play QUEST plan   only show the open objectives and which known units can do them
+ turn PLACE=SKILL[@FRAME][>ALLY] ..   one turn of a battle as you planned it: turn 1=Chainsaw 2=atk
+              '3=Cura>1' 4=def '5=finish Rockbreaker'. PLACE = 1-6 as the units stand on the screen, also ALLY;
+              SKILL = the start of its row in the menu, lb, esper, atk, def, or item NAME; quote what has a
+              space or >; not a skill with several picks (Dualcast): set those by hand. Sets and checks
+              every command before the first unit acts; who is not named does not act. FRAME = when the
+              unit is tapped, as for x: for all who do not defend, or for none.
+              Then the attacks chain: what deals no damage comes first, the attack with the fewest hits
+              (or the one with finish) lands on the top. Prints the taps, the `hits`, and the screen: that
+              of the next turn when all who can act were named. Other commands may follow, also the next
+              turn
  tour [plan] [keys] [skip X,Y ..]   take everything on the open town or exploration on the
               shortest way, which is known before the first step: chests, harvest points, and people with a quest that
               begins or can be finished, or who open a way in a talk (says Yes to them, never for
@@ -225,6 +235,19 @@ burst, whose delay is an estimate. `hits` tells when the hits of the last `x` la
 with that attack alone, and give the frame of its first hit to the planner (`Omnibus Omega @82`).
 An attack that takes a share of the HP (Graviga, Heartless Angel) can be planned like any other.
 Chains need Options > Limit Burst Display off, because cutscenes stop the clock.
+
+`ffbe turn '1=Auto Crossbow' '2=Auto Crossbow' '3=Auto Crossbow' 4=atk` sets the commands, works out the frames, taps, and
+waits, in one call. It takes no chaincap (`+N`), no second round of a unit with two weapons (`x2`), and no measured first hit:
+for those run `chain`, and give its frames to every unit as `@FRAME`.
+
+```
+1@22 201420 abi Auto Crossbow | 2@22 201420 abi Auto Crossbow | 3@22 201420 abi Auto Crossbow | 4@0 finish 100003906 unit Gilbert | 17 hits chain 16 spark 10 x2.68 x2.98 x3.22 x4.00 peak x4.00
+```
+
+then the lines of `hits` and the screen, that of the next turn when all who can act were named. `-` is no attack, `?` is
+something of which the tables do not tell enough, like a companion who was chosen by hand or a skill for every third turn:
+it acts at once, outside the chain. When a
+command cannot be set, nobody acts.
 
 Lookup: `i` searches every kind of thing by English name (exact, then prefix, then
 substring) or id. An owned form of a unit wins, else its highest form. `recipe`, `banner`,
