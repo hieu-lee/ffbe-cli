@@ -480,9 +480,16 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
                     "menu" if footer => false, // `arrived` knows its page
                     // The only dungeon of an event opens without a list of its own.
                     "dungeon" if !goal.folder => step + 2 >= way.len() && QUESTS.contains(&&*scene),
-                    _ => step + 1 == way.len() && scene != "TownConfirmScene",
+                    "town" => step + 1 == way.len() && entered(&from.0, &scene),
+                    _ => step + 1 == way.len(),
                 }
         });
+        // The map moves to a town that was tapped before it asks whether to enter.
+        if goal.kind == "town" && waits < 8 && tapped.as_ref().is_some_and(|(step, from)| step + 1 == way.len() && here != *from && scene == from.0) {
+            waits += 1;
+            screen = crate::stable(500, 3000, 0);
+            continue;
+        }
         if opened || arrived(goal, &scene, at) {
             return String::new();
         }
@@ -790,6 +797,11 @@ fn to_banner(finger: &mut Option<Finger>, q: &str) -> String {
     format!("!{id} {name} is not listed (menu: {season})\n")
 }
 
+/// Whether a town is open after the tap on it: not the page from which it was tapped, nor the question before it.
+fn entered(from: &str, scene: &str) -> bool {
+    ![from, "TownConfirmScene"].contains(&scene)
+}
+
 /// Whether the game is at the end of the way already.
 fn arrived(goal: &Step, scene: &str, at: [i32; 4]) -> bool {
     let id = goal.id.parse().unwrap_or(-1);
@@ -842,6 +854,12 @@ fn reach(finger: &mut Option<Finger>, tile: &dyn Fn(&El) -> Option<bool>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_town_is_open_when_its_map_is() {
+        assert_eq!(["AreaScene", "TownConfirmScene", "MapScene"].map(|scene| entered("AreaScene", scene)), [false, false, true]);
+        assert_eq!(["GateScene", "MapScene"].map(|scene| entered("GateScene", scene)), [false, true]);
+    }
 
     #[test]
     fn the_page_of_a_banner_has_one_title() {

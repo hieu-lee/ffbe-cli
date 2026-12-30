@@ -815,7 +815,24 @@ impl Walk {
 
 /// What `play` was asked for.
 #[derive(Default)]
-pub struct Order { pub name: String, pub all: bool, pub anyway: bool, pub plan: bool, pub steal: bool }
+pub struct Order { pub name: String, pub all: bool, pub anyway: bool, pub plan: bool, pub steal: bool, pub party: Option<u32> }
+
+/// Take "party 2" out of the words of `play`: the page of the party before a quest. A name can hold "party" too.
+pub fn party_word(words: &mut Vec<&str>) -> Option<u32> {
+    let (at, number) = (0..words.len()).rev().filter(|i| words[*i] == "party").find_map(|i| Some((i, words.get(i + 1)?.parse().ok()?)))?;
+    words.drain(at..at + 2);
+    Some(number)
+}
+
+/// Which way to the page of this party: the name of the arrow, None when it is open. The page tells "Party 10".
+fn turn_party(items: &Items, wanted: u32) -> Result<Option<&'static str>, String> {
+    let open: u32 = items.iter().find_map(|i| i.3.strip_prefix("Party ")?.parse().ok()).ok_or("play: this page does not tell which party it is")?;
+    Ok(match open.cmp(&wanted) {
+        std::cmp::Ordering::Less => Some("mini_arrow_r"),
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Greater => Some("mini_arrow_l"),
+    })
+}
 
 /// `fight`: only the battle that is on is played, up to the map. `waves`: how many there are, 0 = that is not known, None = not asked yet; `wave`: the
 /// one that is on, `last`: its turn before this one, `acted`: something was done in it, `stolen`: the one in which something was stolen. `took`: see `blow`;
@@ -924,6 +941,7 @@ impl Session {
     fn one(&mut self, order: &Order, tried: &[String], mut quest: Option<Quest>) -> String {
         let mut row: Option<String> = None;
         let mut alone = false; // the companion would be one too many
+        let mut turned = 0; // pages of the party
         self.waiting = None;
         let (mut idle, mut same, begun) = (Instant::now(), String::new(), Instant::now());
         loop {
@@ -1006,6 +1024,14 @@ impl Session {
                     None => self.wait(), // the list still loads
                 },
                 "ReadyForMission" => {
+                    if let Some(wanted) = order.party {
+                        if let Some(arrow) = turn_party(&items, wanted).unwrap_or_else(|e| die(&e)) {
+                            turned += 1;
+                            let to = at(arrow).filter(|_| turned < 30).unwrap_or_else(|| die(&format!("play: there is no way to party {wanted}")));
+                            self.tap(to);
+                            continue;
+                        }
+                    }
                     let bad = |alone: bool| quest.iter().flat_map(|q| &q.goals).find(|g| !order.anyway && !party_fits(&items, g, alone));
                     if let Some(g) = bad(false) {
                         let back = at("return").filter(|_| !alone && bad(true).is_none());
@@ -1140,6 +1166,12 @@ impl Session {
     /// Where a row of the page is, brought into view.
     fn show(&mut self, label: &str) -> Option<(f32, f32)> {
         find_label(&parse_screen(&self.screen), label, true).or_else(|| self.scroll_to(label, true))
+    }
+
+    /// The same for just this row: "Ether x 9" may still be out of view while "Turbo Ether x 9" shows.
+    fn show_row(&mut self, row: &str) -> Option<(f32, f32)> {
+        let find = |items: &Items| items.iter().find(|i| i.3 == row).map(|i| (i.1, i.2));
+        find(&parse_screen(&self.screen)).or_else(|| self.pan_to(find))
     }
 
     pub fn wait(&mut self) {
@@ -1550,12 +1582,12 @@ impl Session {
         let (x, y) = f.at;
         self.push(Step::Agent(format!("s {x} {y} {} {y} 200", x - 250.0)));
         self.flush();
-        let row = parse_screen(&self.screen).into_iter().find(|i| i.3.contains(" x ") && plain(&i.3).starts_with(name));
-        let Some(row) = row else {
+        let row = self.through(["page 1", "page -1"], |rows| rows.iter().find(|i| i.3.contains(" x ") && plain(&i.3).starts_with(name)).map(|i| i.3.clone()));
+        let Some(at) = row.and_then(|row| self.show_row(&row)) else {
             self.close_menu();
             return false;
         };
-        self.tap((row.1, row.2));
+        self.tap(at);
         self.ally(name);
         self.tap(f.at);
         true
@@ -1590,7 +1622,7 @@ impl Session {
         self.menu(f.at);
         let row = self.through(["page 1", "page -1"], |rows| entries(rows).into_iter().find(|e| e.1 == *skill).map(|e| e.0.to_string()));
         let gone = row.is_none(); // not only disabled for now
-        let at = row.filter(|r| !r.starts_with('~')).and_then(|r| self.show(&r));
+        let at = row.filter(|r| !r.starts_with('~')).and_then(|r| self.show_row(&r));
         let Some(at) = at else {
             if gone {
                 q.menus.remove(&f.name);
@@ -2000,6 +2032,52 @@ mod tests {
         }
         let gone = Skill { text: "blizzard".into(), ..first };
         assert!(!s.prepare(&mut q, &team[0], &gone) && q.menus.is_empty(), "forgotten, to be read anew");
+    }
+
+    #[test]
+    fn the_party_is_turned_to_before_the_departure() {
+        let page = |n: u32| format!("ReadyForMissionScene 900 1600\n0 90 90 return\n1 450 200 Party {n}\n2 100 200 mini_arrow_l\n3 800 200 mini_arrow_r\n4 450 400 Edgar lv 60\n5 450 1000 Companion\n6 450 1400 departure\n");
+        let screen = std::cell::RefCell::new(page(1));
+        let (mut s, asked) = crate::fake::game(&page(1), move |cmd| {
+            match cmd {
+                c if c.contains("t 800 200") => *screen.borrow_mut() = page(2),
+                c if c.contains("t 450 1400") => *screen.borrow_mut() = "DungeonScene 900 1600\n0 90 90 return\n1 450 400 ★3/3 Earth Shrine energy 5 battles 3\n".into(),
+                _ => {}
+            }
+            screen.borrow().clone()
+        });
+        s.play(&Order { party: Some(2), ..Order::default() });
+        let taps: Vec<String> = asked.borrow().iter().flat_map(|a| a.split(';')).filter(|c| c.starts_with("t ")).map(String::from).collect();
+        assert_eq!(taps, ["t 800 200", "t 450 1400"]);
+    }
+
+    #[test]
+    fn an_item_that_is_out_of_view_is_not_taken_for_a_like_one() {
+        let battle = "WaveBattleScene 900 1600\n1 100 1200 Rain LB0% 9/9 9 cmd=attack\n9 700 1540 auto\n";
+        let screen = std::cell::RefCell::new(battle.to_string());
+        let (mut s, asked) = crate::fake::game(battle, move |cmd| {
+            let menu = |list: &str, rows: &str| format!("BattleItemMenuScene 900 1600{list}\n0 450 200 mp 9\n{rows}");
+            match cmd {
+                "a" => return menu(" list 300 900", "1 450 400 Turbo Ether x 9\n2 450 1000 Ether x 9\n"),
+                c if c.contains("s 100 1200") => *screen.borrow_mut() = menu("", "1 450 400 Turbo Ether x 9\n"),
+                c if c.contains("pan 450 1000") => *screen.borrow_mut() = menu("", "1 450 350 Turbo Ether x 9\n2 450 600 Ether x 9\n"),
+                c if c.contains("t 450 ") => *screen.borrow_mut() = battle.into(),
+                _ => {}
+            }
+            screen.borrow().clone()
+        });
+        let team = fighters(&parse_screen(battle));
+        assert!(s.item(&team[0], "ether") && asked.borrow().iter().any(|a| a.contains("t 450 600")), "{:?}", asked.borrow());
+    }
+
+    #[test]
+    fn the_party_that_was_asked_for_is_turned_to() {
+        let mut words = vec!["Earth", "Shrine", "party", "2"];
+        assert_eq!((party_word(&mut words), words), (Some(2), vec!["Earth", "Shrine"]));
+        assert_eq!([vec!["Earth"], vec!["Birthday", "party"], vec!["party", "x"]].map(|mut w| (party_word(&mut w), w.len())), [(None, 1), (None, 2), (None, 2)]);
+        let page = items(&["return", "Party 3", "mini_arrow_l", "Edgar lv 60", "mini_arrow_r"]);
+        assert_eq!([2, 3, 10].map(|n| turn_party(&page, n)), [Ok(Some("mini_arrow_l")), Ok(None), Ok(Some("mini_arrow_r"))]);
+        assert!(turn_party(&items(&["return"]), 2).is_err());
     }
 
     #[test]

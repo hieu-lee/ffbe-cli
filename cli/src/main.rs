@@ -41,17 +41,19 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               its start page). KIND = dungeon town quest area land world. Also the game's pages:
               home, unit, item, shop, gacha, friend, craft, espers, equipment, expedition, arena;
               banner NAME|ID = the page of a summon banner;
+              the scene at the first visit of a town is gone through as with n, it may end in a fight;
               other commands may follow; quote a name that holds a command word (map)
- play [QUEST] [all] [anyway] [steal]   play a quest from the open list (the lowest without all
+ play [QUEST] [all] [anyway] [steal] [party N]   play a quest from the open list (the lowest without all
               its stars) or a named one up to its reward, with its objectives: picks the strongest
               companion, casts and evokes what they ask for, attacks in chains, revives, cures
               petrify and confusion and heals where a unit can (a heal for all allies); tough enemies
               meet the best skills, several weak ones on a map cheap skills on all enemies; keeps the
               last wave alive while something is still to be done; stops when an ally stays down;
               walks an exploration and takes what lies there, also with keys. all = one after the
-              other; steal = steal once in each wave; anyway = although an objective or the HP speaks
-              against it. No lapis or continues, an item only for an objective; stops at any question
-              that it does not know. `play` alone goes on with what has begun. Takes the rest of the line
+              other; steal = steal once in each wave; party N = with this page of the party; anyway =
+              although an objective or the HP speaks against it. No lapis or continues, an item only for
+              an objective; stops at any question that it does not know. `play` alone goes on with what
+              has begun. Takes the rest of the line
  play QUEST plan   only show the open objectives and which known units can do them
  tour [plan] [keys] [skip X,Y ..]   take everything on the open town or exploration on the
               shortest way, which is known before the first step: chests, harvest points, and people with a quest that
@@ -142,6 +144,9 @@ fn cache_of(game: &str) -> PathBuf {
 /// A file that this program keeps between runs.
 fn cached(name: &str) -> PathBuf {
     let dir = std::env::var_os("FFBE_CACHE").map_or_else(|| cache_of(&var("FFBE_PC", "")), PathBuf::from);
+    // Tests run beside each other: each has its own files.
+    #[cfg(test)]
+    let dir = dir.join(std::thread::current().name().unwrap_or("test").replace("::", "."));
     let _ = std::fs::create_dir_all(&dir);
     dir.join(name)
 }
@@ -461,6 +466,12 @@ fn only_tells(items: &Items) -> Option<(f32, f32)> {
     at("[tuto_close_btn]").or(at("ok")).filter(|_| !["no", "cancel", "return", "yes"].iter().any(|b| at(b).is_some()))
 }
 
+/// Whether the first visit of a town begins with a scene: somebody talks, or walks about before that.
+fn opening(screen: &str) -> bool {
+    let items = parse_screen(screen);
+    screen.starts_with("MapScene") && (talks(&items) || !items.iter().any(|i| i.3 == "townmenu"))
+}
+
 /// Whether somebody talks, or a scene runs that can be skipped.
 fn talks(items: &Items) -> bool {
     items.iter().any(|i| i.3 == "skip" || i.3.starts_with('»'))
@@ -744,15 +755,19 @@ impl Session {
     /// Scroll to an item that the game has drawn outside the screen (a stage on a map, a list
     /// row) and return its point once it is on screen.
     fn scroll_to(&mut self, t: &str, sure: bool) -> Option<(f32, f32)> {
+        self.pan_to(|items| find_label(items, t, sure))
+    }
+    /// The same for what `find` takes.
+    fn pan_to(&mut self, find: impl Fn(&Items) -> Option<(f32, f32)>) -> Option<(f32, f32)> {
         let mut last = None;
         loop {
-            let at = find_label(&self.all_rows(), t, sure)?;
+            let at = find(&self.all_rows())?;
             if last == Some(at) {
                 return None; // the end of the map or list, or not scrollable
             }
             last = Some(at);
             self.scroll(&format!("pan {} {}", at.0, at.1));
-            if let Some(p) = find_label(&parse_screen(&self.screen), t, sure) {
+            if let Some(p) = find(&parse_screen(&self.screen)) {
                 return Some(p);
             }
         }
@@ -1100,6 +1115,9 @@ fn main() {
             "to" => {
                 let place = name(cmd, &mut a);
                 s.travel(&place);
+                if opening(&s.screen) {
+                    s.go_on();
+                }
             }
             "raw" => {
                 s.settle_pending();
@@ -1125,7 +1143,8 @@ fn main() {
                 let mut words: Vec<&str> = a.by_ref().collect();
                 let mut flag = |w: &str| words.iter().position(|x| *x == w).map(|i| words.remove(i)).is_some();
                 let (all, anyway, plan, steal) = (flag("all"), flag("anyway"), flag("plan"), flag("steal"));
-                s.play(&play::Order { name: words.join(" ").replace(';', " "), all, anyway, plan, steal });
+                let party = play::party_word(&mut words);
+                s.play(&play::Order { name: words.join(" ").replace(';', " "), all, anyway, plan, steal, party });
             }
             "tour" => {
                 let words: Vec<&str> = std::iter::from_fn(|| a.next_if(|w| of_tour(w))).collect();
@@ -1196,6 +1215,13 @@ mod tests {
         assert_eq!(frame(s), Some((900.0, 1600.0)));
         assert_eq!(parse_screen(s), vec![(0, 98.0, 1510.0, "home".to_string()), (1, 852.0, 56.0, "?".to_string())]);
         assert_eq!(frame("nc: connect: Connection refused\n"), None);
+    }
+
+    #[test]
+    fn a_town_opens_with_a_scene() {
+        let map = |label: &str| format!("MapScene 900 1600\n0 450 800 npc 9,9\n1 90 90 {label}\n");
+        assert_eq!(["townmenu", "skip", "»Who goes there?", "minimap"].map(|l| opening(&map(l))), [false, true, true, true]);
+        assert!(opening("MapScene 900 1600\n0 90 90 townmenu\n1 90 190 skip\n") && !opening("AreaScene 900 1600\n0 90 90 return\n"));
     }
 
     #[test]
