@@ -1767,6 +1767,7 @@ pub fn clear() {
     *EVENT_NAMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
     summon::clear();
     crate::route::clear();
+    crate::tour::clear();
 }
 
 pub fn cached_name(key: &str) -> Option<String> {

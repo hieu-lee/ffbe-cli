@@ -319,7 +319,7 @@ pub unsafe extern "C" fn Agent_OnAttach(vm: *mut jni_sys::JavaVM, _opt: *const s
     VM.store(vm, Ordering::Relaxed);
     let _ = std::thread::Builder::new().name(THREAD.into()).stack_size(8 << 20).spawn(move || {
         unload_replaced();
-        crate::serve(crate::PORT);
+        crate::serve(crate::PORT, true); // nc closes its half after the request
     });
     0
 }

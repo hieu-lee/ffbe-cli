@@ -1,0 +1,973 @@
+//! `tour`: the shortest way over everything that the open town or exploration has to take. The game
+//! keeps the scripts of all rooms of the place in memory (`map.bin`, and those that quests add), so
+//! doors, chests and people are known before the first step.
+
+use crate::data::{clean, field, monster_name, Db};
+use crate::map::{self, covered, under, Ground, Map};
+use crate::{game_base, host, p, rd, sstr};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+
+/// In the MapManager: the script of the place, and a list of those that quests add.
+const SCRIPT: u64 = 0x25f8;
+const ADDED: u64 = 0x2618;
+/// UserSwitchInfo: a pointer to a dictionary, by type, of texts with a bit for each switch.
+const SWITCHES: u64 = 0x3a2bbe8;
+/// UserQuestSubInfoList: a dictionary of the steps of each quest.
+const QUESTS: u64 = 0x3a2f760;
+const ITEMS: u64 = 0x3a2cbc0; // UserItemInfoList
+const HARVESTS: u64 = 0x3a46e28; // HarvestDetailInfoList: the points that the server filled
+const HARVESTED: u64 = 0x3a72350; // HarvestLogList
+
+/// What opening a door and loading what is behind it takes, in frames, and what taking a thing takes.
+const DOOR: u32 = 90;
+const TAKE: u32 = 120;
+/// Tiles beside a thing that are so near each other (in frames) count as one place to stand.
+const NEAR: u32 = 60;
+
+/// Commands of the map scripts.
+mod cmd {
+    pub const END: u8 = 1;
+    pub const GOTO: u8 = 5;
+    pub const SAY: u8 = 8;
+    pub const SWITCH: u8 = 10;
+    pub const CHOICE: u8 = 21;
+    /// A jump that depends on a switch, on an item, on the state of a quest.
+    pub const IF_SWITCH: u8 = 24;
+    pub const IF_ITEM: u8 = 25;
+    pub const IF_QUEST: u8 = 38;
+    pub const TREASURE: [u8; 2] = [72, 77];
+    pub const QUEST_START: u8 = 74;
+    pub const QUEST_END: u8 = 75;
+    pub const HARVEST: u8 = 80;
+}
+
+/// Reads the numbers of a script, which stand with their highest byte first.
+struct Reader<'a> { b: &'a [u8], at: usize }
+
+impl<'a> Reader<'a> {
+    fn new(b: &'a [u8]) -> Reader<'a> {
+        Reader { b, at: 0 }
+    }
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let s = self.b.get(self.at..self.at.checked_add(n)?)?;
+        self.at += n;
+        Some(s)
+    }
+    fn byte(&mut self) -> Option<u8> {
+        self.take(1).map(|b| b[0])
+    }
+    fn short(&mut self) -> Option<i32> {
+        self.take(2).map(|b| i32::from(i16::from_be_bytes([b[0], b[1]])))
+    }
+    fn int(&mut self) -> Option<i32> {
+        self.take(4).map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn count(&mut self) -> Option<usize> {
+        self.short().map(|n| n.max(0) as usize)
+    }
+}
+
+/// A command of a script and its arguments.
+type Command<'a> = (u8, &'a [u8]);
+
+fn commands(script: &[u8]) -> Vec<Command<'_>> {
+    let mut r = Reader::new(script);
+    let mut all = Vec::new();
+    while let (Some(c), Some(n)) = (r.byte(), r.count()) {
+        let Some(args) = r.take(n) else { break };
+        if c != cmd::END {
+            all.push((c, args));
+        }
+    }
+    all
+}
+
+/// The number at a place in the arguments.
+fn arg(args: &[u8], at: usize) -> Option<i32> {
+    Reader { b: args, at }.int()
+}
+
+/// Where a script brings the player at once: a door. Not when that depends on something, nor after a
+/// scene with words, which the story may want.
+pub fn leads(script: &[u8]) -> Option<Spot> {
+    let all = commands(script);
+    let at = all.iter().position(|c| c.0 == cmd::GOTO)?;
+    let other = [cmd::SAY, cmd::CHOICE, cmd::IF_SWITCH, cmd::IF_ITEM, cmd::IF_QUEST];
+    let args = all[at].1;
+    if all[..at].iter().any(|c| other.contains(&c.0)) {
+        return None;
+    }
+    Some((arg(args, 0)?, (arg(args, 4)?, arg(args, 8)?)))
+}
+
+/// What an event is while its switches stand like this.
+struct Page { solid: bool, term: u8, switches: Vec<(i32, bool)>, script: Vec<u8> }
+
+impl Page {
+    /// Whether the player starts it by stepping on it, or by tapping it or walking against it.
+    fn stepped(&self) -> bool {
+        matches!(self.term, 1 | 2)
+    }
+    fn touched(&self) -> bool {
+        matches!(self.term, 3 | 6 | 7)
+    }
+}
+
+struct Event { kind: u8, at: (i32, i32), hits: Vec<(i32, i32)>, area: Vec<(i32, i32)>, pages: Vec<Page> }
+
+struct Room { w: i32, h: i32, ground: Vec<Ground>, events: Vec<Event> }
+
+type Rooms = BTreeMap<i32, Room>;
+
+/// The head of a script file, up to its rooms; an added one (`base` false) has no list of fields.
+/// Gives the version of the format. (MapDrawManager::initMapData and initAppendData)
+fn head(r: &mut Reader, base: bool) -> Option<i32> {
+    r.int()?;
+    let version = r.int()?;
+    r.take(if version >= 0x3fe { 16 } else { 12 })?;
+    if base {
+        r.int()?;
+    }
+    for _ in 0..r.int()? {
+        r.short()?;
+        let name = r.count()?;
+        r.take(name)?;
+    }
+    if base && version >= 0x3f7 {
+        let fields = r.count()?;
+        r.take(4 * fields)?;
+    }
+    Some(version)
+}
+
+/// The rooms of a place. (MapDrawManager::loadMapData)
+fn rooms(script: &[u8]) -> Option<Rooms> {
+    let mut r = Reader::new(script);
+    let version = head(&mut r, true)?;
+    let mut all = Rooms::new();
+    for _ in 0..r.count()? {
+        let size = r.int()? as usize;
+        let room = r.take(size.checked_sub(4)?)?;
+        let mut r = Reader::new(room);
+        all.insert(r.short()?, self::room(&mut r, version)?);
+    }
+    Some(all)
+}
+
+fn room(r: &mut Reader, version: i32) -> Option<Room> {
+    r.int()?; // its name
+    let (w, h) = (r.short()?, r.short()?);
+    if !(1..=400).contains(&w) || !(1..=400).contains(&h) {
+        return None;
+    }
+    let tiles = (w * h) as usize;
+    r.byte()?;
+    for _ in 0..4 {
+        let drawn = r.byte()? != 0;
+        r.take(if drawn { 4 * tiles } else { 0 })?;
+    }
+    if version >= 0x409 {
+        r.take(4 * tiles)?;
+    }
+    let walls = r.take(tiles)?;
+    if version >= 0x3f7 {
+        r.take(tiles)?;
+    }
+    let mut kinds = HashMap::new();
+    if version >= 0x3fb {
+        for _ in 0..r.int()? {
+            kinds.insert((r.int()?, r.int()?), i32::from(r.byte()?));
+        }
+        if version >= 0x410 {
+            let steps = r.int()?.max(0) as usize;
+            r.take(9 * steps)?;
+        }
+    }
+    let ground = (0..w * h).map(|i| Ground::new(walls[i as usize] != 0, kinds.get(&(i % w, i / w)).copied().unwrap_or(0))).collect();
+    for _ in 0..r.count()? {
+        r.take(12)?;
+        let (blocks, drawn) = (r.byte()? != 0, r.byte()? != 0);
+        if drawn {
+            r.take(if blocks { 21 } else { 13 })?;
+        }
+    }
+    Some(Room { w, h, ground, events: events(r, version)? })
+}
+
+/// (MapEventData::read, MapEventPage::MapEventPage)
+fn events(r: &mut Reader, version: i32) -> Option<Vec<Event>> {
+    let mut all = Vec::new();
+    for _ in 0..r.count()? {
+        r.take(if version >= 0x400 { 4 } else { 2 })?;
+        let kind = r.byte()?;
+        let corner = [r.int()? as f32, r.int()? as f32];
+        let size = [r.short()?, r.short()?];
+        let hits = [r.short()?, r.short()?, r.short()?, r.short()?];
+        r.short()?;
+        if version >= 0x416 {
+            r.take(2)?;
+        }
+        let mut pages = Vec::new();
+        for _ in 0..r.byte()? {
+            if r.byte()? != 0 {
+                match kind {
+                    1 => { r.int()?; }
+                    31 => {
+                        r.int()?;
+                        let name = r.count()?;
+                        r.take(name + 1)?;
+                    }
+                    _ => { r.short()?; }
+                }
+                r.take(11 + usize::from(version >= 0x40a) + usize::from(version >= 0x415))?;
+            }
+            let (solid, term) = (r.byte()? != 0, r.byte()?);
+            r.take(2)?;
+            let mut switches = Vec::new();
+            for _ in 0..r.byte()? {
+                switches.push((r.int()?, r.byte()? != 0));
+            }
+            let labels = usize::from(r.byte()?);
+            r.take(2 * labels)?;
+            let script = r.int()?.max(0) as usize;
+            pages.push(Page { solid, term, switches, script: r.take(script)?.to_vec() });
+        }
+        let hit = [corner[0] + hits[0] as f32, corner[1] + hits[1] as f32];
+        all.push(Event { kind, at: under(corner, hits), hits: covered(hit, [hits[2], hits[3]]).collect(), area: covered(corner, size).collect(), pages });
+    }
+    Some(all)
+}
+
+/// Put the events of an added script into the rooms. (MapDrawManager::loadAppendData)
+fn add(script: &[u8], rooms: &mut Rooms) -> Option<()> {
+    let mut r = Reader::new(script);
+    let version = head(&mut r, false)?;
+    for _ in 0..r.count()? {
+        r.int()?;
+        let id = r.short()?;
+        if version >= 0x3f7 {
+            let (w, h) = (r.int()?.max(0) as usize, r.int()?.max(0) as usize);
+            r.take(w.checked_mul(h)?)?;
+        }
+        let new = events(&mut r, version)?;
+        if let Some(room) = rooms.get_mut(&id) {
+            room.events.extend(new);
+        }
+    }
+    Some(())
+}
+
+/// What the player has and did, as far as the scripts ask for it.
+#[derive(Default)]
+struct World {
+    /// The switches that are on.
+    on: HashSet<i32>,
+    /// Harvest points that have something.
+    harvest: HashSet<i32>,
+    /// By step of a quest: its state (1 begun, 2 done), and the enemies felled for it: "1040120:3,..".
+    quests: HashMap<i32, (i32, String)>,
+    items: HashMap<i32, i32>,
+}
+
+impl Event {
+    /// The last page whose switches fit counts. (MapEventData::checkPage)
+    fn page(&self, world: &World) -> Option<&Page> {
+        self.pages.iter().rfind(|p| p.switches.iter().all(|(s, on)| world.on.contains(s) == *on))
+    }
+}
+
+/// Something to take.
+#[derive(Clone, Debug)]
+struct Stop { id: String, what: String, room: i32, at: (i32, i32), yes: bool, goal: bool }
+
+/// Something that is not taken, and why not.
+#[derive(Debug)]
+struct Left { id: String, what: String, room: i32, at: (i32, i32), why: String }
+
+/// What was asked for: also locked chests; the goal at the end, as for an exploration that is played, which
+/// begins and ends no quests on the way; and what to leave out.
+#[derive(Default)]
+struct Order { keys: bool, goal: bool, skip: HashSet<String> }
+
+/// What a quest wants. (F_QUEST_SUB_MST)
+struct Task { name: String, kind: String, wants: String }
+
+fn task(db: &Db, step: i32) -> Task {
+    let row = db.mst("QUEST_SUB", "7Svg2kdT").get(&step.to_string());
+    let get = |key| field(&row, key).unwrap_or_default();
+    Task { name: clean(&db.text("QUEST_SUB_NAME", "MST_QUESTSUB_NAME_", &step.to_string())), kind: get("siLGXq94"), wants: get("25oxcKwN") }
+}
+
+impl Task {
+    fn switches(&self) -> impl Iterator<Item = i32> + '_ {
+        self.wants.split(',').filter(|_| self.kind == "3").filter_map(|s| s.trim().parse().ok())
+    }
+
+    /// What keeps this quest from being finished now: None when nothing does. Rare things and gear are
+    /// not given away. `sets`: the switches that the talk itself turns on. (UserQuestSubInfo::isComplete)
+    fn lacks(&self, db: &Db, world: &World, felled: &str, sets: &[i32]) -> Option<String> {
+        let parts = |s: &str| s.split(':').map(|v| v.trim().parse::<i32>().unwrap_or(0)).collect::<Vec<_>>();
+        let wants: Vec<Vec<i32>> = self.wants.split(',').map(parts).collect();
+        let get = |v: &[i32], i: usize| v.get(i).copied().unwrap_or(0);
+        let one = |(n, v): (usize, &Vec<i32>)| match self.kind.as_str() {
+            "1" => {
+                let (kind, item, count) = (get(v, 0), get(v, 1), get(v, 2));
+                let name = db.goods_name(&kind.to_string(), &item.to_string());
+                let rarity: i32 = field(&db.mst("ITEM", "tL6G9egd").get(&item.to_string()), "52KBR9qV").and_then(|r| r.parse().ok()).unwrap_or(9);
+                let has = world.items.get(&item).copied().unwrap_or(0);
+                match kind {
+                    20 if has < count => Some(format!("wants {count} {name}, you have {has}")),
+                    20 if rarity < 4 && item / 1_000_000 != 290 => None,
+                    _ => Some(format!("wants {count} {name}: give it by hand")),
+                }
+            }
+            "2" => {
+                let done = felled.split(',').nth(n).map(parts).map_or(0, |v| get(&v, 1));
+                (done < get(v, 1)).then(|| format!("{done} of {} {} felled", get(v, 1), monster_name(get(v, 0)).unwrap_or_else(|| "enemies".into())))
+            }
+            "3" => (!world.on.contains(&get(v, 0)) && !sets.contains(&get(v, 0))).then(|| "not found yet what it asks for".to_string()),
+            _ => None,
+        };
+        let lacks: Vec<String> = wants.iter().enumerate().filter_map(one).collect();
+        (!lacks.is_empty()).then(|| lacks.join("; "))
+    }
+}
+
+/// Everything in the rooms that can be taken, and what has to be left.
+fn stops(rooms: &Rooms, world: &World, order: &Order, db: &Db) -> (Vec<Stop>, Vec<Left>) {
+    let (mut stops, mut left): (Vec<Stop>, Vec<Left>) = (Vec::new(), Vec::new());
+    // The switches that quests wait for which are begun: whoever or whatever sets one is a part of them.
+    let mut steps: HashMap<i32, String> = HashMap::new();
+    for (step, _) in world.quests.iter().filter(|q| q.1 .0 == 1) {
+        let task = task(db, *step);
+        steps.extend(task.switches().filter(|s| !world.on.contains(s)).map(|s| (s, task.name.clone())));
+    }
+    for (&room, event, page) in rooms.iter().flat_map(|(id, r)| r.events.iter().filter_map(move |e| Some((id, e, e.page(world)?)))) {
+        let script = commands(&page.script);
+        let at = event.at;
+        let sets: Vec<i32> = script.iter().filter(|s| s.0 == cmd::SWITCH && s.1.get(4) == Some(&1)).filter_map(|s| arg(s.1, 0)).collect();
+        let started = page.stepped() || page.touched();
+        let has = |c: u8| script.iter().find(|s| s.0 == c).map(|s| s.1);
+        let begun = |c: u8| script.iter().filter(move |s| s.0 == c).filter_map(|s| arg(s.1, 4)).map(|step| (step, world.quests.get(&step).map_or(0, |q| q.0)));
+        let mut stop = |id: String, what: String, yes: bool| {
+            // Two events can stand in one place, for example a person and what is said there.
+            if !stops.iter().any(|s| s.id == id && s.room == room) {
+                stops.push(Stop { id, what, room, at, yes, goal: false });
+            }
+        };
+        let treasure = cmd::TREASURE.iter().find_map(|c| arg(has(*c)?, 0));
+        // 25: something that glitters on the ground.
+        if let Some(treasure) = treasure.filter(|_| [2, 25].contains(&event.kind) && started) {
+            let id = format!("c{treasure}");
+            let key = has(cmd::IF_ITEM).and_then(|a| arg(a, 4));
+            let keys = key.and_then(|k| world.items.get(&k)).copied().unwrap_or(0);
+            if key.is_some() && !(order.keys && keys > 0) {
+                left.push(Left { id, what: "locked chest".into(), room, at, why: format!("{keys} keys{}", if keys > 0 { ", opened by tour keys" } else { "" }) });
+            } else {
+                stop(id, if key.is_some() { "locked chest" } else if event.kind == 25 { "treasure" } else { "chest" }.into(), key.is_some());
+            }
+        } else if let Some(point) = has(cmd::HARVEST).filter(|_| event.kind == 14 && page.stepped()).and_then(|a| arg(a, 0)) {
+            if world.harvest.contains(&point) {
+                stop(format!("h{point}"), "harvest".into(), false);
+            }
+        } else if let Some((step, _)) = begun(cmd::QUEST_END).find(|s| s.1 == 1 && !order.goal) {
+            let task = task(db, step);
+            match task.lacks(db, world, &world.quests[&step].1, &sets) {
+                Some(why) => left.push(Left { id: format!("e{step}"), what: format!("quest \"{}\"", task.name), room, at, why }),
+                None => stop(format!("e{step}"), format!("quest \"{}\" done", task.name), true),
+            }
+        } else if let Some((step, _)) = begun(cmd::QUEST_START).find(|s| s.1 == 0).filter(|_| started && !order.goal) {
+            stop(format!("s{step}"), format!("quest \"{}\" begun", task(db, step).name), true);
+        } else if let Some(name) = sets.iter().find_map(|s| steps.get(s)).filter(|_| started) {
+            stop(format!("p{room}:{},{}", at.0, at.1), format!("a part of quest \"{name}\""), !order.goal);
+        } else if event.kind == 19 && order.goal {
+            stops.push(Stop { id: format!("g{room}:{},{}", at.0, at.1), what: "goal".into(), room, at, yes: false, goal: true });
+        }
+    }
+    stops.retain(|s| !order.skip.contains(&s.id));
+    (stops, left)
+}
+
+/// A room as it stands now, with its doors: the tile to go to and where that leads.
+struct Open { map: Map, doors: Vec<Door> }
+
+struct Door { at: (i32, i32), to: Spot, beside: Vec<(i32, i32)> }
+
+/// A tile of a room.
+type Spot = (i32, (i32, i32));
+
+fn open(rooms: &Rooms, world: &World) -> BTreeMap<i32, Open> {
+    let one = |r: &Room| {
+        let (mut shut, mut carry, mut doors) = (Vec::new(), Vec::new(), Vec::new());
+        for (e, page) in r.events.iter().filter_map(|e| Some((e, e.page(world)?))) {
+            if page.solid {
+                shut.extend(&e.hits);
+            }
+            let tiles = if page.solid || page.touched() { &e.hits } else { &e.area };
+            let to = leads(&page.script).filter(|_| page.stepped() || page.touched());
+            // An exit without a way of its own leaves the place. The picture of a goal is larger than its tile.
+            match e.kind {
+                19 | 30 => carry.push(vec![e.at]),
+                _ if page.stepped() && (to.is_some() || e.kind == 15) => carry.push(tiles.clone()),
+                _ => {}
+            }
+            if let Some(to) = to.filter(|to| rooms.contains_key(&to.0)) {
+                doors.extend(tiles.iter().map(|t| (*t, to)));
+            }
+        }
+        let map = Map::away(r.w, r.h, r.ground.clone(), &shut, carry);
+        let doors = doors.into_iter().map(|(at, to)| Door { at, to, beside: map.beside(at) }).collect();
+        Open { map, doors }
+    };
+    rooms.iter().map(|(id, r)| (*id, one(r))).collect()
+}
+
+/// The quickest ways from one place to each stand of each stop: how long, and through which doors.
+type Trips = HashMap<(usize, usize), (u32, Vec<Leg>)>;
+
+/// A door that is gone through, and where it leads.
+type Leg = ((i32, i32), Spot);
+
+struct Planner<'a> {
+    rooms: &'a BTreeMap<i32, Open>,
+    stops: &'a [Stop],
+    /// The places from which each stop can be taken: tiles beside it, those near each other together.
+    stands: Vec<Vec<Vec<(i32, i32)>>>,
+    /// By tile: what can be reached from there in the same room.
+    seen: HashMap<Spot, Reach>,
+}
+
+/// In one room: the frames to each stand of each stop, and to each door.
+#[derive(Clone, Default)]
+struct Reach { stands: Vec<((usize, usize), u32)>, doors: Vec<((i32, i32), Spot, u32)> }
+
+impl<'a> Planner<'a> {
+    fn new(rooms: &'a BTreeMap<i32, Open>, stops: &'a [Stop]) -> Planner<'a> {
+        let stands = stops.iter().map(|s| stands(&rooms[&s.room].map, s.at)).collect();
+        Planner { rooms, stops, stands, seen: HashMap::new() }
+    }
+
+    fn reach(&mut self, from: Spot) -> &Reach {
+        let (rooms, stops, stands) = (self.rooms, self.stops, &self.stands);
+        self.seen.entry(from).or_insert_with(|| {
+            let Some(room) = rooms.get(&from.0) else { return Reach::default() };
+            let ways = room.map.frames(from.1);
+            let near = |tiles: &[(i32, i32)]| tiles.iter().filter_map(|t| ways.to(*t)).min();
+            let here = stops.iter().enumerate().filter(|s| s.1.room == from.0);
+            let stands = here.flat_map(|(i, _)| stands[i].iter().enumerate().filter_map(move |(k, tiles)| Some(((i, k), near(tiles)?)))).collect();
+            let doors = room.doors.iter().filter_map(|d| Some((d.at, d.to, near(&d.beside)?))).collect();
+            Reach { stands, doors }
+        })
+    }
+
+    /// (Dijkstra over the tiles where doors lead)
+    fn trips(&mut self, from: Spot) -> Trips {
+        let mut trips = Trips::default();
+        let mut open: Vec<(u32, Spot, Vec<Leg>)> = vec![(0, from, Vec::new())];
+        let mut done = HashSet::new();
+        while let Some(next) = (0..open.len()).min_by_key(|i| (open[*i].0, open[*i].2.len())) {
+            let (cost, at, legs) = open.swap_remove(next);
+            if !done.insert(at) {
+                continue;
+            }
+            let reach = self.reach(at).clone();
+            for (stand, frames) in reach.stands {
+                let known = trips.get(&stand).map_or(u32::MAX, |t| t.0);
+                if cost + frames < known {
+                    trips.insert(stand, (cost + frames, legs.clone()));
+                }
+            }
+            for (door, to, frames) in reach.doors {
+                if !done.contains(&to) {
+                    open.push((cost + frames + DOOR, to, [&legs[..], &[(door, to)]].concat()));
+                }
+            }
+        }
+        trips
+    }
+}
+
+/// The tiles from which a thing can be taken. Those that are a longer walk apart, as on two sides of
+/// a wall, are different places.
+fn stands(map: &Map, at: (i32, i32)) -> Vec<Vec<(i32, i32)>> {
+    let mut tiles = map.beside(at);
+    let mut all = Vec::new();
+    while !tiles.is_empty() {
+        let first = tiles.remove(0);
+        let ways = map.frames(first);
+        let (near, far): (Vec<_>, Vec<_>) = tiles.into_iter().partition(|t| ways.to(*t).is_some_and(|f| f <= NEAR));
+        all.push([vec![first], near].concat());
+        tiles = far;
+    }
+    all
+}
+
+/// A stop of the finished plan: when it is reached, and through which doors.
+#[derive(Debug)]
+struct Planned { stop: usize, frames: u32, legs: Vec<Leg> }
+
+/// Too long: there is no way.
+const NEVER: u32 = u32::MAX / 4;
+
+/// The time that each way takes, between the stands of the stops; the first one is the start.
+struct Times { stands: Vec<(usize, usize)>, of: HashMap<usize, Vec<usize>>, cost: Vec<Vec<u32>> }
+
+impl Times {
+    /// The least time for an order of stops, and the stands on that way.
+    fn walk(&self, order: &[usize]) -> (u32, Vec<usize>) {
+        let mut ends: Vec<Vec<(u32, usize)>> = vec![vec![(0, 0)]];
+        for stop in order {
+            let before: Vec<(u32, usize)> = ends[ends.len() - 1].clone();
+            let old = |n: usize| if ends.len() == 1 { 0 } else { self.of[&order[ends.len() - 2]][n] };
+            let to = |stand: &usize| before.iter().enumerate().map(|(n, b)| ((b.0 + self.cost[old(n)][*stand] + TAKE).min(NEVER), n)).min().unwrap_or((NEVER, 0));
+            let next = self.of[stop].iter().map(to).collect();
+            ends.push(next);
+        }
+        let last = &ends[ends.len() - 1];
+        let mut at = (0..last.len()).min_by_key(|n| last[*n].0).unwrap_or(0);
+        let total = last[at].0;
+        let mut way = Vec::new();
+        for (n, stop) in order.iter().enumerate().rev() {
+            way.push(self.of[stop][at]);
+            at = ends[n + 1][at].1;
+        }
+        way.reverse();
+        (total, way)
+    }
+
+    fn time(&self, order: &[usize]) -> u32 {
+        let (mut now, mut next) = (vec![(0, 0)], Vec::new());
+        for stop in order {
+            next.clear();
+            next.extend(self.of[stop].iter().map(|to| (now.iter().map(|(c, from)| (c + self.cost[*from][*to] + TAKE).min(NEVER)).min().unwrap_or(NEVER), *to)));
+            std::mem::swap(&mut now, &mut next);
+        }
+        now.iter().map(|n| n.0).min().unwrap_or(NEVER)
+    }
+}
+
+/// The order in which all stops that can be reached take the least time, goals at the end, and the rooms
+/// that can be reached.
+fn plan(rooms: &BTreeMap<i32, Open>, stops: &[Stop], start: Spot) -> (Vec<Planned>, HashSet<i32>) {
+    let mut planner = Planner::new(rooms, stops);
+    // From the start and each stand that can be reached at all, the ways to the others.
+    let mut trips = vec![planner.trips(start)];
+    let mut stands = vec![(usize::MAX, 0)];
+    let mut n = 0;
+    while n < trips.len() {
+        let new: Vec<(usize, usize)> = trips[n].keys().filter(|s| !stands.contains(s)).copied().collect();
+        for (stop, side) in new {
+            trips.push(planner.trips((stops[stop].room, planner.stands[stop][side][0])));
+            stands.push((stop, side));
+        }
+        n += 1;
+    }
+    let mut of: HashMap<usize, Vec<usize>> = HashMap::new();
+    stands.iter().enumerate().skip(1).for_each(|(n, s)| of.entry(s.0).or_default().push(n));
+    let cost = trips.iter().map(|t| stands.iter().map(|s| t.get(s).map_or(NEVER, |t| t.0)).collect()).collect();
+    let times = Times { stands, of, cost };
+    let (goals, mut open): (Vec<usize>, Vec<usize>) = (0..stops.len()).filter(|i| times.of.contains_key(i)).partition(|i| stops[*i].goal);
+    // The way to the goal counts too. Without one from there, a thing is better than the goal.
+    let time = |order: &[usize]| match (times.time(order), times.time(&[order, &goals].concat())) {
+        (NEVER, _) => NEVER,
+        (alone, NEVER) => alone + NEVER / 2,
+        (_, all) => all,
+    };
+    // Put in what lengthens the way least, then turn round and move pieces as long as that shortens it.
+    let mut order: Vec<usize> = Vec::new();
+    while !open.is_empty() {
+        let options = open.iter().enumerate().flat_map(|(i, s)| (0..=order.len()).map(move |at| (i, *s, at)));
+        let best = options.map(|(i, s, at)| (time(&[&order[..at], &[s], &order[at..]].concat()), i, at)).min();
+        let Some((cost, i, at)) = best else { break };
+        let stop = open.swap_remove(i);
+        // Two things can lie behind different ways of no return: then only one can be had.
+        if cost < NEVER {
+            order.insert(at, stop);
+        }
+    }
+    let mut now = time(&order);
+    loop {
+        let n = order.len();
+        let turned = (0..n).flat_map(|a| (a + 1..n).map(move |b| (a, b))).map(|(a, b)| {
+            let mut new = order.clone();
+            new[a..=b].reverse();
+            new
+        });
+        let moved = (0..n).flat_map(|a| (1..=3.min(n - a)).flat_map(move |len| (0..=n - len).map(move |to| (a, len, to)))).filter(|(a, _, to)| a != to).map(|(a, len, to)| {
+            let mut new = order.clone();
+            let piece: Vec<usize> = new.drain(a..a + len).collect();
+            new.splice(to..to, piece);
+            new
+        });
+        let Some((cost, best)) = turned.chain(moved).map(|o| (time(&o), o)).min().filter(|b| b.0 < now) else { break };
+        (now, order) = (cost, best);
+    }
+    for goal in goals {
+        if times.time(&[&order[..], &[goal]].concat()) < NEVER {
+            order.push(goal);
+        }
+    }
+    let (_, way) = times.walk(&order);
+    let (mut frames, mut at) = (0, 0);
+    let plan = way.into_iter().map(|stand| {
+        let (cost, legs) = trips[at][&times.stands[stand]].clone();
+        (frames, at) = (frames + cost + TAKE, stand);
+        Planned { stop: times.stands[stand].0, frames, legs }
+    }).collect();
+    (plan, planner.seen.keys().map(|s| s.0).collect())
+}
+
+/// The plan as text. For each stop a line "stop ID yes|no SECONDS WAY | what": the way is each door with the
+/// room and the tile behind it ("62,48>74:16,31"), then the tile (`visit` takes it like that); yes: the
+/// thing's own question is answered with yes. Then "left ID what: why".
+fn text(rooms: &Rooms, start: Spot, world: &World, order: &Order, db: &Db) -> String {
+    let (stops, mut left) = stops(rooms, world, order, db);
+    let (plan, reached) = plan(&open(rooms, world), &stops, start);
+    let place = |room: i32, (x, y): (i32, i32)| if room == start.0 { format!("{x},{y}") } else { format!("{x},{y} in {}x{}", rooms[&room].w, rooms[&room].h) };
+    let mut out = String::new();
+    for p in &plan {
+        let s = &stops[p.stop];
+        let legs: String = p.legs.iter().map(|((x, y), (room, to))| format!("{x},{y}>{room}:{},{} ", to.0, to.1)).collect();
+        let _ = writeln!(out, "stop {} {} {} {legs}{},{} | {} at {}", s.id, if s.yes { "yes" } else { "no" }, p.frames / 60, s.at.0, s.at.1, s.what, place(s.room, s.at));
+    }
+    let missed = stops.iter().enumerate().filter(|(i, _)| !plan.iter().any(|p| p.stop == *i));
+    left.extend(missed.map(|(_, s)| Left { id: s.id.clone(), what: s.what.clone(), room: s.room, at: s.at, why: "no way there now".into() }));
+    // A room can have a copy for a scene of the story, with the same chests.
+    left.sort_by_key(|l| !reached.contains(&l.room));
+    let mut named: HashSet<&str> = plan.iter().map(|p| stops[p.stop].id.as_str()).collect();
+    for l in left.iter().filter(|l| named.insert(&l.id)) {
+        let _ = writeln!(out, "left {} {} at {}: {}", l.id, l.what, place(l.room, l.at), l.why);
+    }
+    out
+}
+
+/// `tour [keys] [goal] [ID ..]`: the plan for the open place, without the things of these ids.
+pub fn tour(words: &str) -> String {
+    let Some(at) = map::read(false) else { return "!no map\n".into() };
+    let words: HashSet<String> = words.split_whitespace().map(String::from).collect();
+    let order = Order { keys: words.contains("keys"), goal: words.contains("goal"), skip: words };
+    let db = Db::new(host::package_dir());
+    let (Some(rooms), Some(world)) = (loaded(), world(&db)) else { return "!the scripts of this place cannot be read: walk by hand\n".into() };
+    // The room that is open has to be the one of the script.
+    if rooms.get(&at.id.1).is_none_or(|r| (r.w, r.h) != (at.w, at.h)) {
+        return "!the scripts of this place do not fit the open map: walk by hand\n".into();
+    }
+    let plan = text(&rooms, (at.id.1, at.player), &world, &order, &db);
+    if plan.is_empty() { "nothing\n".into() } else { plan }
+}
+
+/// The scripts of the open place.
+fn loaded() -> Option<Rooms> {
+    let manager = map::manager()?;
+    let mut rooms = rooms(&bytes(p(manager + SCRIPT))?)?;
+    for added in array(p(manager + ADDED)) {
+        // One that cannot be read lacks its people only.
+        bytes(p(added + 0x28)).and_then(|script| add(&script, &mut rooms));
+    }
+    Some(rooms)
+}
+
+/// What a ByteArray holds.
+pub fn bytes(array: u64) -> Option<Vec<u8>> {
+    let size = usize::try_from(rd::<i32>(array + 0x34)?).ok().filter(|n| *n < 1 << 26)?;
+    block(p(array + 0x28), size)
+}
+
+fn block(at: u64, size: usize) -> Option<Vec<u8>> {
+    let mut to = vec![0; size];
+    (size == 0 || at >= 0x10000 && host::read(at, to.as_mut_ptr(), size)).then_some(to)
+}
+
+/// The objects of a cocos2d::__Array.
+fn array(array: u64) -> Vec<u64> {
+    let list = p(array + 0x30);
+    let n = p(list).min(20_000) as usize;
+    let all = block(p(list + 0x10), 8 * n).unwrap_or_default();
+    all.as_chunks().0.iter().map(|a| u64::from_le_bytes(*a)).collect()
+}
+
+/// The objects of a cocos2d::__Dictionary with their numbers.
+fn dictionary(dictionary: u64) -> Vec<(i64, u64)> {
+    let mut all = Vec::new();
+    let mut element = p(dictionary + 0x30);
+    while element != 0 && all.len() < 100_000 {
+        all.extend(rd::<i64>(p(element + 0x138)).map(|key| (key, p(element + 0x108))));
+        element = p(element + 0x120);
+    }
+    all
+}
+
+/// The switches of the game: number, type and place in the text of that type. (F_SWITCH_MST)
+static KNOWN: std::sync::Mutex<Vec<(i32, i64, usize)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn clear() {
+    *KNOWN.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+}
+
+fn world(db: &Db) -> Option<World> {
+    let base = game_base()?;
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if known.is_empty() {
+        db.mst("SWITCH", "8vAYn3IX").each(|l| {
+            let get = |key| field(l, key).and_then(|v| v.parse::<i64>().ok());
+            known.extend(get("8vAYn3IX").zip(get("5opcUT9t")).zip(get("QLfe23bu")).map(|((id, kind), at)| (id as i32, kind, at as usize)));
+        });
+    }
+    let texts: HashMap<i64, Vec<u8>> = dictionary(p(base + SWITCHES)).into_iter().map(|(kind, text)| (kind, long(text + 0x28))).collect();
+    if known.is_empty() || texts.is_empty() {
+        return None;
+    }
+    let on = known.iter().filter(|(_, kind, at)| texts.get(kind).is_some_and(|t| bit(t, *at))).map(|k| k.0).collect();
+    let number = |a: u64, at: u64| rd::<i32>(a + at).unwrap_or(0);
+    let taken: HashSet<i32> = array(p(base + HARVESTED + 0x28)).into_iter().filter(|h| number(*h, 0x28) > 0).map(|h| number(h, 0x24)).collect();
+    let harvest = array(p(base + HARVESTS + 0x28)).into_iter().map(|h| number(h, 0x24)).filter(|h| !taken.contains(h)).collect();
+    let steps = dictionary(base + QUESTS).into_iter().flat_map(|(_, list)| array(list));
+    let quests = steps.map(|q| (number(q, 0x28), (number(q, 0x2c), sstr(q + 0x30)))).filter(|q| q.1 .0 != 0).collect();
+    let mut items = HashMap::new();
+    array(base + ITEMS).into_iter().for_each(|i| *items.entry(number(i, 0x24)).or_insert(0) += number(i, 0x28));
+    Some(World { on, harvest, quests, items })
+}
+
+/// A libc++ string of any length.
+fn long(at: u64) -> Vec<u8> {
+    match rd::<u8>(at) {
+        Some(n) if n & 1 == 0 => block(at + 1, usize::from(n >> 1)),
+        _ => block(p(at + 16), p(at + 8).min(1 << 20) as usize),
+    }
+    .unwrap_or_default()
+}
+
+/// Four switches are one hexadecimal digit, the first one its highest bit.
+fn bit(text: &[u8], at: usize) -> bool {
+    text.get(at / 4).and_then(|c| (*c as char).to_digit(16)).is_some_and(|d| d >> (3 - at % 4) & 1 == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::data::tests::game;
+
+    /// Writes scripts as the game reads them, in the newest form that towns use.
+    #[derive(Default)]
+    struct Writer(Vec<u8>);
+    impl Writer {
+        fn bytes(mut self, b: &[u8]) -> Writer {
+            self.0.extend(b);
+            self
+        }
+        fn shorts(self, v: &[i16]) -> Writer {
+            v.iter().fold(self, |w, n| w.bytes(&n.to_be_bytes()))
+        }
+        fn ints(self, v: &[i32]) -> Writer {
+            v.iter().fold(self, |w, n| w.bytes(&n.to_be_bytes()))
+        }
+    }
+
+    const VERSION: i32 = 0x416;
+
+    fn command(c: u8, args: &[u8]) -> Vec<u8> {
+        Writer::default().bytes(&[c]).shorts(&[args.len() as i16]).bytes(args).0
+    }
+
+    fn numbers(c: u8, args: &[i32]) -> Vec<u8> {
+        command(c, &Writer::default().ints(args).0)
+    }
+
+    /// (kind, tile, whether it blocks, how it is started, its switches, its script)
+    type Thing = (u8, (i32, i32), bool, u8, Vec<(i32, bool)>, Vec<u8>);
+
+    fn things(all: &[Thing]) -> Vec<u8> {
+        let one = |w: Writer, (kind, (x, y), solid, term, switches, script): &Thing| {
+            let w = w.ints(&[7]).bytes(&[*kind]).ints(&[x * 58, y * 58]).shorts(&[58, 58, 0, 0, 58, 58, 100]).bytes(&[0, 0, 1]);
+            let w = w.bytes(&[0, u8::from(*solid), *term, 0, 0, switches.len() as u8]);
+            let w = switches.iter().fold(w, |w, (s, on)| w.ints(&[*s]).bytes(&[u8::from(*on)]));
+            w.bytes(&[0]).ints(&[script.len() as i32]).bytes(script)
+        };
+        all.iter().fold(Writer::default().shorts(&[all.len() as i16]), one).0
+    }
+
+    /// '#' is a wall.
+    fn place(rooms: &[(i16, &[&str], Vec<Thing>)]) -> Vec<u8> {
+        let head = Writer::default().ints(&[1, VERSION, rooms[0].0.into(), 0, 0, 0, 0, 1]).shorts(&[5, 3]).bytes(b"abc").shorts(&[0, rooms.len() as i16]);
+        rooms.iter().fold(head, |all, (id, rows, events)| {
+            let (w, h) = (rows[0].len(), rows.len());
+            let walls: Vec<u8> = rows.iter().flat_map(|r| r.bytes().map(|c| u8::from(c == b'#'))).collect();
+            let room = Writer::default().shorts(&[*id]).ints(&[9]).shorts(&[w as i16, h as i16]).bytes(&[0, 0, 0, 0, 0]);
+            let room = room.bytes(&vec![0; 4 * w * h]).bytes(&walls).bytes(&vec![0; w * h]).ints(&[0, 0]).shorts(&[0]).bytes(&things(events)).0;
+            all.ints(&[room.len() as i32 + 4]).bytes(&room)
+        }).0
+    }
+
+    fn chest(at: (i32, i32), id: i32) -> Thing {
+        (2, at, true, 7, vec![], command(77, &[&id.to_be_bytes()[..], &[1]].concat()))
+    }
+
+    fn door(at: (i32, i32), room: i32, to: (i32, i32)) -> Thing {
+        (15, at, false, 1, vec![], numbers(cmd::GOTO, &[room, to.0, to.1]))
+    }
+
+    fn planned(script: &[u8], start: Spot, world: &World, order: &Order, db: &Db) -> Vec<String> {
+        text(&rooms(script).unwrap(), start, world, order, db).lines().map(String::from).collect()
+    }
+
+    #[test]
+    fn the_way_leads_through_the_rooms_without_a_turn_back() {
+        let script = place(&[
+            (1, &["..........", "########.#", ".........."], vec![chest((9, 0), 11), door((0, 0), 2, (3, 1)), chest((0, 2), 12), door((9, 2), 1, (5, 2))]),
+            (2, &["....", "...."], vec![chest((0, 0), 21), door((3, 0), 1, (2, 0))]),
+        ]);
+        let g = game("tour-way");
+        let plan = planned(&script, (1, (1, 0)), &World::default(), &Order::default(), &Db::new(g.to_string()));
+        assert_eq!(plan, [
+            "stop c21 no 3 0,0>2:3,1 0,0 | chest at 0,0 in 4x2",
+            "stop c11 no 8 3,0>1:2,0 9,0 | chest at 9,0",
+            "stop c12 no 11 0,2 | chest at 0,2",
+        ]);
+    }
+
+    #[test]
+    fn what_was_taken_is_gone_and_a_lock_wants_its_key() {
+        let locked = [command(cmd::IF_ITEM, &Writer::default().bytes(&[0, 1, 0, 20]).ints(&[106]).bytes(&[1, 0]).0), chest((0, 0), 5).5].concat();
+        let taken = (2, (2, 0), true, 7, vec![(40, false)], chest((0, 0), 4).5);
+        let script = place(&[(1, &["......"], vec![taken, (2, (5, 0), true, 7, vec![], locked), chest((0, 0), 3)])]);
+        let g = game("tour-lock");
+        let plan = |world: &World, keys| planned(&script, (1, (3, 0)), world, &Order { keys, ..Order::default() }, &Db::new(g.to_string()));
+        assert_eq!(plan(&World::default(), true), ["stop c4 no 2 2,0 | chest at 2,0", "left c5 locked chest at 5,0: 0 keys", "left c3 chest at 0,0: no way there now"], "a chest blocks the way");
+        let world = World { on: [40].into(), items: [(106, 2)].into(), ..World::default() };
+        assert_eq!(plan(&world, false), ["stop c3 no 2 0,0 | chest at 0,0", "left c5 locked chest at 5,0: 2 keys, opened by tour keys"]);
+        assert_eq!(plan(&world, true).iter().filter(|l| l.starts_with("stop")).count(), 2);
+    }
+
+    #[test]
+    fn a_treasure_to_step_on_is_taken_too() {
+        let lies = |kind, x, id| (kind, (x, 0), false, 1, vec![], chest((0, 0), id).5);
+        let script = place(&[(1, &["......"], vec![lies(2, 2, 1), lies(25, 4, 2)])]);
+        let g = game("tour-lies");
+        let plan = planned(&script, (1, (0, 0)), &World::default(), &Order::default(), &Db::new(g.to_string()));
+        assert_eq!(plan, ["stop c1 no 2 2,0 | chest at 2,0", "stop c2 no 4 4,0 | treasure at 4,0"]);
+    }
+
+    #[test]
+    fn a_quest_is_begun_helped_and_finished_when_it_can_be() {
+        let person = |x, script| (0, (x, 0), true, 7, vec![], script);
+        let part = (0, (6, 1), false, 1, vec![], command(cmd::SWITCH, &[&77i32.to_be_bytes()[..], &[1]].concat()));
+        let script = place(&[(1, &["........", "........"], vec![
+            person(1, [numbers(cmd::QUEST_START, &[1, 101]), numbers(cmd::QUEST_END, &[1, 101])].concat()),
+            person(3, numbers(cmd::QUEST_END, &[2, 201])),
+            person(5, numbers(cmd::QUEST_END, &[3, 301])),
+            part,
+        ])]);
+        let g = game("tour-quest");
+        g.write("data/static/mst_decoded/F_QUEST_SUB_MST.ndjson", concat!(
+            "{\"7Svg2kdT\":\"101\",\"siLGXq94\":\"3\",\"25oxcKwN\":\"77\"}\n",
+            "{\"7Svg2kdT\":\"201\",\"siLGXq94\":\"1\",\"25oxcKwN\":\"20:202000100:3:100\"}\n",
+            "{\"7Svg2kdT\":\"301\",\"siLGXq94\":\"2\",\"25oxcKwN\":\"900:8\"}\n"));
+        g.write("data/static/mst_decoded/F_ITEM_MST.ndjson", "{\"tL6G9egd\":\"202000100\",\"52KBR9qV\":\"2\"}\n");
+        let names: String = [("101", "Hammer Time"), ("201", "Lumber"), ("301", "Pests")].iter().map(|(id, n)| format!("{{\"key\":\"MST_QUESTSUB_NAME_{id}\",\"v\":[\"{n}\"]}}\n")).collect();
+        g.write("data/static/text_decoded/F_TEXT_QUEST_SUB_NAME.ndjson", &names);
+        let plan = |quests: &[(i32, i32, &str)], on: &[i32], orbs: i32| {
+            let quests = quests.iter().map(|(id, state, felled)| (*id, (*state, felled.to_string()))).collect();
+            let world = World { quests, on: on.iter().copied().collect(), items: [(202000100, orbs)].into(), ..World::default() };
+            planned(&script, (1, (0, 0)), &world, &Order::default(), &Db::new(g.to_string())).iter().map(|l| l.split_once(if l.starts_with("stop") { "| " } else { " " }).unwrap().1.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(plan(&[], &[], 0), ["quest \"Hammer Time\" begun at 1,0"]);
+        assert_eq!(plan(&[(101, 1, "")], &[], 0), ["a part of quest \"Hammer Time\" at 6,1", "e101 quest \"Hammer Time\" at 1,0: not found yet what it asks for"]);
+        assert_eq!(plan(&[(101, 1, "")], &[77], 0), ["quest \"Hammer Time\" done at 1,0"]);
+        assert_eq!(plan(&[(101, 2, ""), (201, 1, "")], &[], 2), ["e201 quest \"Lumber\" at 3,0: wants 3 Life Orb, you have 2"]);
+        let mut both = plan(&[(101, 2, ""), (201, 1, ""), (301, 1, "900:8")], &[], 3);
+        both.sort();
+        assert_eq!(both, ["quest \"Lumber\" done at 3,0", "quest \"Pests\" done at 5,0"]);
+        let sets = command(cmd::SWITCH, &[&77i32.to_be_bytes()[..], &[1]].concat());
+        let talk = place(&[(1, &["..."], vec![person(2, [sets, numbers(cmd::QUEST_END, &[1, 101])].concat())])]);
+        let begun = World { quests: [(101, (1, String::new()))].into(), ..World::default() };
+        let ends = planned(&talk, (1, (0, 0)), &begun, &Order::default(), &Db::new(g.to_string()));
+        assert_eq!(ends, ["stop e101 yes 2 2,0 | quest \"Hammer Time\" done at 2,0"], "the talk is what the quest waits for");
+        assert_eq!(plan(&[(101, 2, ""), (301, 1, "900:7")], &[], 3), ["e301 quest \"Pests\" at 5,0: 7 of 8 enemies felled"]);
+    }
+
+    #[test]
+    fn hidden_doors_are_walked_around_and_added_events_belong_to_their_room() {
+        let hidden = (16, (2, 0), false, 1, vec![], numbers(cmd::GOTO, &[9, 0, 0]));
+        let script = place(&[(1, &[".....", "....."], vec![hidden, (19, (0, 1), false, 1, vec![], vec![]), (0, (4, 1), true, 7, vec![], numbers(cmd::QUEST_START, &[1, 101]))])]);
+        let mut rooms = rooms(&script).unwrap();
+        let head = Writer::default().ints(&[1, VERSION, 0, 0, 0, 0, 0]).shorts(&[1]);
+        let added = head.ints(&[0]).shorts(&[1]).ints(&[1, 2]).bytes(&[0, 0]).bytes(&things(&[(14, (4, 0), false, 1, vec![], numbers(cmd::HARVEST, &[8]))])).0;
+        add(&added, &mut rooms).unwrap();
+        let g = game("tour-added");
+        let plan = |harvest: &[i32]| text(&rooms, (1, (1, 0)), &World { harvest: harvest.iter().copied().collect(), ..World::default() }, &Order { goal: true, ..Order::default() }, &Db::new(g.to_string()));
+        assert_eq!(plan(&[8]), "stop h8 no 2 4,0 | harvest at 4,0\nstop g1:0,1 no 5 0,1 | goal at 0,1\n", "the goal comes last");
+        assert_eq!(plan(&[]), "stop g1:0,1 no 2 0,1 | goal at 0,1\n", "the server put nothing there");
+        assert_eq!(open(&rooms, &World::default())[&1].map.frames((1, 0)).to((3, 0)), Some(20), "two slanted steps");
+    }
+
+    #[test]
+    fn only_a_door_is_walked_around_not_a_scene_of_the_story() {
+        let goto = numbers(cmd::GOTO, &[1, 0, 0]);
+        let walk = command(7, &[0; 17]);
+        let say = numbers(cmd::SAY, &[5]);
+        assert_eq!(leads(&[&walk[..], &goto].concat()), Some((1, (0, 0))));
+        assert_eq!([&walk[..], &[&say[..], &goto].concat()].map(leads), [None, None]);
+        let line = |script: Vec<u8>| place(&[(1, &["....."], vec![(0, (2, 0), false, 1, vec![], script), chest((4, 0), 1)])]);
+        let g = game("tour-scene");
+        let plan = |script: Vec<u8>| planned(&line(script), (1, (0, 0)), &World::default(), &Order::default(), &Db::new(g.to_string()));
+        assert_eq!(plan(walk), ["stop c1 no 2 4,0 | chest at 4,0"]);
+        assert_eq!(plan(goto), ["left c1 chest at 4,0: no way there now"]);
+    }
+
+    #[test]
+    fn the_order_counts_the_way_to_the_goal() {
+        let things = vec![chest((0, 0), 1), chest((22, 0), 2), (19, (22, 1), false, 1, vec![], vec![])];
+        let script = place(&[(1, &["........................"; 2], things)]);
+        let g = game("tour-order");
+        let first = |goal| planned(&script, (1, (13, 0)), &World::default(), &Order { goal, ..Order::default() }, &Db::new(g.to_string()))[0].split(' ').nth(1).unwrap().to_string();
+        assert_eq!((first(false), first(true)), ("c2".into(), "c1".into()));
+    }
+
+    #[test]
+    fn a_goal_blocks_its_tile_and_not_its_picture() {
+        let script = place(&[(1, &["....", "...."], vec![(19, (1, 0), false, 0, vec![], vec![])])]);
+        let mut rooms = rooms(&script).unwrap();
+        rooms.get_mut(&1).unwrap().events[0].area = covered([58.0, 0.0], [174, 116]).collect();
+        let g = game("tour-goal");
+        let plan = text(&rooms, (1, (3, 1)), &World::default(), &Order { goal: true, ..Order::default() }, &Db::new(g.to_string()));
+        assert_eq!(plan, "stop g1:1,0 no 2 1,0 | goal at 1,0\n");
+    }
+
+    #[test]
+    fn a_script_that_is_cut_off_is_none() {
+        let script = place(&[(1, &["..", ".."], vec![chest((0, 0), 1)])]);
+        assert!(rooms(&script).is_some());
+        assert!((0..script.len()).all(|n| rooms(&script[..n]).is_none()));
+    }
+
+    #[test]
+    fn four_switches_are_one_digit() {
+        assert_eq!((0..9).filter(|n| bit(b"9a", *n)).collect::<Vec<_>>(), [0, 3, 4, 6]);
+    }
+
+    /// Manual run on real files: `MAP=map.bin [ADDED="a.bin b.bin"] [AT="73 66 55"] [ON="20020001 .."] [WORDS=keys]
+    /// ROOT=<exvius dir> cargo test -p agent tour::tests::real -- --ignored --nocapture`. All harvest points are full.
+    #[test]
+    #[ignore]
+    fn real() {
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        let numbers = |s: &str| s.split_whitespace().map(|n| n.parse::<i32>().unwrap()).collect::<Vec<_>>();
+        let script = std::fs::read(var("MAP")).unwrap();
+        let time = std::time::Instant::now();
+        let mut rooms = rooms(&script).expect("a map script");
+        for file in var("ADDED").split_whitespace() {
+            add(&std::fs::read(file).unwrap(), &mut rooms).expect(file);
+        }
+        let at = numbers(&var("AT"));
+        let at = if at.is_empty() { [8, 12, 16].map(|i| arg(&script, i).unwrap()).to_vec() } else { at };
+        let scripts = rooms.values().flat_map(|r| &r.events).flat_map(|e| &e.pages).flat_map(|p| commands(&p.script));
+        let world = World { on: numbers(&var("ON")).into_iter().collect(), harvest: scripts.filter(|c| c.0 == cmd::HARVEST).filter_map(|c| arg(c.1, 0)).collect(), ..World::default() };
+        let read = time.elapsed();
+        let words = var("WORDS");
+        let order = Order { keys: words.contains("keys"), goal: words.contains("goal"), ..Order::default() };
+        let plan = text(&rooms, (at[0], (at[1], at[2])), &world, &order, &Db::new(var("ROOT")));
+        println!("read in {read:?}, all in {:?}\n{plan}", time.elapsed());
+    }
+}

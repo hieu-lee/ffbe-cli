@@ -41,8 +41,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
               summon up to the list of its results; from that list, closes it; from the results
-              of a quest, Arena, a lost battle, or a fight on a map, taps through their pages (never
-              answers a question);
+              of a quest, Arena, a lost battle, or a fight on a map, taps through their pages (answers
+              no question, only yes to skipping a scene);
               ends the show of an awakening; closes picture hints
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
               world, or vortex event by name or id; stops where its quests are listed (a quest: at
@@ -57,6 +57,11 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               other; anyway = although an objective or the HP speaks against it. No lapis or
               continues, an item only for an objective; stops at any question that it does not know.
               `play` alone goes on with what has begun. Takes the rest of the line
+ tour [plan] [keys]   take everything on the open town or exploration on the shortest way, which is
+              known before the first step: chests, harvest points, and people with a quest that
+              begins or can be finished (says Yes to them, never for lapis; gives no rare things
+              or gear). Fights on the way as `play` does; does not touch the goal. Prints what each
+              thing gave, then what is left and why. keys = locked chests too; plan = only print the way
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
               as 'id kind name'; the name of a stage shows its quest with only the stages of that
               name; /TEXT = only lines with that text, of a quest whole missions (/from, /chain, /drop;
@@ -266,6 +271,21 @@ one, tap it to talk or open it; from farther away `go` to it, which walks next t
 tap has no effect. Conversations then show as
 `»` dialog (`n` to advance), and choices as plain items to tap.
 
+`ffbe tour` takes all of a town or an exploration in one call: the agent reads the rooms, doors, chests, harvest
+points and people of the whole place from the scripts that the game has loaded, with the switches that say what is taken,
+and plans the shortest way through them. `ffbe tour plan` prints it:
+
+```
+1 chest at 61,41 (17 s)
+2 door 63,48, chest at 41,14 in 72x59 (30 s)
+3 door 55,15, quest "Hammer Time" begun at 15,35 in 39x53 (41 s)
+left: locked chest at 41,30: 0 keys
+```
+
+`in 72x59` is the size of the room behind the door. Under `left` stands what a quest still wants, what needs a key, and
+what no open way leads to. A thing that is still there after a try comes again once at the end. The time is an estimate.
+`play` walks explorations by the same plan, without beginning or ending quests, and then goes to the goal.
+
 ### Optimize burst gear
 
 `opt` reads one save snapshot and prints a plan. It never equips, spends, or changes a party.
@@ -398,6 +418,9 @@ directory. This affects all apps. Resizing after launch can crop or freeze the g
   effect parameters into text with the game's own explain templates. FFBE ReVision loads encrypted
   tables; `tables.rs` writes them in the plain form when the agent starts and when the game has loaded new ones. To try a query on host
   copies: `ROOT=<exvius dir> Q="i rain" cargo test real -- --ignored --nocapture` in `agent/`.
+- `tour` (`agent/src/tour.rs`) reads the scripts as the game's MapDrawManager does, from its memory; `visit`
+  (`agent/src/talk.rs`) walks to one thing and reads the talk: it looks at the screen after each frame and taps a line, the skip
+  button or the answer as soon as it shows. `n` leaves talks to it too, so a long scene takes one request.
 - `to` (`agent/src/route.rs`) takes the way from the master tables (and the vortex's folders from
   the rule file `event_banner_tree.json`) and finds each place on the screen by its id: every
   map scene keeps a list of its places, and the node tag of a tile is its position there. Only the

@@ -53,10 +53,15 @@ fn game_in(folder: &Path) -> (&'static str, &'static str, u16) {
     if folder.join("Exvius.exe").exists() { ("Exvius.exe", "Exvius", 47123) } else { ("ReVision.exe", "FFBE ReVision", 47124) }
 }
 
-/// Without an answer nothing is printed.
+/// Without an answer nothing is printed. The CLI keeps the input open while it waits: when it was stopped, this
+/// ends too, and with it the request.
 fn ask(seconds: u64) -> std::io::Result<()> {
     let mut request = String::new();
-    std::io::stdin().read_to_string(&mut request)?;
+    std::io::stdin().read_line(&mut request)?;
+    std::thread::spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        exit(1);
+    });
     let own = std::env::current_exe()?; // FOLDER\ffbe-cli\agent.exe
     let port = own.ancestors().nth(2).map_or(0, |folder| game_in(folder).2);
     let mut s = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(500))?;
@@ -93,7 +98,7 @@ fn serve(folder: &Path) {
     let settings = std::fs::read_to_string(folder.join("settings.json")).unwrap_or_default();
     let data = top(&settings, "data").map_or_else(|| folder.join("data"), PathBuf::from);
     let _ = GAME.set(Game { process, window: window as usize, data: data.to_string_lossy().into_owned(), online: title == "FFBE ReVision" });
-    crate::serve(port);
+    crate::serve(port, false);
 }
 
 /// The window and the process of the game that runs from this file. Its questions about the download

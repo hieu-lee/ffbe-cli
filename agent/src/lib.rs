@@ -18,7 +18,9 @@ mod stats;
 mod summon;
 #[cfg(any(windows, test))]
 mod tables;
+mod talk;
 mod touch;
+mod tour;
 
 #[cfg(windows)]
 use pc as host;
@@ -645,7 +647,35 @@ impl Ctx {
     }
 }
 
+/// The connection of the request that runs now, and whether its client closes its own half of it while it
+/// waits for the reply.
+static CLIENT: std::sync::Mutex<Option<(std::net::TcpStream, bool)>> = std::sync::Mutex::new(None);
+
+/// Whether the client of the request went away, for example because the CLI was stopped.
+fn gone() -> bool {
+    CLIENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(s, halves)| {
+        let _ = s.set_nonblocking(true);
+        let seen = s.peek(&mut [0]);
+        let _ = s.set_nonblocking(false);
+        match seen {
+            Ok(n) => n == 0 && !halves,
+            Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+        }
+    })
+}
+
+/// What breaks off a request whose client is gone.
+struct Gone;
+
+/// Go on only while somebody waits for the reply. Never with the finger down: nothing would lift it.
+fn stay() {
+    if gone() {
+        std::panic::resume_unwind(Box::new(Gone));
+    }
+}
+
 fn with_finger<T>(finger: &mut Option<host::Finger>, f: impl FnOnce(&host::Finger) -> Result<T, String>) -> Result<T, String> {
+    stay();
     if finger.is_none() {
         *finger = Some(host::Finger::new()?);
     }
@@ -668,7 +698,7 @@ fn steer(finger: &mut Option<host::Finger>, mut way: impl FnMut((i32, i32)) -> O
     let (mut last, mut since, mut tile) = ((start.player, start.next), Span::new(), start.player);
     with_finger(finger, |j| {
         j.stick(mid, || {
-            let m = map::read(false).filter(|m| m.id == start.id && !m.scripted)?;
+            let m = map::read(false).filter(|m| m.id == start.id && !m.scripted && !gone())?;
             if (m.player, m.next) != last {
                 (last, since) = ((m.player, m.next), Span::new());
             }
@@ -835,7 +865,7 @@ fn go(finger: &mut Option<host::Finger>, to: (i32, i32)) -> String {
         // The tile itself can carry the player on: a ride, or a door to the same map.
         let mut arrived = false;
         let r = steer(finger, |at| {
-            arrived |= at == to;
+            arrived |= at == to || at == route.end() && m.same_door(at, to);
             if at == route.end() || t0.elapsed() > LONGEST {
                 return None;
             }
@@ -913,6 +943,9 @@ fn timed_taps(finger: &mut Option<host::Finger>, taps: &[(f32, f32, u32)]) -> Re
             };
             let (mut last, mut moved) = (frame(), Instant::now());
             while last < taps[i].2 {
+                if gone() {
+                    return Ok(false);
+                }
                 if moved.elapsed() > STALL {
                     return Err(format!("the battle stood still before frame {}", taps[i].2));
                 }
@@ -1980,6 +2013,7 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
     let (t0, mut since, mut first, mut last, mut reacted) = (Span::new(), Span::new(), String::new(), String::new(), mark.is_empty());
     let mut opened = false;
     loop {
+        stay();
         let t = Instant::now();
         let plays = plays();
         let mut idle = plays || accepts_input();
@@ -2082,6 +2116,7 @@ fn header_size(s: &str) -> Option<(f32, f32)> {
 
 /// Gesture through the cocos view; the handles are (re)made on first use or failure.
 fn gesture(finger: &mut Option<host::Finger>, from: (f32, f32), to: (f32, f32), ms: u64) -> String {
+    stay();
     for _ in 0..2 {
         if finger.is_none() {
             match host::Finger::new() {
@@ -2277,6 +2312,10 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
                 None => "!no map\n".into(),
             }
         }
+        ("tour" | "visit", _) if !on_map() => "!no map to walk on is open\n".into(),
+        ("tour", _) => tour::tour(cmd[4..].trim()),
+        ("talk", _) => talk::talk(finger),
+        ("visit", _) => talk::visit(finger, cmd[5..].trim()),
         ("num", [n]) => set_number(finger, Some(*n as u32)),
         ("num", _) => set_number(finger, None),
         ("mv", _) => moves(finger, &cmd.split_whitespace().skip(1).collect::<Vec<_>>()),
@@ -2345,45 +2384,59 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
 /// One request per connection: ';'-separated commands in, their replies out (on an error:
 /// the error, then the current screen). "q" stops the server so that a newer agent can
 /// take the port.
-fn serve(port: u16) {
+fn serve(port: u16, halves: bool) {
     std::panic::set_hook(Box::new(|i| *PANIC.lock().unwrap_or_else(|e| e.into_inner()) = i.to_string()));
     let Ok(l) = TcpListener::bind(("127.0.0.1", port)) else { return };
     let mut finger = None;
     for s in l.incoming().flatten() {
-        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-        let mut line = String::new();
-        if BufReader::new(std::io::Read::take(&s, 4096)).read_line(&mut line).is_err() {
-            continue;
-        }
-        if line.trim() == "q" {
-            // Leave as little behind as possible: a replaced agent stays mapped.
-            data::clear();
-            *TEXTURES.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *CLASSES.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            let _ = (&s).write_all(b"bye\n");
+        if !answer(s, halves, &mut finger) {
             return;
         }
-        if line.trim() != "v" {
-            host::refresh();
-        }
-        let mut out = String::new();
-        for cmd in line.split(';').map(str::trim).filter(|c| !c.is_empty()) {
-            // A panic must never unwind into (or abort) the game process.
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(cmd, &mut finger)));
-            let r = r.unwrap_or_else(|_| format!("!agent error: {}\n", PANIC.lock().unwrap_or_else(|e| e.into_inner())));
-            // After a failed step, skip the rest; a failed gesture or walk also reports the
-            // screen.
-            let failed = r.starts_with('!');
-            out += &r;
-            if failed {
-                if cmd.split(' ').next().is_some_and(|c| ["t", "s", "x", "k", "mv", "g", "to", "num"].contains(&c)) {
-                    out += &with_info(snapshot(View::Screen));
-                }
-                break;
-            }
-        }
-        let _ = (&s).write_all(out.as_bytes());
     }
+}
+
+/// Answer one request; false: it was the last one.
+fn answer(s: std::net::TcpStream, halves: bool, finger: &mut Option<host::Finger>) -> bool {
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut line = String::new();
+    if BufReader::new(std::io::Read::take(&s, 4096)).read_line(&mut line).is_err() {
+        return true;
+    }
+    if line.trim() == "q" {
+        // Leave as little behind as possible: a replaced agent stays mapped.
+        data::clear();
+        *TEXTURES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *CLASSES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = (&s).write_all(b"bye\n");
+        return false;
+    }
+    if line.trim() != "v" {
+        host::refresh();
+    }
+    let client = |c| *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = c;
+    client(s.try_clone().ok().map(|s| (s, halves)));
+    let mut out = String::new();
+    for cmd in line.split(';').map(str::trim).filter(|c| !c.is_empty()) {
+        // A panic must never unwind into (or abort) the game process.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(cmd, finger)));
+        if r.as_ref().is_err_and(|e| e.is::<Gone>()) {
+            break;
+        }
+        let r = r.unwrap_or_else(|_| format!("!agent error: {}\n", PANIC.lock().unwrap_or_else(|e| e.into_inner())));
+        // After a failed step, skip the rest; a failed gesture or walk also reports the
+        // screen.
+        let failed = r.starts_with('!');
+        out += &r;
+        if failed {
+            if cmd.split(' ').next().is_some_and(|c| ["t", "s", "x", "k", "mv", "g", "to", "num", "tour", "visit", "talk"].contains(&c)) {
+                out += &with_info(snapshot(View::Screen));
+            }
+            break;
+        }
+    }
+    client(None);
+    let _ = (&s).write_all(out.as_bytes());
+    true
 }
 
 #[cfg(test)]
@@ -2414,6 +2467,31 @@ mod tests {
     #[test]
     fn no_unit_waits_while_another_one_acts() {
         assert_eq!([[2, 2, 2], [2, 11, 2], [5, 2, 7], [44, 2, 44], [17, 17, 17]].map(|s| waiting(&s)), [3, 2, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_request_ends_when_its_client_goes_away() {
+        use std::net::TcpStream;
+        // `talk` waits for a game that takes no input here, for 240 s.
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let ask = |stays: bool| {
+            let mut client = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+            client.write_all(b"talk\n").unwrap();
+            let (served, _) = server.accept().unwrap();
+            let waits = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(client);
+            });
+            if !stays {
+                waits.join().unwrap();
+            }
+            let t = Instant::now();
+            assert!(answer(served, false, &mut None), "the next request is taken");
+            t.elapsed()
+        };
+        assert!(ask(false) < Duration::from_millis(200));
+        let while_it_waits = ask(true);
+        assert!(while_it_waits > Duration::from_millis(200) && while_it_waits < Duration::from_secs(2), "{while_it_waits:?}");
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! only for an objective, and stops at any question that it does not know.
 
 use super::*;
+use crate::tour::Tries;
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -261,7 +262,8 @@ fn plan(wants: &[Want], team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, g
             own.iter().enumerate().filter(move |(_, s)| !banned(goals, s) && if s.lb { f.lb >= 100 } else { s.mp <= f.mp }).map(move |(k, s)| (i, k, s))
         });
         let worth = |s: &Skill| left.iter().filter(|w| w.left > 0 && w.need.met(s)).count();
-        let best = options.filter(|(.., s)| worth(s) > 0).max_by_key(|(.., s)| (worth(s), std::cmp::Reverse(s.mp)));
+        // Libra opens a page of its own, which takes time.
+        let best = options.filter(|(.., s)| worth(s) > 0).max_by_key(|(.., s)| (worth(s), !s.text.starts_with("libra"), std::cmp::Reverse(s.mp)));
         let Some((i, k, s)) = best else { return busy };
         done(&mut left, s);
         busy.push((i, k));
@@ -481,7 +483,7 @@ fn things(screen: &str) -> Option<(String, (i32, i32), Vec<Thing>)> {
 /// The way through an exploration: how often each thing of each map was tried or used, and whether its
 /// boss fell.
 #[derive(Default)]
-struct Walk { tried: HashMap<(String, Thing), u32>, came: Option<(String, Thing)>, won: bool, steps: u32 }
+struct Walk { tried: HashMap<(String, Thing), u32>, came: Option<(String, Thing)>, won: bool, steps: u32, tries: Tries }
 
 impl Walk {
     /// Where to go next: what can be taken here, then a way that was not used yet, then back to a map
@@ -515,14 +517,16 @@ impl Walk {
 }
 
 /// What `play` was asked for.
+#[derive(Default)]
 pub struct Order { pub name: String, pub all: bool, pub anyway: bool }
 
-struct Quest { name: String, goals: Vec<String>, wants: Vec<Want>, menus: HashMap<String, Vec<Skill>>, since: Instant, turns: u32, walk: Walk, fresh: bool, met: HashSet<String> }
+/// `fight`: only the battle that is on is played, up to the map.
+struct Quest { name: String, goals: Vec<String>, wants: Vec<Want>, menus: HashMap<String, Vec<Skill>>, since: Instant, turns: u32, walk: Walk, fresh: bool, met: HashSet<String>, fight: bool }
 
 impl Quest {
     fn new(name: &str, goals: Vec<String>) -> Quest {
         let wants = goals.iter().filter_map(|g| if let Goal::Do(w) = goal(g) { Some(w) } else { None }).collect();
-        Quest { name: name.into(), goals, wants, menus: menus_kept(&std::fs::read_to_string(cached("menus")).unwrap_or_default()), since: Instant::now(), turns: 0, walk: Walk::default(), fresh: false, met: HashSet::new() }
+        Quest { name: name.into(), goals, wants, menus: menus_kept(&std::fs::read_to_string(cached("menus")).unwrap_or_default()), since: Instant::now(), turns: 0, walk: Walk::default(), fresh: false, met: HashSet::new(), fight: false }
     }
     /// The one that was begun last, when a battle is on already: what was done for it is not known.
     /// A battle of the story has no objectives, nor has one that was begun by hand long after it.
@@ -536,7 +540,7 @@ impl Quest {
 }
 
 impl Session {
-    fn tap(&mut self, (x, y): (f32, f32)) {
+    pub fn tap(&mut self, (x, y): (f32, f32)) {
         self.push(Step::Agent(format!("t {x} {y}")));
         self.flush();
     }
@@ -604,6 +608,14 @@ impl Session {
                 eprintln!("{:6.1} {}", begun.elapsed().as_secs_f32(), render(&self.screen, false).replace('\n', " | ").chars().take(230).collect::<String>());
             }
             let scene = self.screen.split([' ', '\n']).next().unwrap_or("").trim_end_matches("Scene").to_string();
+            // Only a fight was asked for: any other page is for whoever asked.
+            if quest.as_ref().is_some_and(|q| q.fight) && !scene.contains("Battle") && !results(&self.screen) && (scene == "Map" || !talks(&items) && only_tells(&items).is_none()) {
+                if scene != "Map" && quests(&items).is_empty() && idle.elapsed() < Duration::from_secs(3) {
+                    self.wait(); // on the way to it
+                    continue;
+                }
+                return String::new();
+            }
             if let Some(q) = quest.as_ref().filter(|_| !quests(&items).is_empty() || ["Area", "Land", "World"].contains(&scene.as_str()) || at("townmenu").is_some()) {
                 let missed: Vec<String> = q.wants.iter().filter(|w| w.left > 0).map(|w| format!("{:?}", w.need)).collect();
                 let missed = if missed.is_empty() { String::new() } else { format!("; not done: {}", missed.join(", ")) };
@@ -666,10 +678,7 @@ impl Session {
                     self.close_menu();
                 }
                 // What a spell like Libra shows waits for its button.
-                "BattleLibra" => {
-                    let close = at("libra_close").unwrap_or_else(|| die("play: a page that does not close"));
-                    self.tap(close);
-                }
+                LIBRA if at("libra_close").is_some() => self.close_libra(),
                 "BattleGameOver" => {
                     let _ = std::fs::remove_file(cached("quest"));
                     die("play: the battle is lost")
@@ -693,7 +702,7 @@ impl Session {
                     };
                     self.tap(at(answer).unwrap_or_else(|| die("play: a question without that answer")));
                 }
-                "Map" if at("skip").is_none() && !items.iter().any(|i| i.3.starts_with('»')) => {
+                "Map" if !talks(&items) => {
                     if idle.elapsed() < Duration::from_secs(1) {
                         self.wait(); // a scene may begin
                         continue;
@@ -704,16 +713,18 @@ impl Session {
                     }
                 }
                 "Confirm" | "ContinueConfirm" => die("play: this needs a decision"),
-                // A page that only tells something, like a recipe that was won.
-                _ if at("ok").is_some() && !["no", "cancel", "return", "yes"].iter().any(|b| at(b).is_some()) => self.tap(at("ok").unwrap_or_default()),
+                _ if only_tells(&items).is_some() => self.tap(only_tells(&items).unwrap_or_default()),
                 _ if results(&self.screen) && past_results(&self.screen).is_none() => die("play: this needs a decision"),
-                _ if results(&self.screen) || items.iter().any(|i| i.3 == "skip" || i.3.starts_with('»') || i.3 == "[tuto_close_btn]") => match at("[tuto_close_btn]") {
-                    Some(p) => self.tap(p),
-                    None => self.go_on(),
-                },
+                _ if results(&self.screen) || talks(&items) => self.go_on(),
                 _ => self.wait(),
             }
         }
+    }
+
+    /// Play the battle that is on, up to the map. What is still to do for objectives is left to `play`,
+    /// which knows what was done; what they forbid counts here too.
+    pub fn fight(&mut self) {
+        self.one(&Order::default(), &[], Some(Quest { fight: true, wants: Vec::new(), ..Quest::begun() }));
     }
 
     /// A step that may fail without an end to `play`; says whether it did what it should.
@@ -736,6 +747,22 @@ impl Session {
             return false;
         };
         walk.steps += 1;
+        // The agent knows the shortest way over all there is. What it does not know is looked for.
+        let next = |s: &Session, tries: &Tries| tour::read(&s.dev.agent(&format!("tour keys goal{}", tries.skip()))).plan?.0.into_iter().next();
+        let mut planned = false;
+        while let Some(stop) = next(self, &walk.tries).filter(|_| walk.steps < 200) {
+            (planned, walk.steps) = (true, walk.steps + 1);
+            walk.tries.count(&stop.id);
+            if !self.visit(&stop) {
+                walk.tries.undo(&stop.id); // the same thing is next, like the goal after its boss
+            }
+            if !on_map(&self.screen) {
+                return true;
+            }
+        }
+        if planned {
+            return true;
+        }
         let Some(to) = walk.next(&map, at, &here).filter(|_| walk.steps < 200) else { die("play: no way left on this map: go on by hand, then play goes on") };
         let failed = !self.attempt(format!("g {} {}", to.1 .0, to.1 .1));
         if !failed && self.fights() {
@@ -770,7 +797,7 @@ impl Session {
         find_label(&parse_screen(&self.screen), label, true).or_else(|| self.scroll_to(label, true))
     }
 
-    fn wait(&mut self) {
+    pub fn wait(&mut self) {
         self.waiting.get_or_insert_with(Instant::now);
         let out = self.dev.agent("d 300 5000");
         self.accept(out);
@@ -957,6 +984,7 @@ impl Session {
 
     /// Where one ally is to be chosen: whoever lacks most HP.
     fn ally(&mut self) {
+        self.close_libra(); // it shows the enemy as soon as it is chosen
         if self.screen.split(' ').next().is_some_and(|scene| scene.contains("TargetSelect")) {
             let team = fighters(&parse_screen(&self.screen));
             neediest(&team).iter().for_each(|f| self.tap(f.at));
@@ -999,7 +1027,7 @@ impl Session {
         self.fights() && !self.screen.contains('»')
     }
 
-    fn fights(&self) -> bool {
+    pub fn fights(&self) -> bool {
         BATTLES.iter().any(|b| self.screen.starts_with(b))
     }
 
@@ -1314,6 +1342,65 @@ mod tests {
         assert_eq!(enemies(&items(&["King\u{2019}s Eye 9/9"]))[0].name, "king's eye");
         assert!(Need::Skill("sword king's slash".into()).met(&skill("Sword King\u{2019}s Slash Damage one enemy mp 9").unwrap()));
         assert_eq!(fighters(&page).iter().map(|f| (f.name.as_str(), f.mp)).collect::<Vec<_>>(), [("Cecil 2088", 82)]);
+    }
+
+    #[test]
+    fn libra_is_cast_only_when_no_other_spell_is_there() {
+        let team = fighters(&items(&["Cecil LB10% 432/432 18 cmd=attack"]));
+        let cast = |spells: &[&str]| {
+            let menu = skills(&items(&[&["mp 18"], spells].concat()));
+            plan(&[Want { need: Need::Magic("".into()), left: 1 }], &team, &HashMap::from([("Cecil 432".to_string(), menu)]), &[])
+        };
+        assert_eq!(cast(&["Libra Reveal the stats of one enemy mp 1 white 1", "Cure Restore HP to one ally mp 3 white 1"]), [(0, 1)]);
+        assert_eq!(cast(&["Libra Reveal the stats of one enemy mp 1 white 1"]), [(0, 0)]);
+    }
+
+    #[test]
+    fn the_page_of_libra_is_closed_before_the_battle_goes_on() {
+        let battle = "WaveBattleScene 900 1600\n0 700 1540 menu\n";
+        let (mut s, asked) = crate::fake::script(crate::tests::LIBRA_PAGE, &[battle]);
+        s.ally();
+        assert_eq!((asked.borrow().len(), s.fights()), (1, true));
+    }
+
+    #[test]
+    fn an_exploration_is_walked_by_the_plan_of_the_agent() {
+        let map = "MapScene 900 1600\n0 98 1510 menu\nmap 9x9 at 1,1\n";
+        let (mut s, asked) = crate::fake::script(map, &[
+            "stop c1 no 5 6,1 | chest at 6,1\nstop g1:8,8 no 9 8,8 | goal at 8,8\n",
+            "EncountBattleScene 900 1600\n0 700 1540 menu\n",
+            "stop c1 no 5 6,1 | chest at 6,1\nstop g1:8,8 no 9 8,8 | goal at 8,8\n",
+            "> Potion obtained.\nMapScene 900 1600\n0 98 1510 menu\nmap 9x9 at 5,1\n",
+            "stop g1:8,8 no 9 8,8 | goal at 8,8\n",
+            "!asks\n> A hostile presence.\nMapScene 900 1600\n0 450 1200 »A hostile presence.\n1 300 1400 Yes\n2 600 1400 No\n",
+            "stop g1:8,8 no 9 8,8 | goal at 8,8\n",
+            "> The end.\nMissionResultScene 900 1600\n0 450 1500 Next\n",
+        ]);
+        let mut walk = Walk::default();
+        assert!(s.explore(&mut walk) && s.fights());
+        s.keep(map);
+        assert!(s.explore(&mut walk) && s.screen.contains("hostile"));
+        s.keep(map);
+        assert!(s.explore(&mut walk) && results(&s.screen));
+        assert_eq!(asked.borrow()[2..], ["tour keys goal", "visit ask ask 6,1;d 250 6000 1500", "tour keys goal c1", "visit ask ask 8,8;d 250 6000 1500", "tour keys goal c1", "visit ask ask 8,8;d 250 6000 1500"], "the chest again after the fight, the goal after its boss");
+    }
+
+    #[test]
+    fn a_fight_on_the_way_ends_at_the_map() {
+        let result = "EncountBattleScene 900 1600\n0 450 200 battle_result\n";
+        let map = "MapScene 900 1600\n0 98 1510 menu\n1 98 900 townmenu\n";
+        let (mut s, asked) = crate::fake::script(result, &[map, map]);
+        std::fs::write(cached("quest"), "Earth Shrine\n").unwrap();
+        s.fight();
+        assert_eq!((asked.borrow().len(), s.screen.as_str()), (2, map));
+        assert!(cached("quest").exists(), "the quest of `play` is not over");
+        let (mut s, asked) = crate::fake::script("PictureTutoScene 900 1600\n0 855 261 [tuto_close_btn]\n", &[map]);
+        s.fight();
+        assert!(asked.borrow()[0].contains("t 855 261"), "a page of help over the fight is closed");
+        let list = "DungeonScene 900 1600\n0 450 500 ★0/3 Earth Shrine - Exit energy 5 battles 3 difficulty 10\n1 90 270 return\n";
+        let (mut s, asked) = crate::fake::script(result, &[list, list]);
+        s.fight();
+        assert_eq!((asked.borrow().len(), s.screen.as_str()), (2, list), "the next quest is not begun");
     }
 
     #[test]
