@@ -4,6 +4,7 @@
 
 #[cfg(test)]
 mod fake;
+mod mon;
 mod pc;
 mod phone;
 mod play;
@@ -56,6 +57,11 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               lapis; gives no rare things or gear). Fights on the way as `play` does; does not
               touch the goal. Prints what each thing gave, then what is left and why. keys = locked
               chests too; plan = only print the way
+ mon          the account and what is due, the greatest waste first, at most 12 lines (last): rank, energy,
+              money, orbs with the time they are full, mail, daily tasks, dates. Only looks: reads Home when
+              it is open, else tells the last reading, with the orbs that came since (to home mon = read
+              it now, also after orbs were spent or something was claimed)
+ mon done KEY   a daily task is done; mon date 2027-01-09T20:00 TEXT = remind of something that ends or begins
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
               as 'id kind name'; the name of a stage shows its quest with only the stages of that
               name; /TEXT = only lines with that text, of a quest whole missions (/from, /chain, /drop;
@@ -92,7 +98,7 @@ T = id from the last printed screen | x,y | label text (case-insensitive; exact,
     in a list type whole words: a part of a word is slow, it searches the whole list first
 -c  show item centers (x y); the screen counts as 900 wide at any size,
     or 1800 in the wide picture of the PC version
-Lookups (i own st opt chain) never start the game; only in the emulator they need it. They and looks (s map hits raw, tour plan)
+Lookups (i own st opt chain) never start the game; only in the emulator they need it. They, mon and looks (s map hits raw, tour plan)
 may run beside a call that plays; of two that touch the game the second one waits up to 20 s.
 Output: scene, then 'id label' top-to-bottom; '~' disabled, '»' dialog, '?x,y' unlabeled
 button, [name] picture/sprite, LBn% limit gauge, +word panel state, (on)/(off) a mark to tap.";
@@ -484,7 +490,7 @@ fn is_move(m: &str) -> bool {
 
 /// The words of a name, up to the next command; a quoted name may hold any word.
 fn name<'a>(cmd: &str, a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
-    const COMMANDS: [&str; 22] = ["s", "play", "tour", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
+    const COMMANDS: [&str; 23] = ["s", "play", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
     let mut words = vec![need(cmd, a.next())];
     while let Some(w) = a.next_if(|w| !COMMANDS.contains(w)) {
         words.push(w);
@@ -905,7 +911,7 @@ enum Use {
 
 fn use_of(args: &[String]) -> Use {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["i" | "own" | "st" | "opt" | "chain", ..] => Use::Data,
+        ["i" | "own" | "st" | "opt" | "chain" | "mon", ..] => Use::Data,
         [] | ["s"] | ["hits" | "map" | "raw", ..] | ["tour", "plan"] | ["tour", "plan", "keys"] | ["tour", "keys", "plan"] => Use::Look,
         _ => Use::Act,
     }
@@ -1011,6 +1017,16 @@ fn main() {
                 let to = std::path::absolute(to).unwrap_or_else(|e| die(&format!("pull: {e}")));
                 let to = to.to_str().unwrap_or_else(|| die("pull: bad local path"));
                 println!("{}", s.dev.pull(from, to).unwrap_or_else(|e| die(&format!("pull: {}", e.trim()))).trim());
+                return;
+            }
+            "mon" => {
+                s.settle_pending();
+                // Without this agent the game is not asked: `mon` starts nothing.
+                let screen = || if s.live { s.screen.clone() } else { s.dev.agent("v;d").strip_prefix(AGENT_VER).map_or(String::new(), |d| d.trim_start().into()) };
+                match mon::mon(&a.by_ref().collect::<Vec<_>>(), &screen) {
+                    Ok(report) => println!("{report}"),
+                    Err(e) => die(&e),
+                }
                 return;
             }
             "hits" => {
@@ -1175,6 +1191,7 @@ mod tests {
         };
         assert_eq!(words("earth|shrine|t|Next"), ("earth shrine".into(), 2));
         assert_eq!(words("the|road|to|terra"), ("the road to terra".into(), 0));
+        assert_eq!(words("home|mon"), ("home".into(), 1));
         assert_eq!(words("quest Route S;x|s"), ("quest Route S x".into(), 1));
     }
 
@@ -1408,6 +1425,7 @@ mod tests {
     #[test]
     fn calls_that_touch_the_game_go_one_after_the_other() {
         let of = |s: &str| use_of(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+        assert_eq!(["mon", "mon done dailies", "to home mon"].map(of), [Use::Data, Use::Data, Use::Act]);
         assert_eq!(["i rain", "chain a / b", "", "s", "hits", "tour plan", "tour keys plan"].map(of), [Use::Data, Use::Data, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look]);
         assert_eq!(["t 4", "s t 4", "tour", "tour plan t 4", "play", "n"].map(of), [Use::Act, Use::Act, Use::Act, Use::Act, Use::Act, Use::Act]);
         let _game = fake::script("", &[]); // its own folder for files

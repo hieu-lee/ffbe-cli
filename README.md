@@ -66,6 +66,11 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               lapis; gives no rare things or gear). Fights on the way as `play` does; does not
               touch the goal. Prints what each thing gave, then what is left and why. keys = locked
               chests too; plan = only print the way
+ mon          the account and what is due, the greatest waste first, at most 12 lines (last): rank, energy,
+              money, orbs with the time they are full, mail, daily tasks, dates. Only looks: reads Home when
+              it is open, else tells the last reading, with the orbs that came since (to home mon = read
+              it now, also after orbs were spent or something was claimed)
+ mon done KEY   a daily task is done; mon date 2027-01-09T20:00 TEXT = remind of something that ends or begins
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
               as 'id kind name'; the name of a stage shows its quest with only the stages of that
               name; /TEXT = only lines with that text, of a quest whole missions (/from, /chain, /drop;
@@ -110,11 +115,14 @@ A command that plays or looks at the game first launches it if it is not running
 replaces the agent when needed. Lookups (`i`, `own`, `st`, `opt`, `chain`) never start the Windows version: without it they
 read its files. In the emulator they need the running game. Errors print one `!message` line and exit with status 1. When the run fetched a
 live screen (for example after earlier steps, or while looking up a text target), that
-screen follows and becomes the one ids refer to. `i`, `own`, `st`, `opt`, `chain`, `hits`,
+screen follows and becomes the one ids refer to. `i`, `own`, `st`, `opt`, `chain`, `mon`, `hits`,
 `map`, `raw` and `pull` print other output and
 end the run; if steps ran before them, the screen comes first.
 
-Several calls can run at the same time: lookups (`i`, `own`, `st`, `opt`, `chain`) and looks at the game (`s`, `map`,
+`mon` starts nothing either: when it cannot see Home, it tells its last reading, in which only the orbs go on by the clock (an
+emulator has to run).
+
+Several calls can run at the same time: lookups (`i`, `own`, `st`, `opt`, `chain`, `mon`) and looks at the game (`s`, `map`,
 `hits`, `raw`, `tour plan`) never wait for a call that plays, and do not slow it down. Calls that touch the game go one after the other:
 a second one waits up to 20 seconds, then it ends with an error that names the call that holds the game.
 
@@ -281,6 +289,20 @@ one, tap it to talk or open it; from farther away `go` to it, which walks next t
 (or within 2 tiles if nothing nearer is reachable) and taps it, or bumps into it when the
 tap has no effect. Conversations then show as
 `»` dialog (`n` to advance), and choices as plain items to tap.
+
+`ffbe mon` tells in at most twelve lines how the account stands and what is due, the greatest waste first:
+
+```
+19:39 rank=23 nrg=1086/63 gil=620522 lapis=34490 arena=0/10 arena_full=05:36 raid=7/10 raid_full=22:28 quests=2 mail=0
+- claim 2 finished daily quests: Home, mission
+- gil shop: NRG Restore 10 x5 (then: ffbe mon done gilshop)
+in 10d 0h: raid ends
+NEXT: claim 2 finished daily quests: Home, mission
+```
+
+`read=19:39` at the end of the first line is the time of the reading when Home is not open now. The daily tasks are those of FFBE
+ReVision; the game does not say whether they are done, so tell it with `mon done KEY`. Its day begins at 0:00 PST, its week on
+Monday. What `mon date` noted stands in `mon-dates` beside the last screen (`FFBE_CACHE`), one line each.
 
 `ffbe tour` takes all of a town or an exploration in one call: the agent reads the rooms, doors, chests, harvest
 points and people of the whole place from the scripts that the game has loaded, with the switches that say what is taken,

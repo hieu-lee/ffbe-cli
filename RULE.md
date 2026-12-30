@@ -390,7 +390,8 @@ Select Ticket (7000216, 7000574), Star Quartz (7000456 to 7000458), Mystery Crys
    list to the Scorn trials, which give strong gear.
 
 Collect what is ready each time you pass Home: a number before `mission`, `mail`, or `news` says
-that something waits.
+that something waits. `ffbe to home mon` says it all in one report, and `ffbe mon` alone tells from the last reading what is
+due next (`NEXT:`), like orbs that will be full: then no more come. It does not see what you spent or claimed since. Note a daily task that is done with `ffbe mon done KEY`.
 
 ## 8. Explorations and towns
 
