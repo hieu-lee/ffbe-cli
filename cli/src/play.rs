@@ -18,6 +18,8 @@ enum Need {
     Element(String),
     /// The name of the skill.
     Skill(String),
+    /// The esper of this name; "" any.
+    Evoke(String),
     /// An item from the set of the party; "" any.
     Item(String),
     /// The enemy of this name falls to a limit burst, or else to magic.
@@ -72,6 +74,11 @@ fn goal(line: &str) -> Goal {
             "magic" => want(Need::Kill(who, false), 1),
             _ => Goal::Unknown,
         };
+    }
+    // "Evoke Siren", "Evoke an esper", but not "Evoke Siren and Ifrit", "Evoke Titan & Lakshmi" or "Evoke an esper 2 times".
+    if let Some(who) = line.strip_prefix("evoke ") {
+        let who = if ["an esper", "any esper"].contains(&who) { "" } else { who };
+        return if who.contains(" and ") || who.contains('&') || number(who).is_some() { Goal::Unknown } else { want(Need::Evoke(who.into()), 1) };
     }
     let Some(rest) = line.strip_prefix("use ") else { return Goal::Unknown };
     if rest.contains("items") || rest.contains(" and ") {
@@ -164,21 +171,33 @@ fn enemies(items: &Items) -> Vec<Enemy> {
 }
 
 /// An entry of a unit's menu: "Blizzard Ice damage to one enemy mp 3 black 1",
-/// "Blade Flash Deal ice damage to one enemy +LB".
+/// "Blade Flash Deal ice damage to one enemy +LB", or without a cost the esper that the unit carries:
+/// "Lunatic Voice Deal water damage and put all Siren enemies to sleep".
 #[derive(Clone, Debug, PartialEq)]
-struct Skill { text: String, lb: bool, mp: u32, magic: String }
+struct Skill { text: String, lb: bool, esper: bool, mp: u32, magic: String }
 
 fn skills(items: &Items) -> Vec<Skill> {
+    entries(items).into_iter().map(|e| e.1).collect()
+}
+
+/// The same with the label of each on the page. The kind of a long spell stands in a row of its own:
+/// "Biora Dark damage and poison all enemies mp 12", "black 5".
+fn entries(items: &Items) -> Vec<(&str, Skill)> {
     let from = items.iter().position(|i| i.3.starts_with("mp ")).map_or(items.len(), |i| i + 1);
-    items[from..].iter().filter_map(|i| skill(&i.3)).collect()
+    let kind = |at: usize| items.get(at + 1).map(|i| i.3.as_str()).filter(|l| l.split_once(' ').is_some_and(|(k, n)| ["black", "white", "green"].contains(&k) && n.parse::<u32>().is_ok()));
+    (from..items.len()).filter_map(|at| {
+        let label = items[at].3.as_str();
+        Some((label, skill(&kind(at).map_or(label.to_string(), |k| format!("{label} {k}")))?))
+    }).collect()
 }
 
 fn skill(label: &str) -> Option<Skill> {
-    let text = plain(&label.trim_start_matches('~').replace(" (LB gauge low)", "").replace(" (MP low)", ""));
+    let text = plain(&label.trim_start_matches('~').replace(" (LB gauge low)", "").replace(" (MP low)", "").replace(" (can't evoke)", ""));
     let (lb, cost) = (text.ends_with("+lb"), text.rsplit_once(" mp ").map_or("", |c| c.1).to_string());
     let mut cost = cost.split_whitespace();
     let mp = cost.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-    (lb || mp > 0).then(|| Skill { lb, mp, magic: cost.next().filter(|k| ["black", "white", "green"].contains(k)).unwrap_or("").into(), text })
+    let esper = !lb && !text.contains(" mp ") && ["enem", "allies", "ally"].iter().any(|w| text.contains(w));
+    (lb || esper || mp > 0).then(|| Skill { lb, esper, mp, magic: cost.next().filter(|k| ["black", "white", "green"].contains(k)).unwrap_or("").into(), text })
 }
 
 /// The menus as they are kept between quests: the name of a unit after '#', then its skills. A unit
@@ -212,8 +231,9 @@ impl Need {
         match self {
             Need::LimitBurst => s.lb,
             Need::Kill(..) | Need::Item(_) => false, // `finish` and `item` do that
+            Need::Evoke(who) => s.esper && s.text.contains(who.as_str()),
             Need::Magic(kind) => !s.magic.is_empty() && s.magic.starts_with(kind.as_str()),
-            Need::Element(e) => deals(&s.text, e),
+            Need::Element(e) => !s.esper && deals(&s.text, e),
             // "blizzard" of "blizzard ice damage ..", but not "fire" of "fira fire damage ..".
             Need::Skill(name) => s.text.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with(' ')),
         }
@@ -248,10 +268,10 @@ fn plan(wants: &[Want], team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, g
     }
 }
 
-/// Enemies that plain attacks do not clear at once: some of them stand after a turn, or have much
-/// more HP than the party.
+/// Enemies that plain attacks do not clear soon: some of them stand after two turns, or have much
+/// more HP than the party. The menus that this opens take longer than a second turn of attacks.
 fn tough(foes: &[Enemy], team: &[Fighter], turn: u32) -> bool {
-    foes.iter().any(|e| sturdy(e.most, team) || turn > 1 && e.hp * 3 > e.most)
+    foes.iter().any(|e| sturdy(e.most, team) || turn > 2 && e.hp * 3 > e.most)
 }
 
 /// So much HP that no single action of the party takes it.
@@ -262,7 +282,7 @@ fn sturdy(hp: u32, team: &[Fighter]) -> bool {
 
 /// What the units can use now and may: index of the fighter and of its skill, and its cost.
 fn options(team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, goals: &[String], want: &dyn Fn(&Skill) -> bool) -> Vec<(usize, usize, u32)> {
-    let fits = |f: &Fighter, s: &Skill| f.ready && !banned(goals, s) && if s.lb { f.lb >= 100 } else { s.mp <= f.mp };
+    let fits = |f: &Fighter, s: &Skill| f.ready && !s.esper && !banned(goals, s) && if s.lb { f.lb >= 100 } else { s.mp <= f.mp };
     let of = |(i, f): (usize, &Fighter)| menus.get(&f.name).into_iter().flatten().enumerate().filter(|(_, s)| fits(f, s) && want(s)).map(|(k, s)| (i, k, if s.lb { 1000 } else { s.mp })).collect::<Vec<_>>();
     team.iter().enumerate().flat_map(of).collect()
 }
@@ -290,6 +310,19 @@ fn tactic(team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, foes: &[Enemy],
         }
     }
     plan
+}
+
+/// Who fills the gauge of the espers, with what: each hit on each enemy can give an orb, however weak
+/// it is. Physical skills on all enemies have the most hits, and the cheap ones leave the enemies alive.
+fn fillers(team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, goals: &[String]) -> Vec<(usize, usize)> {
+    let strikes = options(team, menus, goals, &|s| !s.lb && s.magic.is_empty() && s.text.contains("all enemies") && ["damage", "attack"].iter().any(|w| s.text.contains(w)));
+    (0..team.len()).filter_map(|i| strikes.iter().filter(|o| o.0 == i).min_by_key(|o| o.2)).map(|o| (o.0, o.1)).collect()
+}
+
+/// Does the fight have to fill the gauge of the espers first? Not for one that nobody carries, which
+/// `play .. anyway` allows.
+fn filling(orbs: u32, wants: &[Want], team: &[Fighter], menus: &HashMap<String, Vec<Skill>>) -> bool {
+    orbs < 10 && wants.iter().any(|w| w.left > 0 && matches!(w.need, Need::Evoke(_)) && impossible(std::slice::from_ref(w), team, menus).is_none())
 }
 
 /// Why a fight goes badly: somebody lost most of the HP, or the enemies stand after `turns` turns.
@@ -325,6 +358,12 @@ fn hunted(wants: &[Want], foes: Vec<Enemy>) -> (Option<(String, bool)>, Option<E
     (kill, prey)
 }
 
+/// Are all enemies that have to fall in a special way so far from their end that a blow on everybody
+/// does not take one of them?
+fn far(wants: &[Want], foes: &[Enemy], team: &[Fighter]) -> bool {
+    kills(wants).all(|(who, _)| foes.iter().filter(|e| e.name.contains(who.as_str())).all(|e| sturdy(e.hp, team)))
+}
+
 /// What is left and none of these units can do, once all their menus are known.
 fn impossible<'a>(wants: &'a [Want], team: &[Fighter], menus: &HashMap<String, Vec<Skill>>) -> Option<&'a Want> {
     let known: Option<Vec<&Vec<Skill>>> = team.iter().map(|f| menus.get(&f.name)).collect();
@@ -355,10 +394,12 @@ fn quests(items: &Items) -> Vec<(String, String, (u32, u32))> {
     items.iter().filter_map(one).collect()
 }
 
-/// The companion with the most attack, of those whose whole row shows.
-fn companion(items: &Items) -> Option<&(usize, f32, f32, String)> {
+/// The companion with the most attack, of those whose whole row shows; of those with this esper ("" any),
+/// if there are any. The esper stands behind the row: "Ifrit 21 lv".
+fn companion<'a>(items: &'a Items, esper: Option<&str>) -> Option<&'a (usize, f32, f32, String)> {
     let attack = |l: &str| l.split_once(" atk ")?.1.split_whitespace().next()?.parse::<u32>().ok();
-    items.iter().filter(|i| i.3.contains(" spr ")).filter_map(|i| Some((attack(&i.3)?, i))).max_by_key(|x| x.0).map(|(_, i)| i)
+    let carries = |at: usize| esper.is_some_and(|e| items.get(at + 1).is_some_and(|i| i.3.ends_with(" lv") && plain(&i.3).starts_with(e)));
+    items.iter().enumerate().filter(|(_, i)| i.3.contains(" spr ")).filter_map(|(at, i)| Some(((carries(at), attack(&i.3)?), i))).max_by_key(|x| x.0).map(|(_, i)| i)
 }
 
 /// A thing on a map of an exploration: what it is, and its tile.
@@ -542,7 +583,7 @@ impl Session {
                     let none = self.show("Depart without companion").unwrap_or_else(|| die("play: this party is too large with a companion, and it cannot depart without one"));
                     self.tap(none);
                 }
-                "SupportSelect" => match self.companion().or_else(|| at("Depart without companion")) {
+                "SupportSelect" => match self.companion(quest.as_ref()).or_else(|| at("Depart without companion")) {
                     Some(p) => self.tap(p),
                     None => self.wait(), // the list still loads
                 },
@@ -649,9 +690,10 @@ impl Session {
         true
     }
 
-    /// The strongest companion of the whole list, brought into view.
-    fn companion(&mut self) -> Option<(f32, f32)> {
-        let label = companion(&self.all_rows())?.3.clone();
+    /// The best companion of the whole list, brought into view.
+    fn companion(&mut self, quest: Option<&Quest>) -> Option<(f32, f32)> {
+        let esper = quest.and_then(|q| q.wants.iter().find_map(|w| if let Need::Evoke(who) = &w.need { Some(who.as_str()) } else { None }));
+        let label = companion(&self.all_rows(), esper)?.3.clone();
         self.show(&label)
     }
 
@@ -682,8 +724,10 @@ impl Session {
             q.met.insert(who.clone());
         }
         let keep = prey.is_none() && kill.as_ref().is_some_and(|(who, burst)| *burst && !q.met.contains(who));
-        // The wait for a full gauge takes its time.
-        let turns = if prey.is_some() && kill.as_ref().is_some_and(|k| k.1) { 30 } else { 5 };
+        let orbs = items.iter().find_map(|i| i.3.strip_prefix("evoke gauge ")?.split('/').next()?.parse::<u32>().ok()).unwrap_or(0);
+        // The wait for a full gauge takes its time, which has passed when the esper was evoked.
+        let evokes = q.wants.iter().any(|w| matches!(w.need, Need::Evoke(_)));
+        let turns = if evokes || prey.is_some() && kill.as_ref().is_some_and(|k| k.1) { 30 } else { 5 };
         if let Some(why) = hard(&items, &team, turns).filter(|_| !anyway) {
             die(&format!("play: {why}. Look up what the enemies do (ffbe i monster NAME /hpN), plan the fight and go on by hand, or play .. anyway"));
         }
@@ -721,48 +765,74 @@ impl Session {
         // The limit bursts wait for the enemy that has to fall to one. What else is to be done comes
         // before its end, but not from the only unit that can bring it.
         // One that has to fall to magic lets a limit burst pass while it is far from its end.
-        let save = keep || prey.as_ref().is_some_and(|p| kill.as_ref().is_some_and(|k| k.1) || !sturdy(p.hp, &team));
+        let filling = filling(orbs, &q.wants, &team, &q.menus);
+        let save = keep || filling || prey.as_ref().is_some_and(|p| kill.as_ref().is_some_and(|k| k.1) || !sturdy(p.hp, &team));
         let saving = |save: bool| q.goals.iter().cloned().chain(save.then(|| "no limit bursts".to_string())).collect::<Vec<_>>();
         let (goals, tactics) = (saving(save), saving(keep));
-        let mut steps = plan(&q.wants, &team, &q.menus, &goals);
+        let now: Vec<Want> = q.wants.iter().filter(|w| !filling || !matches!(w.need, Need::Evoke(_))).cloned().collect();
+        let mut steps = plan(&now, &team, &q.menus, &goals);
         if let (Some(_), Some((_, burst))) = (&prey, &kill) {
             let able: Vec<usize> = (0..team.len()).filter(|i| team[*i].ready && shot(&team[*i], &q.menus, *burst).is_some()).collect();
-            steps.retain(|(i, _)| able != [*i]);
+            steps.retain(|(i, k)| able != [*i] || q.menus[&team[*i].name][*k].esper);
         }
         for (i, k) in steps {
             let skill = q.menus[&team[i].name][k].clone();
-            if self.cast(&team[i], &skill) {
+            if self.cast(q, &team[i], &skill) {
                 done(&mut q.wants, &skill);
                 team[i].ready = false;
-            } else {
-                q.menus.remove(&team[i].name); // it has changed
             }
         }
-        if let (Some(prey), Some((_, burst))) = (prey, kill) {
+        // The enemy that has to fall may be the last one: the esper comes before its end. Without area
+        // skills only the weakest strikes it (`finish`), which gives most orbs for its HP.
+        let fills = filling && (prey.is_none() || !fillers(&team, &q.menus, &q.goals).is_empty() && far(&q.wants, &foes, &team));
+        if let (Some(prey), Some((_, burst)), false) = (prey, kill, fills) {
             // Healing goes on, but not by the only unit that can bring the end.
             let able: Vec<usize> = (0..team.len()).filter(|i| team[*i].ready && shot(&team[*i], &q.menus, burst).is_some()).collect();
             if let Some((i, k)) = heal(&team, &q.menus, &q.goals).filter(|(i, _)| self.fights() && able != [*i]) {
                 let skill = q.menus[&team[i].name][k].clone();
-                team[i].ready = !self.cast(&team[i], &skill);
+                team[i].ready = !self.cast(q, &team[i], &skill);
             }
             if self.fights() {
-                self.finish(q, &team, &prey, burst);
+                // Near its end each blow may be the last one, so then it is the one that is asked for.
+                self.finish(q, &team, &prey, burst, filling && prey.hp * 3 > prey.most);
             }
             return;
         }
-        if tough && self.fights() {
+        if fills && self.calm() {
+            self.fill(q, &mut team);
+        } else if tough && self.fights() {
             for (i, k) in tactic(&team, &q.menus, &foes, turn, &tactics) {
                 let skill = q.menus[&team[i].name][k].clone();
-                if self.fights() && !self.screen.contains('»') {
-                    self.prepare(&team[i], &skill);
+                if self.calm() {
+                    self.prepare(q, &team[i], &skill);
                 }
             }
         }
         // The first ones may have ended the wave, and there is talk between waves.
         let taps: String = team.iter().filter(|f| f.ready).enumerate().map(|(n, f)| format!(" {} {} {}", f.at.0, f.at.1, 2 * n)).collect();
-        if !taps.is_empty() && self.fights() && !self.screen.contains('»') {
+        if !taps.is_empty() && self.calm() {
             self.push(Step::Agent(format!("x{taps}")));
             self.flush();
+        }
+    }
+
+    /// A turn to fill the gauge of the espers: one heals when somebody needs it, who can fill the gauge
+    /// strikes, the others guard. When nobody can fill it, everybody attacks.
+    fn fill(&mut self, q: &mut Quest, team: &mut [Fighter]) {
+        if let Some((i, k)) = heal(team, &q.menus, &q.goals) {
+            let skill = q.menus[&team[i].name][k].clone();
+            team[i].ready = !self.cast(q, &team[i], &skill);
+            if !self.calm() {
+                return;
+            }
+        }
+        let fillers = fillers(team, &q.menus, &q.goals);
+        for (_, f) in team.iter().enumerate().filter(|(i, f)| f.ready && !fillers.is_empty() && fillers.iter().all(|s| s.0 != *i)) {
+            self.push(Step::Agent(format!("s {} {} {} {} 200", f.at.0, f.at.1, f.at.0, f.at.1 + 150.0)));
+        }
+        for (i, k) in fillers {
+            let skill = q.menus[&team[i].name][k].clone();
+            self.prepare(q, &team[i], &skill);
         }
     }
 
@@ -810,20 +880,25 @@ impl Session {
     }
 
     /// Choose a skill in the menu of a unit and use it.
-    fn cast(&mut self, f: &Fighter, skill: &Skill) -> bool {
-        let there = self.prepare(f, skill);
+    fn cast(&mut self, q: &mut Quest, f: &Fighter, skill: &Skill) -> bool {
+        let there = self.prepare(q, f, skill);
         if there {
             self.tap(f.at);
         }
         there
     }
 
-    /// Choose a skill in the menu of a unit.
-    fn prepare(&mut self, f: &Fighter, skill: &Skill) -> bool {
+    /// Choose a skill in the menu of a unit. A menu that has it no more is forgotten, to be read anew.
+    fn prepare(&mut self, q: &mut Quest, f: &Fighter, skill: &Skill) -> bool {
         self.menu(f.at);
-        let row = self.all_rows().into_iter().find(|r| self::skill(&r.3).as_ref() == Some(skill));
-        let at = row.filter(|r| !r.3.starts_with('~')).and_then(|r| self.show(&r.3));
+        let rows = self.all_rows();
+        let row = entries(&rows).into_iter().find(|e| e.1 == *skill).map(|e| e.0);
+        let gone = row.is_none(); // not only disabled for now
+        let at = row.filter(|r| !r.starts_with('~')).and_then(|r| self.show(r));
         let Some(at) = at else {
+            if gone {
+                q.menus.remove(&f.name);
+            }
             self.close_menu();
             return false;
         };
@@ -832,19 +907,25 @@ impl Session {
         true
     }
 
+    /// Does the battle take commands, without talk before them?
+    fn calm(&self) -> bool {
+        self.fights() && !self.screen.contains('»')
+    }
+
     fn fights(&self) -> bool {
         BATTLES.iter().any(|b| self.screen.starts_with(b))
     }
 
     /// A turn against the enemy that has to fall to a limit burst (or to magic). Who can, uses it, the
     /// companion first, who is the strongest. Until somebody can, everybody fights the other enemies,
-    /// and when there are none only the weakest strikes it, to fill the gauges.
-    fn finish(&mut self, q: &mut Quest, team: &[Fighter], prey: &Enemy, burst: bool) {
+    /// and when there are none only the weakest strikes it, to fill the gauges. `spare`: not yet.
+    fn finish(&mut self, q: &mut Quest, team: &[Fighter], prey: &Enemy, burst: bool, spare: bool) {
+        let shot = |f: &Fighter, q: &Quest| if spare { None } else { shot(f, &q.menus, burst) };
         let mut left: Vec<&Fighter> = team.iter().filter(|f| f.ready).collect();
         // Another one that has to fall in such a way is not struck down by the way.
         let next: Vec<String> = kills(&q.wants).filter(|(who, _)| !prey.name.contains(who.as_str())).map(|(who, _)| who.clone()).collect();
         let others = |s: &Session| enemies(&parse_screen(&s.screen)).into_iter().find(|e| e.name != prey.name && !next.iter().any(|n| e.name.contains(n)));
-        if left.iter().all(|f| shot(f, &q.menus, burst).is_none()) {
+        if left.iter().all(|f| shot(f, q).is_none()) {
             if let Some(other) = others(self) {
                 if !other.target {
                     self.tap(other.at);
@@ -864,8 +945,8 @@ impl Session {
         }
         let there = |s: &Session| s.fights() && enemies(&parse_screen(&s.screen)).iter().any(|e| e.name == prey.name);
         for f in team.iter().rev().filter(|f| f.ready) {
-            let Some(skill) = shot(f, &q.menus, burst) else { continue };
-            if !self.cast(f, &skill) {
+            let Some(skill) = shot(f, q) else { continue };
+            if !self.cast(q, f, &skill) {
                 continue;
             }
             done(&mut q.wants, &skill);
@@ -953,7 +1034,11 @@ mod tests {
             ("use an item", want(Need::Item("".into()), 1)),
             ("use a potion", want(Need::Item("potion".into()), 1)),
             ("use 3 items", Goal::Unknown),
-            ("evoke siren", Goal::Unknown),
+            ("evoke siren", want(Need::Evoke("siren".into()), 1)),
+            ("evoke an esper", want(Need::Evoke("".into()), 1)),
+            ("evoke siren and ifrit", Goal::Unknown),
+            ("evoke titan & lakshmi", Goal::Unknown),
+            ("evoke an esper 2 times or more", Goal::Unknown),
             ("defeat the chimera with a limit burst", want(Need::Kill("chimera".into(), true), 1)),
             ("defeat siren using magic", want(Need::Kill("siren".into(), false), 1)),
             ("defeat the flamesblade with an esper", Goal::Unknown),
@@ -980,7 +1065,10 @@ mod tests {
         let list = items(&["return", "Latius Woods", "NEW ★0/3 till rank 20 Latius Woods - South energy 0 battles 3 difficulty 2", "★2/4 Latius Woods - Central energy 5 battles 3 difficulty 1", "★0/3 700 Years of Memories energy 5"]);
         assert_eq!(quests(&list).into_iter().map(|q| (q.1, q.2)).collect::<Vec<_>>(), [("Latius Woods - South".to_string(), (0, 3)), ("Latius Woods - Central".to_string(), (2, 4)), ("700 Years of Memories".to_string(), (0, 3))]);
         let friends = items(&["lv Vaan 12", "Yatos 19 hp 1117 mp 46 atk 42 def 41 mag 37 spr 37", "BlastFk 62 hp 2789 mp 103 atk 437 def 159 mag 128 spr 137", "Seed 55 hp 2800 mp 110 atk 917 def 213"]);
-        assert_eq!(companion(&friends).map(|i| i.0), Some(2), "the row that is cut off does not count");
+        assert_eq!(companion(&friends, None).map(|i| i.0), Some(2), "the row that is cut off does not count");
+        let friends = items(&["Yatos 19 hp 1117 mp 46 atk 42 def 41 mag 37 spr 37", "Ifrit 1 lv", "BlastFk 62 hp 2789 mp 103 atk 437 def 159 mag 128 spr 137", "Siren 9 lv"]);
+        assert_eq!(["ifrit", "siren", "golem"].map(|e| companion(&friends, Some(e)).map(|i| i.0)), [Some(0), Some(2), Some(2)], "the esper of the objective comes first");
+        assert_eq!(companion(&friends[..3].to_vec(), Some("")).map(|i| i.0), Some(0), "any esper");
     }
 
     #[test]
@@ -1021,7 +1109,33 @@ mod tests {
         assert_eq!(used(hurt, &["Ghoul A 9300/9300"], 2, "no magic"), ["wings"], "one enemy is struck, not kicked");
         let hard = |foe: &str, turn: u32| tough(&enemies(&items(&[foe])), &fighters(&items(&[well, "Xiao LB0% 2286/2286 87"])), turn);
         assert!(sturdy(9300, &fighters(&items(&[well]))) && !sturdy(2000, &fighters(&items(&[well]))));
-        assert!(!hard("Shark 3200/3200", 1) && hard("Shark 3200/3200", 2) && hard("Ghoul 9300/9300", 1));
+        assert!(!hard("Shark 3200/3200", 1) && !hard("Shark 3200/3200", 2) && hard("Shark 3200/3200", 3) && hard("Ghoul 9300/9300", 1));
+    }
+
+    #[test]
+    fn an_esper_is_evoked_when_its_gauge_is_full() {
+        let menu = |l: &[&str]| skills(&items(&[&["Anet 9/9", "Kefka", "mp 99"], l, &["list_return"]].concat()));
+        let menus: HashMap<String, Vec<Skill>> = [
+            ("Kefka 1756", menu(&["Wings of Ruin Damage all enemies +LB", "~Lunatic Voice (can't evoke) Deal water damage and put all Siren enemies to sleep", "Biora Dark damage and poison all enemies mp 12", "black 5", "Drain Drain HP from one enemy mp 5 black 4"])),
+            ("Miyuki 1681", menu(&["Mugen Damage all enemies +LB", "Hellfire Deal fire damage to all Ifrit enemies", "Hide Allow caster to escape battle for a set number of turns mp 0"])),
+            ("Rain 2200", menu(&["Hellfire Deal fire damage to all Ifrit enemies"])),
+        ].map(|(n, m)| (n.to_string(), m)).into();
+        let team = fighters(&items(&["Kefka LB100% 1756/1756 90 cmd=attack", "Miyuki LB100% 1681/1681 90 cmd=attack", "Rain LB0% 2200/2200 90 cmd=attack"]));
+        let evoke = |who: &str| Want { need: Need::Evoke(who.into()), left: 1 };
+        assert_eq!(skill("Lunatic Voice Deal water damage and put all Siren enemies to sleep").as_ref(), Some(&menus["Kefka 1756"][1]), "the same when it can be evoked");
+        assert_eq!(plan(&[evoke("siren")], &team, &menus, &[]), [(0, 1)]);
+        assert_eq!(plan(&[evoke("ifrit")], &team[..2], &menus, &[]), [(1, 1)]);
+        assert_eq!(impossible(&[evoke("golem")], &team, &menus), Some(&evoke("golem")));
+        let fills = |orbs: u32, w: Want| filling(orbs, &[w], &team, &menus);
+        assert_eq!([fills(9, evoke("siren")), fills(10, evoke("siren")), fills(0, evoke("golem")), fills(0, Want { left: 0, ..evoke("siren") })], [true, false, false, false]);
+        assert_ne!(menus_kept("#Kefka 1756\nbiora dark damage and poison all enemies mp 12\n")["Kefka 1756"][0], menus["Kefka 1756"][2], "without its kind it is another skill, so `prepare` does not find it and forgets the old menu");
+        let water = Want { need: Need::Element("water".into()), left: 1 };
+        assert_eq!(plan(std::slice::from_ref(&water), &team, &menus, &[]), [], "an esper is not spent on another objective");
+        assert_eq!(tactic(&team, &menus, &enemies(&items(&["Ghoul A 9300/9300", "Ghoul B 9300/9300"])), 2, &["no limit bursts".into()]), [(0, 2)], "nor on tough enemies");
+        assert_eq!(fillers(&team, &menus, &[]), [], "a spell has one hit");
+        let edgar = fighters(&items(&["Kefka LB100% 1756/1756 90 cmd=attack", "Edgar LB9% 670/670 30 cmd=attack"]));
+        let menus = HashMap::from([("Edgar 670".to_string(), menu(&["Tools Damage all enemies +LB", "Chainsaw Damage all enemies mp 12", "Auto Crossbow Damage all enemies mp 3"]))]);
+        assert_eq!(fillers(&edgar, &menus, &[]), [(1, 2)], "the cheapest");
     }
 
     #[test]
@@ -1100,7 +1214,7 @@ mod tests {
             ("Lasswell 432".to_string(), menu(&["Blade Flash Deal ice damage to one enemy +LB", "Blizzard Ice damage to one enemy mp 3 black 1"])),
             ("Rain 502".to_string(), menu(&["~Flame Sword (LB gauge low) Deal fire damage to one enemy +LB", "Fira Fire damage to all enemies mp 9 black 3", "Fire Fire damage to one enemy mp 3 black 1"])),
         ]);
-        assert_eq!(menus["Lasswell 432"][1], Skill { text: "blizzard ice damage to one enemy mp 3 black 1".into(), lb: false, mp: 3, magic: "black".into() });
+        assert_eq!(menus["Lasswell 432"][1], Skill { text: "blizzard ice damage to one enemy mp 3 black 1".into(), lb: false, esper: false, mp: 3, magic: "black".into() });
         let want = |need, left| Want { need, left };
         let burst = want(Need::LimitBurst, 1);
         // The same line keeps the gauges for an enemy that has to fall to a limit burst.
@@ -1126,6 +1240,9 @@ mod tests {
         assert_eq!(next(&two, &["Doga 500/500", "Hornet 9/9"]), (Some("doga".into()), Some("doga".into())), "the one that is here");
         assert_eq!(next(&two, &["Hornet 9/9"]), (Some("unei".into()), None));
         assert_eq!(next(&two[..0], &["Doga 500/500"]), (None, None));
+        let area = |foes: &[&str]| far(&two, &enemies(&items(foes)), &team);
+        assert!(area(&["Doga 5000/9000", "Hornet 9/9"]) && area(&["Hornet 9/9"]));
+        assert!(!area(&["Doga 300/9000"]) && !area(&["Doga 5000/9000", "Unei 300/9000"]), "each of them counts");
         let healer = HashMap::from([("Cecil 9".to_string(), menu(&["Moon's Protection Boost DEF and SPR for all allies +LB", "Blizzard Ice damage to one enemy mp 9 black 1"]))]);
         assert_eq!(impossible(&[kill(true)], &team[2..], &healer), Some(&kill(true)), "a limit burst that does not strike");
         assert_eq!(impossible(&[kill(false)], &team[2..], &healer), Some(&kill(false)), "5 MP are too few");
