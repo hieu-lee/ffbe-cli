@@ -51,15 +51,17 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               home, unit, item, shop, gacha, friend, craft, espers, equipment, expedition, arena;
               banner NAME|ID = the page of a summon banner;
               other commands may follow; quote a name that holds a command word (map)
- play [QUEST] [all] [anyway]   play a quest from the open list (the lowest without all its
-              stars) or a named one up to its reward, with its objectives: picks the strongest
+ play [QUEST] [all] [anyway] [steal]   play a quest from the open list (the lowest without all
+              its stars) or a named one up to its reward, with its objectives: picks the strongest
               companion, casts and evokes what they ask for, attacks in chains, revives, cures
-              petrify and heals where a unit can (a heal for all allies); tough enemies meet the
-              best skills, several weak ones on a map cheap skills on all enemies; stops when an
-              ally stays down; walks an exploration and takes what lies there, also with keys. all = one after the
-              other; anyway = although an objective or the HP speaks against it. No lapis or
-              continues, an item only for an objective; stops at any question that it does not know.
-              `play` alone goes on with what has begun. Takes the rest of the line
+              petrify and confusion and heals where a unit can (a heal for all allies); tough enemies
+              meet the best skills, several weak ones on a map cheap skills on all enemies; keeps the
+              last wave alive while something is still to be done; stops when an ally stays down;
+              walks an exploration and takes what lies there, also with keys. all = one after the
+              other; steal = steal once in each wave; anyway = although an objective or the HP speaks
+              against it. No lapis or continues, an item only for an objective; stops at any question
+              that it does not know. `play` alone goes on with what has begun. Takes the rest of the line
+ play QUEST plan   only show the open objectives and which known units can do them
  tour [plan] [keys] [skip X,Y ..]   take everything on the open town or exploration on the
               shortest way, which is known before the first step: chests, harvest points, and people with a quest that
               begins or can be finished, or who open a way in a talk (says Yes to them, never for
@@ -303,6 +305,20 @@ NEXT: claim 2 finished daily quests: Home, mission
 `read=19:39` at the end of the first line is the time of the reading when Home is not open now. The daily tasks are those of FFBE
 ReVision; the game does not say whether they are done, so tell it with `mon done KEY`. Its day begins at 0:00 PST, its week on
 Monday. What `mon date` noted stands in `mon-dates` beside the last screen (`FFBE_CACHE`), one line each.
+
+`ffbe play QUEST plan` opens the start page of a quest and shows what its open objectives ask for and who can do it, of the units
+whose menus an earlier battle has shown (companions stand under the name of their player):
+
+```
+Zadehl Westersands - Bug Territory
+- evoke ifrit: Shantotto
+- defeat an antlion with a limit burst: Edgar, Kefka, Miyuki
+- no continues: nothing to do
+```
+
+`NOT COVERED` = `play` cannot do it and does not start (without `anyway`). It does not depart either when nobody in the party
+could do what is asked for when their menus were seen last; the same command once more departs, and looks again. An enemy that has to fall to a limit burst is first brought to 45% of its HP, with cheap skills of many hits
+on one frame, which fill the gauges best; then the full gauges are spent one after the other until it falls.
 
 `ffbe tour` takes all of a town or an exploration in one call: the agent reads the rooms, doors, chests, harvest
 points and people of the whole place from the scripts that the game has loaded, with the switches that say what is taken,

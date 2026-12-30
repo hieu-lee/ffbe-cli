@@ -59,6 +59,9 @@ have asks for a refill: answer `no`, and do something without energy.
 
 ## 4. Play a quest
 
+`ffbe play QUEST` does this by itself with the party, gear and items that are set, and says at the end which stars are missing.
+`ffbe play QUEST plan` first shows whether it can meet each objective, and who can do it. By hand:
+
 1. `ffbe to QUEST` stops at its start page, which lists the **objectives**. Those with `+clear` are
    done. Each open one is worth something (usually 10 lapis; completing the quest 20), so plan the
    fight for them.
@@ -87,7 +90,7 @@ the slow objective is done. If a hit would kill too soon, let the others `defend
 | Use magic / white / black / green magic | Any spell of that colour. The skill list shows it: `mp 10 black 3`. `Cura` counts as white |
 | Deal fire (ice, ..) damage | A spell or skill of that element. "2 or more times" counts uses. An `En-` spell (`Enfira`) gives the element to normal attacks |
 | Evoke an esper, or a named one | The unit with the esper on it, at `evoke gauge 10/10`: `sw UNIT r250 t ESPER-SKILL t UNIT`. The esper of the companion counts too: the list of companions shows it |
-| Defeat X with a limit burst, magic, an esper | Weaken X with the others, then finish it with that. Keep the rest on `defend` |
+| Defeat X with a limit burst, magic, an esper | Weaken X with the others to 45% for a burst (one that leaves it alive empties the gauge), else to half, then finish it with that. Keep the rest on `defend`. Skills with many hits, all on one frame, fill the limit gauges best; for the evoke gauge let them hit one after the other |
 | No magic, no items, no limit bursts, no recovery magic | Do not use `auto` with units that would. Plain attacks are safe |
 | Clear without an ally being KO'd | Heal in time, `defend` before big attacks; units that are too weak stay home |
 | Party of N or less, only units of a kind | Change the party on the start page |

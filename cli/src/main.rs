@@ -42,15 +42,17 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               home, unit, item, shop, gacha, friend, craft, espers, equipment, expedition, arena;
               banner NAME|ID = the page of a summon banner;
               other commands may follow; quote a name that holds a command word (map)
- play [QUEST] [all] [anyway]   play a quest from the open list (the lowest without all its
-              stars) or a named one up to its reward, with its objectives: picks the strongest
+ play [QUEST] [all] [anyway] [steal]   play a quest from the open list (the lowest without all
+              its stars) or a named one up to its reward, with its objectives: picks the strongest
               companion, casts and evokes what they ask for, attacks in chains, revives, cures
-              petrify and heals where a unit can (a heal for all allies); tough enemies meet the
-              best skills, several weak ones on a map cheap skills on all enemies; stops when an
-              ally stays down; walks an exploration and takes what lies there, also with keys. all = one after the
-              other; anyway = although an objective or the HP speaks against it. No lapis or
-              continues, an item only for an objective; stops at any question that it does not know.
-              `play` alone goes on with what has begun. Takes the rest of the line
+              petrify and confusion and heals where a unit can (a heal for all allies); tough enemies
+              meet the best skills, several weak ones on a map cheap skills on all enemies; keeps the
+              last wave alive while something is still to be done; stops when an ally stays down;
+              walks an exploration and takes what lies there, also with keys. all = one after the
+              other; steal = steal once in each wave; anyway = although an objective or the HP speaks
+              against it. No lapis or continues, an item only for an objective; stops at any question
+              that it does not know. `play` alone goes on with what has begun. Takes the rest of the line
+ play QUEST plan   only show the open objectives and which known units can do them
  tour [plan] [keys] [skip X,Y ..]   take everything on the open town or exploration on the
               shortest way, which is known before the first step: chests, harvest points, and people with a quest that
               begins or can be finished, or who open a way in a talk (says Yes to them, never for
@@ -1115,8 +1117,8 @@ fn main() {
             "play" => {
                 let mut words: Vec<&str> = a.by_ref().collect();
                 let mut flag = |w: &str| words.iter().position(|x| *x == w).map(|i| words.remove(i)).is_some();
-                let (all, anyway) = (flag("all"), flag("anyway"));
-                s.play(&play::Order { name: words.join(" ").replace(';', " "), all, anyway });
+                let (all, anyway, plan, steal) = (flag("all"), flag("anyway"), flag("plan"), flag("steal"));
+                s.play(&play::Order { name: words.join(" ").replace(';', " "), all, anyway, plan, steal });
             }
             "tour" => {
                 let words: Vec<&str> = std::iter::from_fn(|| a.next_if(|w| of_tour(w))).collect();
@@ -1439,7 +1441,8 @@ mod tests {
         let error = alone("t 4", Duration::from_millis(50)).unwrap_err();
         assert!(error.starts_with("nothing was done: `ffbe play all` has held the game for 0 s"), "{error}");
         drop(first);
-        assert!(alone("t 4", Duration::ZERO).is_ok());
+        // A program that another test starts just now can have the file for a moment.
+        assert!(alone("t 4", Duration::from_secs(2)).is_ok());
     }
 
     #[test]

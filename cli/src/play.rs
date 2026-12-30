@@ -23,8 +23,25 @@ enum Need {
     Evoke(String),
     /// An item from the set of the party; "" any.
     Item(String),
-    /// The enemy of this name falls to a limit burst, or else to magic.
-    Kill(String, bool),
+    /// The enemy of this name falls like that.
+    Kill(String, How),
+}
+
+/// What has to bring an enemy down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum How { Burst, Magic, Esper }
+
+impl How {
+    /// Whether an objective is met by the way when an enemy is brought down like that. One for a certain esper or kind
+    /// of magic may not be.
+    fn meets(self, need: &Need) -> bool {
+        match (self, need) {
+            (How::Burst, Need::LimitBurst) => true,
+            (How::Magic, Need::Magic(kind)) => kind.is_empty(),
+            (How::Esper, Need::Evoke(who)) => who.is_empty(),
+            _ => false,
+        }
+    }
 }
 
 /// What an objective asks for.
@@ -35,6 +52,11 @@ enum Goal { Free, Do(Want), Party { least: usize, most: usize }, Member(String),
 const BATTLES: [&str; 3] = ["WaveBattle", "RaidBattle", "EncountBattle"];
 
 const ELEMENTS: [&str; 8] = ["fire", "ice", "lightning", "water", "wind", "earth", "light", "dark"];
+
+const ESPERS: [&str; 22] = [
+    "siren", "ifrit", "shiva", "carbuncle", "diabolos", "golem", "ramuh", "titan", "tetra sylphid", "odin", "lakshmi", "leviathan", "alexander", "phoenix", "bahamut", "fenrir", "anima", "asura", "kokuryu",
+    "marlboro", "bismarck", "garuda",
+];
 
 /// What the tool shops sell for a battle.
 const ITEMS: [&str; 13] = ["potion", "hi-potion", "x-potion", "ether", "phoenix down", "antidote", "eye drops", "echo herbs", "smelling salts", "gold needle", "unicorn horn", "remedy", "bacchus's wine"];
@@ -71,8 +93,9 @@ fn goal(line: &str) -> Goal {
         let several = who.starts_with(|c: char| c.is_ascii_digit()) || who.contains(" and ") || who.contains(',');
         return match how {
             _ if several => Goal::Unknown,
-            "a limit burst" => want(Need::Kill(who, true), 1),
-            "magic" => want(Need::Kill(who, false), 1),
+            "a limit burst" => want(Need::Kill(who, How::Burst), 1),
+            "magic" => want(Need::Kill(who, How::Magic), 1),
+            "an esper" => want(Need::Kill(who, How::Esper), 1),
             _ => Goal::Unknown,
         };
     }
@@ -136,10 +159,13 @@ fn party_fits(items: &Items, line: &str, alone: bool) -> bool {
     }
 }
 
+/// Ailments with which a unit takes no command.
+const HELPLESS: [&str; 7] = ["paralysis", "sleep", "petrify", "stop", "confusion", "charm", "berserk"];
+
 /// A unit in its panel: "Rain LB88% 433/474 sleep 2t 17 cmd=attack". Its name has the most HP behind
 /// it, as a companion may have the name of a unit. `strikes`: its command is the ordinary attack.
 #[derive(Clone, Debug, PartialEq)]
-struct Fighter { at: (f32, f32), name: String, lb: u32, hp: u32, most: u32, mp: u32, ready: bool, strikes: bool, stone: bool }
+struct Fighter { at: (f32, f32), name: String, lb: u32, hp: u32, most: u32, mp: u32, ready: bool, strikes: bool, stone: bool, confused: bool, helpless: bool }
 
 fn fighters(items: &Items) -> Vec<Fighter> {
     let one = |i: &(usize, f32, f32, String)| {
@@ -148,7 +174,7 @@ fn fighters(items: &Items) -> Vec<Fighter> {
         let mut w = rest.split_whitespace();
         let (hp, most) = w.next()?.split_once('/')?;
         let mp = w.filter_map(|m| m.parse().ok()).last().unwrap_or(0);
-        Some(Fighter { at: (i.1, i.2), name: format!("{name} {most}"), lb: lb.parse().ok()?, hp: hp.parse().ok()?, most: most.parse().ok()?, mp, ready: i.3.contains(" cmd="), strikes: i.3.ends_with(" cmd=attack"), stone: i.3.contains(" petrify") })
+        Some(Fighter { at: (i.1, i.2), name: format!("{name} {most}"), lb: lb.parse().ok()?, hp: hp.parse().ok()?, most: most.parse().ok()?, mp, ready: i.3.contains(" cmd="), strikes: i.3.ends_with(" cmd=attack"), stone: i.3.contains(" petrify"), confused: i.3.contains(" confusion"), helpless: HELPLESS.iter().any(|a| i.3.contains(&format!(" {a}"))) })
     };
     items.iter().filter_map(one).collect()
 }
@@ -162,13 +188,15 @@ fn revives(skill: &str) -> bool {
     ["revive one ally", "revive all ko'd allies", "revive and fully restore"].iter().any(|w| skill.contains(w))
 }
 
-fn cures_stone(skill: &str) -> bool {
-    skill.contains("cure ") && ["stone", "petrif"].iter().any(|w| skill.contains(w)) && ["one ally", "all allies"].iter().any(|w| skill.contains(w))
+/// Whether a skill cures what this ally has: stone or confusion.
+fn cures(skill: &str, f: &Fighter) -> bool {
+    let what = |ill: bool, words: &[&str]| ill && words.iter().any(|w| skill.contains(w));
+    skill.contains("cure ") && (what(f.stone, &["stone", "petrif"]) || what(f.confused, &["confus"])) && ["one ally", "all allies"].iter().any(|w| skill.contains(w))
 }
 
 /// The ally for whom a skill is.
 fn whom<'a>(skill: &str, team: &'a [Fighter]) -> Option<&'a Fighter> {
-    team.iter().find(|f| f.stone && cures_stone(skill) || f.hp == 0 && revives(skill)).or_else(|| neediest(team))
+    team.iter().find(|f| cures(skill, f) || f.hp == 0 && revives(skill)).or_else(|| neediest(team))
 }
 
 /// An enemy: "Hornet A 50/130 sleep 2t +target".
@@ -226,6 +254,10 @@ fn menus_kept(text: &str) -> HashMap<String, Vec<Skill>> {
         Some((name.to_string(), rows.lines().filter_map(skill).collect()))
     };
     text.split('#').filter_map(one).collect()
+}
+
+fn kept_menus() -> HashMap<String, Vec<Skill>> {
+    menus_kept(&std::fs::read_to_string(cached("menus")).unwrap_or_default())
 }
 
 /// Does this text of a skill deal damage of the element: "ice damage to all enemies", "deal ice magic
@@ -314,26 +346,53 @@ fn heal(team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, goals: &[String])
     heals.into_iter().filter(|_| hurt).max_by_key(|o| o.2).map(|o| (o.0, o.1))
 }
 
-/// Who can bring back an ally that is down or turned to stone, with what: the dead first, then the cheapest skill.
+/// Who can bring back an ally that is down, turned to stone or confused, with what: the dead first, then the cheapest
+/// skill. A confused one strikes the party.
 /// Not the unit `ender`.
 fn mend(team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, goals: &[String], ender: Option<usize>) -> Vec<(usize, Skill)> {
-    let (down, stone) = (team.iter().any(|f| f.hp == 0), team.iter().any(|f| f.stone));
-    let mut able = options(team, menus, goals, &|s| down && revives(&s.text) || stone && cures_stone(&s.text));
+    let down = team.iter().any(|f| f.hp == 0);
+    let mut able = options(team, menus, goals, &|s| down && revives(&s.text) || team.iter().any(|f| cures(&s.text, f)));
     let skill = |o: &(usize, usize, u32)| &menus[&team[o.0].name][o.1];
     able.retain(|o| ender != Some(o.0));
     able.sort_by_key(|o| (!(down && revives(&skill(o).text)), o.2));
     chosen(team, menus, able.iter().map(|o| (o.0, o.1)).collect())
 }
 
+fn cheap(f: &Fighter, s: &Skill) -> bool {
+    s.mp <= 5 || s.mp * 10 <= f.mp
+}
+
+/// Those who can act in this fight, the weakest first; also who has acted in this turn. A strong unit that was just
+/// revived is not the weakest because it is the only one that is left.
+fn weak(team: &[Fighter]) -> Vec<usize> {
+    let mut all: Vec<usize> = (0..team.len()).filter(|i| team[*i].hp > 0 && !team[*i].helpless).collect();
+    all.sort_by_key(|i| team[*i].most);
+    all
+}
+
+/// Whether everybody who can act may still do so in this turn.
+fn whole(team: &[Fighter]) -> bool {
+    team.iter().all(|f| f.ready || f.hp == 0 || f.helpless)
+}
+
+/// The place of the companion in this team. In a battle it has the name of its player; an own unit of that name stands
+/// before it. `kept`: its player and its unit.
+fn helper_at(team: &[Fighter], kept: &str) -> Option<usize> {
+    let player = kept.lines().next()?;
+    team.iter().rposition(|f| f.name.rsplit_once(' ').is_some_and(|n| n.0 == player))
+}
+
+/// The same with the companion that was chosen last.
+fn helper_now(team: &[Fighter]) -> Option<usize> {
+    helper_at(team, &std::fs::read_to_string(cached("companion")).unwrap_or_default())
+}
+
 /// What to use in an ordinary turn beside attacks: somebody heals when somebody needs it, and `many` enemies get
 /// skills on all of them that cost next to nothing.
 fn light(team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, goals: &[String], many: bool) -> Vec<(usize, usize)> {
     let mut plan: Vec<(usize, usize)> = heal(team, menus, goals).into_iter().collect();
-    let cheap = |(i, k): (usize, usize)| {
-        let mp = menus[&team[i].name][k].mp;
-        mp <= 5 || mp * 10 <= team[i].mp
-    };
-    let strikes = fillers(team, menus, goals).into_iter().filter(|o| many && cheap(*o) && plan.iter().all(|p| p.0 != o.0)).collect::<Vec<_>>();
+    let fits = |(i, k): &(usize, usize)| cheap(&team[*i], &menus[&team[*i].name][*k]) && plan.iter().all(|p| p.0 != *i);
+    let strikes: Vec<_> = fillers(team, menus, goals).into_iter().filter(|o| many && fits(o)).collect();
     plan.extend(strikes);
     plan
 }
@@ -366,7 +425,7 @@ fn fillers(team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, goals: &[Strin
 /// Does the fight have to fill the gauge of the espers first? Not for one that nobody carries, which
 /// `play .. anyway` allows.
 fn filling(orbs: u32, wants: &[Want], team: &[Fighter], menus: &HashMap<String, Vec<Skill>>) -> bool {
-    orbs < 10 && wants.iter().any(|w| w.left > 0 && matches!(w.need, Need::Evoke(_)) && impossible(std::slice::from_ref(w), team, menus).is_none())
+    orbs < 10 && wants.iter().any(|w| w.left > 0 && matches!(w.need, Need::Evoke(_) | Need::Kill(_, How::Esper)) && impossible(std::slice::from_ref(w), team, menus).is_none())
 }
 
 /// Whether somebody who stands can revive, and can heal: now or in the next turn, as a unit that was brought back
@@ -392,35 +451,105 @@ fn hits(s: &Skill) -> bool {
     s.text.contains("damage") && s.text.contains("enem")
 }
 
-/// With what a unit can bring down an enemy by a limit burst, or else by magic.
-fn shot(f: &Fighter, menus: &HashMap<String, Vec<Skill>>, burst: bool) -> Option<Skill> {
-    let fit = |s: &&Skill| hits(s) && if burst { s.lb && f.lb >= 100 } else { !s.magic.is_empty() && s.mp <= f.mp };
+/// Whether a skill brings an enemy down like that, with a full gauge and MP.
+fn ends(s: &Skill, how: How) -> bool {
+    hits(s) && match how {
+        How::Burst => s.lb,
+        How::Magic => !s.magic.is_empty(),
+        How::Esper => s.esper,
+    }
+}
+
+/// With what a unit can bring down an enemy as it is asked for. An esper needs the full gauge too.
+fn shot(f: &Fighter, menus: &HashMap<String, Vec<Skill>>, how: How) -> Option<Skill> {
+    let fit = |s: &&Skill| ends(s, how) && match how {
+        How::Burst => f.lb >= 100,
+        How::Magic => s.mp <= f.mp,
+        How::Esper => true,
+    };
     menus.get(&f.name)?.iter().filter(fit).max_by_key(|s| s.mp).cloned()
 }
 
 /// The unit that alone can bring the end which is asked for now (see `shot`); `end`: None = no such enemy is here.
-fn only(team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, end: Option<bool>) -> Option<usize> {
-    let mut able = (0..team.len()).filter(|i| team[*i].ready && end.is_some_and(|burst| shot(&team[*i], menus, burst).is_some()));
+fn only(team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, end: Option<How>) -> Option<usize> {
+    let mut able = (0..team.len()).filter(|i| team[*i].ready && end.is_some_and(|how| shot(&team[*i], menus, how).is_some()));
     able.next().filter(|_| able.next().is_none())
 }
 
-/// The names of the enemies that have to fall to a limit burst (true) or to magic, and did not yet.
-fn kills(wants: &[Want]) -> impl Iterator<Item = (&String, bool)> {
-    wants.iter().filter(|w| w.left > 0).filter_map(|w| if let Need::Kill(who, burst) = &w.need { Some((who, *burst)) } else { None })
+/// Frames between the hits that fill the gauge of the espers: each hit counts, and a chain only takes more HP. (The limit
+/// gauges want the hits on one frame.)
+const ORBS: u32 = 45;
+
+/// How hard a turn may strike an enemy that must not fall yet, the hardest first.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Eq, Ord)]
+enum Blow {
+    Everybody,
+    /// Cheap skills with many hits, all on one frame: that fills the limit gauges best for the HP that it takes. Without
+    /// such skills the two weakest attack.
+    Volley,
+    /// The weakest unit alone.
+    Weakest,
+}
+
+/// The HP of a unit on average: a measure for what a party can do.
+fn mean(team: &[Fighter]) -> u32 {
+    team.iter().map(|f| f.most).sum::<u32>() / team.len().max(1) as u32
+}
+
+/// The hardest blow that leaves an enemy more than `limit` percent of its HP, or a volley that leaves it anything.
+/// `took`: the most HP that a turn of everybody and a volley have taken; before that is known a careful guess counts, for
+/// everybody four times a volley.
+fn blow(hp: u32, most: u32, team: &[Fighter], took: [u32; 2], limit: u32) -> Blow {
+    let after = |took: u32, guess: u32| u64::from(hp.saturating_sub(if took > 0 { took / 2 * 3 } else { guess }));
+    if after(took[0], if took[1] > 0 { took[1].saturating_mul(6) } else { 12 * mean(team) }) * 100 > u64::from(most) * u64::from(limit) {
+        Blow::Everybody
+    } else if after(took[1], 3 * mean(team)) > 0 {
+        Blow::Volley
+    } else {
+        Blow::Weakest
+    }
+}
+
+/// Whether twice the careful guess about everybody (see `blow`) leaves an enemy more than half of its HP.
+fn far_off(foe: &Enemy, team: &[Fighter]) -> bool {
+    foe.hp.saturating_sub(24 * mean(team)) > foe.most / 2
+}
+
+/// How many percent of its HP an enemy has at most when the blow comes that is to bring it down. Limit bursts are kept
+/// until they are sure to do it: one that leaves it alive leaves all gauges empty.
+fn limit(how: How) -> u32 {
+    if how == How::Burst { 45 } else { 50 }
+}
+
+/// Whether an enemy still has too much HP for that blow.
+fn held(prey: &Enemy, team: &[Fighter], how: How) -> bool {
+    sturdy(prey.hp, team) && u64::from(prey.hp) * 100 > u64::from(prey.most) * u64::from(limit(how))
+}
+
+/// The names of the enemies that have to fall in a certain way, and did not yet.
+fn kills(wants: &[Want]) -> impl Iterator<Item = (&String, How)> {
+    wants.iter().filter(|w| w.left > 0).filter_map(|w| if let Need::Kill(who, how) = &w.need { Some((who, *how)) } else { None })
 }
 
 /// The next of them, one that is here before one that is still to come, and that enemy.
-fn hunted(wants: &[Want], foes: Vec<Enemy>) -> (Option<(String, bool)>, Option<Enemy>) {
+fn hunted(wants: &[Want], foes: Vec<Enemy>) -> (Option<(String, How)>, Option<Enemy>) {
     let here = kills(wants).find(|(who, _)| foes.iter().any(|e| e.name.contains(who.as_str())));
-    let kill = here.or_else(|| kills(wants).next()).map(|(who, burst)| (who.clone(), burst));
+    let kill = here.or_else(|| kills(wants).next()).map(|(who, how)| (who.clone(), how));
     let prey = kill.as_ref().and_then(|(who, _)| foes.into_iter().find(|e| e.name.contains(who.as_str())));
     (kill, prey)
 }
 
-/// Are all enemies that have to fall in a special way so far from their end that a blow on everybody
+/// The hardest blow that is safe for half of the HP of an enemy when the companion takes part. A volley, in which it does
+/// not, tells nothing about that.
+fn blow_of_all(foe: &Enemy, team: &[Fighter], took: [u32; 2]) -> Blow {
+    let everybody = if took[0] > 0 { took[0] } else { 8 * mean(team) };
+    blow(foe.hp, foe.most, team, [everybody, took[1]], 50)
+}
+
+/// Are all enemies that have to fall in a special way so far from their end that a blow of everybody on everybody
 /// does not take one of them?
-fn far(wants: &[Want], foes: &[Enemy], team: &[Fighter]) -> bool {
-    kills(wants).all(|(who, _)| foes.iter().filter(|e| e.name.contains(who.as_str())).all(|e| sturdy(e.hp, team)))
+fn far(wants: &[Want], foes: &[Enemy], team: &[Fighter], took: [u32; 2]) -> bool {
+    kills(wants).all(|(who, _)| foes.iter().filter(|e| e.name.contains(who.as_str())).all(|e| blow_of_all(e, team, took) == Blow::Everybody))
 }
 
 /// What is left and none of these units can do, once all their menus are known.
@@ -430,11 +559,96 @@ fn impossible<'a>(wants: &'a [Want], team: &[Fighter], menus: &HashMap<String, V
     let some = |fit: &dyn Fn(&Skill) -> bool| known.iter().any(|m| m.iter().any(fit));
     let can = |need: &Need| match need {
         Need::LimitBurst | Need::Item(_) => true,
-        Need::Kill(_, true) => some(&|s| s.lb && hits(s)),
-        Need::Kill(_, false) => team.iter().any(|f| shot(f, menus, false).is_some()), // the MP may be gone
-        need => some(&|s| need.met(s)),
+        Need::Kill(_, How::Magic) => team.iter().any(|f| shot(f, menus, How::Magic).is_some()), // the MP may be gone
+        need => some(&|s| able(need, s)),
     };
     wants.iter().find(|w| w.left > 0 && !can(&w.need))
+}
+
+/// The units in the party on the page before a quest: "Edgar lv 60". They stand before "Companion".
+fn party(items: &Items) -> Vec<&str> {
+    let own = items.iter().position(|i| i.3 == "Companion").unwrap_or(items.len());
+    items[..own].iter().filter_map(|i| i.3.split_once(" lv ")).map(|i| i.0).collect()
+}
+
+/// Whether a kept menu is that of a unit with this name.
+fn is_of(menu: &str, unit: &str) -> bool {
+    menu.rsplit_once(' ').is_some_and(|m| m.0 == unit)
+}
+
+/// What no unit of the party on the page before a quest can do, as far as their menus are known from earlier battles. None
+/// when one of them is not known, or nothing is missing. An esper that the page shows may be a new one.
+fn lacking<'a>(wants: &'a [Want], page: &Items, menus: &HashMap<String, Vec<Skill>>) -> Option<&'a Want> {
+    let skills: Vec<Vec<&Skill>> = party(page).iter().map(|unit| menus.iter().filter(|m| is_of(m.0, unit)).flat_map(|m| m.1).collect()).collect();
+    if skills.is_empty() || skills.iter().any(|s| s.is_empty()) {
+        return None;
+    }
+    // "Ifrit 18" or "Ifrit 18 lv": those of the party, and that of the companion.
+    let carried = |who: &str| {
+        page.iter().filter_map(|i| i.3.strip_suffix(" lv").unwrap_or(&i.3).rsplit_once(' ')).any(|(name, level)| {
+            level.parse::<u32>().is_ok() && if who.is_empty() { ESPERS.contains(&plain(name).as_str()) } else { plain(name) == who }
+        })
+    };
+    let shown = |need: &Need| match need {
+        Need::Item(_) => true,
+        Need::Evoke(who) => carried(who),
+        Need::Kill(_, How::Esper) => carried(""),
+        _ => false,
+    };
+    wants.iter().find(|w| !shown(&w.need) && !skills.iter().flatten().any(|s| able(&w.need, s)))
+}
+
+/// What `play .. steal` asks for.
+fn theft() -> Want {
+    Want { need: Need::Skill("steal".into()), left: 1 }
+}
+
+/// Whether this skill can do it at all, with full gauges and MP.
+fn able(need: &Need, s: &Skill) -> bool {
+    match need {
+        Need::Kill(_, how) => ends(s, *how),
+        need => need.met(s),
+    }
+}
+
+/// `play .. plan`: each objective, and who can do it of the units whose menus are known.
+fn outlook(goals: &[String], menus: &HashMap<String, Vec<Skill>>) -> Vec<String> {
+    let who = |need: &Need| {
+        let mut names: Vec<&str> = menus.iter().filter(|m| m.1.iter().any(|s| able(need, s))).filter_map(|m| m.0.rsplit_once(' ')).map(|n| n.0).collect();
+        names.sort();
+        names.dedup();
+        if names.is_empty() { "nobody whose menu is known".to_string() } else { names.join(", ") }
+    };
+    goals.iter().map(|g| format!("{g}: {}", match goal(g) {
+        Goal::Free => "nothing to do".into(),
+        Goal::Unknown => "NOT COVERED".into(),
+        Goal::Party { .. } | Goal::Member(_) => "the party decides".into(),
+        Goal::Do(Want { need: Need::Item(_), .. }) => "from the item set of the party".into(),
+        Goal::Do(w) => who(&w.need),
+    })).collect()
+}
+
+/// Whether another wave has come after turn `last`: the turns are counted from 1 in each. `acted`: somebody did something
+/// in that turn. When it goes on, as for a unit that was just revived, the others have no command any more.
+fn new_wave(last: u32, acted: bool, turn: u32, team: &[Fighter]) -> bool {
+    turn < last || turn == 1 && last == 1 && acted && whole(team)
+}
+
+/// How many waves `i quest` tells for this quest: "Earth Shrine - Exit: 5NRG 3 battles 10 rank exp". Quests of several
+/// places can share a name, so the row of the list counts first (`listed_waves`).
+fn waves(name: &str, told: &str) -> u32 {
+    let row = told.lines().map(plain).find_map(|l| l.strip_prefix(&plain(name))?.strip_prefix(": ").map(String::from));
+    row.and_then(|r| r.split_once(" battles")?.0.rsplit(' ').next()?.parse().ok()).unwrap_or(0)
+}
+
+/// The same from the row of the list that was opened last, of which the name and the row are kept.
+fn seen_waves(name: &str, listed: &str) -> Option<u32> {
+    listed.split_once('\n').filter(|l| plain(l.0) == plain(name)).and_then(|l| listed_waves(l.1))
+}
+
+/// The same from its row in a list of quests: ".. energy 5 battles 3 difficulty 10".
+fn listed_waves(row: &str) -> Option<u32> {
+    row.split_once(" battles ")?.1.split(' ').next()?.parse().ok()
 }
 
 fn done(wants: &mut [Want], s: &Skill) {
@@ -451,6 +665,17 @@ fn quests(items: &Items) -> Vec<(String, String, (u32, u32))> {
         Some((i.3.clone(), name.to_string(), (a.parse().ok()?, b.parse().ok()?)))
     };
     items.iter().filter_map(one).collect()
+}
+
+/// The esper that a companion should carry: the one that has to be evoked, else any ("") that brings an enemy down.
+fn esper(wants: &[Want]) -> Option<&str> {
+    let of = |w: &'_ Want| match &w.need {
+        Need::Evoke(who) if !who.is_empty() => 2,
+        Need::Evoke(_) | Need::Kill(_, How::Esper) => 1,
+        _ => 0,
+    };
+    let want = wants.iter().max_by_key(|w| of(w)).filter(|w| of(w) > 0)?;
+    Some(if let Need::Evoke(who) = &want.need { who } else { "" })
 }
 
 /// The companion with the most attack, of those whose whole row shows; of those with this esper ("" any),
@@ -575,15 +800,38 @@ impl Walk {
 
 /// What `play` was asked for.
 #[derive(Default)]
-pub struct Order { pub name: String, pub all: bool, pub anyway: bool }
+pub struct Order { pub name: String, pub all: bool, pub anyway: bool, pub plan: bool, pub steal: bool }
 
-/// `fight`: only the battle that is on is played, up to the map.
-struct Quest { name: String, goals: Vec<String>, wants: Vec<Want>, menus: HashMap<String, Vec<Skill>>, since: Instant, turns: u32, walk: Walk, fresh: bool, met: HashSet<String>, fight: bool }
+/// `fight`: only the battle that is on is played, up to the map. `waves`: how many there are, 0 = that is not known, None = not asked yet; `wave`: the
+/// one that is on, `last`: its turn before this one, `acted`: something was done in it, `stolen`: the one in which something was stolen. `took`: see `blow`;
+/// `struck`: the enemy that was struck last, its HP before that, and with which of these. `careful`: how many turns the last wave
+/// was only kept alive. `confuses`: an enemy confuses. `no_thief`: it was said that nobody can steal. `no_items`: what the party
+/// has none of.
+struct Quest { name: String, goals: Vec<String>, wants: Vec<Want>, menus: HashMap<String, Vec<Skill>>, since: Instant, turns: u32, walk: Walk, fresh: bool, met: HashSet<String>, fight: bool, waves: Option<u32>, wave: u32, last: u32, acted: bool, stolen: u32, took: [u32; 2], struck: Option<(String, u32, usize)>, careful: u32, confuses: bool, no_thief: bool, no_items: HashSet<String> }
 
 impl Quest {
     fn new(name: &str, goals: Vec<String>) -> Quest {
         let wants = goals.iter().filter_map(|g| if let Goal::Do(w) = goal(g) { Some(w) } else { None }).collect();
-        Quest { name: name.into(), goals, wants, menus: menus_kept(&std::fs::read_to_string(cached("menus")).unwrap_or_default()), since: Instant::now(), turns: 0, walk: Walk::default(), fresh: false, met: HashSet::new(), fight: false }
+        Quest { name: name.into(), goals, wants, menus: kept_menus(), since: Instant::now(), turns: 0, walk: Walk::default(), fresh: false, met: HashSet::new(), fight: false, waves: None, wave: 0, last: u32::MAX, acted: false, stolen: 0, took: [0; 2], struck: None, careful: 0, confuses: false, no_thief: false, no_items: HashSet::new() }
+    }
+    /// For `resumed`.
+    fn keep_wave(&self) {
+        let _ = std::fs::write(cached("wave"), format!("{} {} {}", self.wave, self.last, self.waves.map_or(String::new(), |n| n.to_string())));
+    }
+    /// What the party on the page before a quest could not do when its menus were seen last. It may have learned it
+    /// since: a kept note about this quest and party lets the next try depart, once, and its menus are read anew.
+    fn refuses(&mut self, page: &Items, steal: bool) -> Option<Want> {
+        let before = std::fs::read_to_string(cached("refused")).unwrap_or_default();
+        let _ = std::fs::remove_file(cached("refused"));
+        let wants: Vec<Want> = self.wants.iter().cloned().chain(steal.then(theft)).collect();
+        let missing = lacking(&wants, page, &self.menus)?.clone();
+        let note = format!("{}: {}", self.name, party(page).join(", "));
+        if note == before {
+            self.menus.retain(|menu, _| !party(page).iter().any(|unit| is_of(menu, unit)));
+            return None;
+        }
+        let _ = std::fs::write(cached("refused"), note);
+        Some(missing)
     }
     /// The one that was begun last, when a battle is on already: what was done for it is not known.
     /// A battle of the story has no objectives, nor has one that was begun by hand long after it.
@@ -591,8 +839,16 @@ impl Quest {
         let file = cached("quest");
         let age = std::fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
         let text = std::fs::read_to_string(&file).ok().filter(|_| age.is_some_and(|a| a < Duration::from_secs(3600))).unwrap_or_default();
+        Quest::resumed(&text, &std::fs::read_to_string(cached("wave")).unwrap_or_default())
+    }
+    /// From its name and goals, and from its wave, its turn and the number of its waves as `turn` left them.
+    fn resumed(text: &str, wave: &str) -> Quest {
         let mut lines = text.lines();
-        Quest::new(lines.next().unwrap_or("this battle"), lines.map(String::from).collect())
+        let quest = Quest::new(lines.next().unwrap_or("this battle"), lines.map(String::from).collect());
+        match wave.split_whitespace().map(|n| n.parse().ok()).collect::<Option<Vec<u32>>>().as_deref() {
+            Some(&[wave, last, ref waves @ ..]) => Quest { wave, last, waves: waves.first().copied(), ..quest },
+            _ => quest,
+        }
     }
 }
 
@@ -617,6 +873,9 @@ impl Session {
         if !listed(self) && !on(self) {
             die("play: open the list of quests first, or name one");
         }
+        if on(self) && order.plan {
+            die("play: this page comes after the start page of a quest: go back to it, or to the list, for plan");
+        }
         if on(self) && !order.name.is_empty() && order.name.parse::<u64>().is_err() && !fits(&Quest::begun().name, &order.name) {
             die("play: a quest is open already: `play` alone goes on with it");
         }
@@ -627,6 +886,9 @@ impl Session {
             let place = list.iter().position(|i| i.3.contains('★')).and_then(|i| list[..i].last()).map(|i| i.3.clone());
             let begun = on(self).then(Quest::begun);
             let name = self.one(order, &tried, begun);
+            if order.plan {
+                return;
+            }
             if !listed(self) {
                 // Begun from its start page: the place is the quest that the tables name for this stage.
                 let known = || self.dev.agent(&format!("ahead;i quest {}", name.replace(';', " "))).split(' ').next().filter(|id| id.parse::<u64>().is_ok()).map(String::from);
@@ -680,6 +942,9 @@ impl Session {
                 let _ = std::fs::remove_file(cached("quest")); // a battle that is begun by hand is another quest
                 return row.unwrap_or_else(|| q.name.clone());
             }
+            if order.plan && ["SupportSelect", "ReadyForMission"].contains(&scene.as_str()) {
+                die("play: this quest has no page with objectives. It has not begun");
+            }
             match scene.as_str() {
                 _ if !quests(&items).is_empty() => {
                     // The oldest one that is open stands lowest.
@@ -690,6 +955,7 @@ impl Session {
                         die(if order.name.is_empty() || order.all { "play: all quests of this list have their stars" } else { "play: this list has no such quest" })
                     };
                     row = Some(q.1.clone());
+                    let _ = std::fs::write(cached("listed"), format!("{}\n{}", q.1, q.0));
                     let at = self.show(&q.0).unwrap_or_else(|| die(&format!("play: {} does not come into view", q.1)));
                     self.tap(at);
                 }
@@ -697,13 +963,22 @@ impl Session {
                     let lines = goal_lines(&items);
                     let goals = goals(&lines, &self.dev.agent(&format!("goals {}", lines.join("|").replace(';', " "))));
                     let name = page_name(&items);
+                    if order.plan {
+                        println!("{name}");
+                        outlook(&goals, &kept_menus()).iter().for_each(|l| println!("- {l}"));
+                        return name;
+                    }
                     let read: Vec<Goal> = goals.iter().map(|g| goal(g)).collect();
                     let unknown: Vec<&str> = read.iter().zip(&goals).filter(|(r, _)| **r == Goal::Unknown).map(|(_, g)| g.as_str()).collect();
                     if !unknown.is_empty() && !order.anyway {
                         die(&format!("play: {name} asks for what I cannot do: {} (play .. anyway plays it without)", unknown.join("; ")));
                     }
                     let _ = std::fs::write(cached("quest"), format!("{name}\n{}", goals.join("\n")));
-                    quest = Some(Quest::new(&name, goals));
+                    // `plan`, or a try that did not depart, may have seen its row in the list.
+                    let waves = std::fs::read_to_string(cached("listed")).ok().and_then(|l| seen_waves(&name, &l));
+                    let begun = Quest { waves, ..Quest::new(&name, goals) };
+                    begun.keep_wave();
+                    quest = Some(begun);
                     let next = at("Next").unwrap_or_else(|| die("play: this quest cannot be started"));
                     self.tap(next);
                 }
@@ -724,6 +999,9 @@ impl Session {
                         self.tap(back);
                         continue;
                     }
+                    if let Some(w) = quest.as_mut().filter(|_| !order.anyway).and_then(|q| q.refuses(&items, order.steal)) {
+                        die(&format!("play: nobody in this party could do this when I saw their menus: {:?}. Not departed: change the party. If they can do it now, or the companion can, the same command departs", w.need));
+                    }
                     let go = items.iter().find(|i| i.3.starts_with("departure")).map(|i| (i.1, i.2)).unwrap_or_else(|| die("play: the party cannot depart"));
                     self.tap(go);
                 }
@@ -743,7 +1021,7 @@ impl Session {
                 b if BATTLES.contains(&b) && fighters(&items).iter().any(|f| f.ready) && at("auto").is_some() && !self.screen.contains('»') => {
                     let q = quest.get_or_insert_with(Quest::begun);
                     q.turns += 1;
-                    self.turn(q, order.anyway);
+                    self.turn(q, order);
                 }
                 "Map" if at("townmenu").is_some() => die("play: this is a town"),
                 "Map" if at("Yes").or_else(|| at("Continue")).is_some() => {
@@ -835,7 +1113,7 @@ impl Session {
 
     /// The best companion of the whole list, brought into view.
     fn companion(&mut self, quest: Option<&Quest>) -> Option<(f32, f32)> {
-        let esper = quest.and_then(|q| q.wants.iter().find_map(|w| if let Need::Evoke(who) = &w.need { Some(who.as_str()) } else { None }));
+        let esper = quest.and_then(|q| esper(&q.wants));
         let rows = self.all_rows();
         let label = &companion(&rows, esper)?.3;
         if let Some((player, unit)) = helper(&rows, label) {
@@ -856,24 +1134,41 @@ impl Session {
     }
 
     /// One turn: what the objectives need first, then everybody at once.
-    fn turn(&mut self, q: &mut Quest, anyway: bool) {
+    fn turn(&mut self, q: &mut Quest, order: &Order) {
+        let anyway = order.anyway;
         let items = parse_screen(&self.screen);
         let mut team = fighters(&items);
+        let turn = items.iter().find_map(|i| i.3.strip_prefix("turn ")?.parse().ok()).unwrap_or(1);
+        q.wave += u32::from(new_wave(q.last, std::mem::take(&mut q.acted), turn, &team));
+        q.last = turn;
+        if !q.wants.is_empty() {
+            q.keep_wave();
+        }
+        q.confuses |= team.iter().any(|f| f.confused);
         let (kill, prey) = hunted(&q.wants, enemies(&items));
-        // Before the enemy that has to fall to a limit burst comes, the gauges are kept for it. Once it
-        // was here and is gone, that is over, though another one may come.
+        // Before the enemy that has to fall to a limit burst comes, the gauges are kept for it, and that of the
+        // espers for one that has to fall to an esper. Once it was here and is gone, that is over, though another
+        // one may come.
         if let (Some((who, _)), Some(_)) = (&kill, &prey) {
             q.met.insert(who.clone());
         }
-        let keep = prey.is_none() && kill.as_ref().is_some_and(|(who, burst)| *burst && !q.met.contains(who));
+        let coming = kill.as_ref().is_some_and(|(who, how)| *how == How::Burst && (prey.is_some() || !q.met.contains(who)));
+        // The burst that ends it counts too. More of them than that are not kept, but used before.
+        let more = coming && q.wants.iter().any(|w| w.need == Need::LimitBurst && w.left > 1);
+        let keep = coming && prey.is_none();
         let orbs = items.iter().find_map(|i| i.3.strip_prefix("evoke gauge ")?.split('/').next()?.parse::<u32>().ok()).unwrap_or(0);
         // The wait for a full gauge takes its time, which has passed when the esper was evoked.
-        let evokes = q.wants.iter().any(|w| matches!(w.need, Need::Evoke(_)));
-        let turns = if evokes || prey.is_some() && kill.as_ref().is_some_and(|k| k.1) { 30 } else { 5 };
+        let evokes = q.wants.iter().any(|w| matches!(w.need, Need::Evoke(_) | Need::Kill(_, How::Esper)));
+        let turns = if evokes || prey.is_some() || q.careful > 0 { 30 } else { 5 };
         let foes = enemies(&items);
+        // What the last blow took.
+        if let Some((who, before, kind)) = q.struck.take() {
+            let hp = foes.iter().find(|e| e.name == who).map_or(before, |e| e.hp);
+            q.took[kind] = q.took[kind].max(before.saturating_sub(hp));
+        }
         // On a map one fight follows the other: cheap skills on all enemies make them short.
         let many = self.screen.starts_with("EncountBattle") && foes.len() > 1;
-        if many || team.iter().any(|f| f.stone || f.hp * 10 < f.most * 7) {
+        if many || order.steal || team.iter().any(|f| f.stone || f.confused || f.hp * 10 < f.most * 7) {
             self.read_menus(q, &team);
         }
         // A menu that was kept from an earlier quest may lack a new spell.
@@ -886,26 +1181,31 @@ impl Session {
             die(&format!("play: {why}. Look up what the enemies do (ffbe i monster NAME /hpN), plan the fight and go on by hand, or play .. anyway"));
         }
         let usable = |w: &Want| w.left > 0 && match w.need {
-            Need::LimitBurst => !keep && team.iter().any(|f| f.lb >= 100),
+            Need::LimitBurst => (!keep || more) && team.iter().any(|f| f.lb >= 100),
             Need::Kill(..) => prey.is_some(),
             Need::Item(_) => false,
             _ => true,
         };
-        let turn = items.iter().find_map(|i| i.3.strip_prefix("turn ")?.parse().ok()).unwrap_or(1);
         let tough = tough(&foes, &team, turn);
         if tough || q.wants.iter().any(usable) {
             self.read_menus(q, &team);
         }
         // What was kept from an earlier quest may be older than a new ability.
         if !q.fresh && impossible(&q.wants, &team, &q.menus).is_some() {
-            q.menus.clear();
+            team.iter().for_each(|f| drop(q.menus.remove(&f.name)));
+            q.fresh = true;
             self.read_menus(q, &team);
         }
         for w in q.wants.iter_mut().filter(|w| w.left > 0) {
             let (Need::Item(name), Some(f)) = (&w.need, team.iter_mut().find(|f| f.ready)) else { continue };
+            if q.no_items.contains(name) {
+                continue;
+            }
             if self.item(f, name) {
                 (w.left, f.ready) = (w.left - 1, false);
-            } else if !anyway {
+            } else if anyway {
+                q.no_items.insert(name.clone()); // it cannot be done, and nothing waits for it
+            } else {
                 die(&format!("play: the item set of the party has no {name}. Leave the quest (menu) and add it (itemedit on the page of the party), or play .. anyway"));
             }
         }
@@ -914,13 +1214,16 @@ impl Session {
         }
         // With `anyway` an enemy that nobody can bring down like that is fought like the others.
         let given_up = |w: &&Want| matches!(&w.need, Need::Kill(who, _) if kill.as_ref().is_some_and(|k| k.0 == *who)) && impossible(std::slice::from_ref(*w), &team, &q.menus).is_some();
-        let (kill, prey, keep) = if q.wants.iter().any(|w| given_up(&w)) { (None, None, false) } else { (kill, prey, keep) };
+        let (kill, prey, keep, coming) = if q.wants.iter().any(|w| given_up(&w)) { (None, None, false, false) } else { (kill, prey, keep, coming) };
         // Somebody brings an ally back, but not the only unit that can bring the end which is asked for. A skill
         // can be shut, for example by silence: then the next one is tried.
-        let end = prey.as_ref().and(kill.as_ref()).map(|k| k.1);
+        // Before the end can come, as with too much HP or an empty gauge, who brings it does what the others do.
+        let end = prey.as_ref().zip(kill.as_ref()).map(|(prey, k)| (prey, k.1)).filter(|(prey, how)| !held(prey, &team, *how) && (*how != How::Esper || orbs >= 10)).map(|e| e.1);
         let (mut mended, mut tried) = (None, false);
+        let frail = prey.as_ref().is_some_and(|p| !sturdy(p.hp, &team));
         for _ in 0..2 {
-            let menders = if self.calm() { mend(&team, &q.menus, &q.goals, only(&team, &q.menus, end)) } else { Vec::new() };
+            let ender = self.ender(q, &team, end, frail);
+            let menders = if self.calm() { mend(&team, &q.menus, &q.goals, ender) } else { Vec::new() };
             tried |= !menders.is_empty();
             mended = menders.iter().find(|(i, skill)| self.cast(q, &team[*i], skill)).cloned();
             // A kept menu that has changed is forgotten by now: the new one may have the skill.
@@ -935,38 +1238,85 @@ impl Session {
         } else if let Some(f) = team.iter().find(|f| f.hp == 0).filter(|_| tried && !anyway) {
             die(&format!("play: {} is down and cannot be revived now. Go on by hand, or play .. anyway", f.name.rsplit_once(' ').map_or("", |n| n.0)));
         }
+        if order.steal && !q.no_thief && impossible(&[theft()], &team, &q.menus).is_some() {
+            println!("play: nobody here can steal");
+            q.no_thief = true;
+        }
+        if order.steal && q.stolen != q.wave && self.calm() {
+            let thief = options(&team, &q.menus, &q.goals, &|s| theft().need.met(s)).into_iter().map(|o| (o.0, o.1)).next();
+            for (i, skill) in chosen(&team, &q.menus, thief.into_iter().collect()) {
+                if self.cast(q, &team[i], &skill) {
+                    done(&mut q.wants, &skill);
+                    (team[i].ready, q.stolen) = (false, q.wave);
+                }
+            }
+        }
         // The limit bursts wait for the enemy that has to fall to one. What else is to be done comes
         // before its end, but not from the only unit that can bring it.
         // One that has to fall to magic lets a limit burst pass while it is far from its end.
         let filling = filling(orbs, &q.wants, &team, &q.menus);
-        let save = keep || filling || prey.as_ref().is_some_and(|p| kill.as_ref().is_some_and(|k| k.1) || !sturdy(p.hp, &team));
+        // More bursts than the one that ends it come before it, or while it has too much HP to fall to them.
+        let save = keep && !more || filling || prey.as_ref().is_some_and(|p| kill.as_ref().is_some_and(|k| k.1 == How::Burst) && !(more && held(p, &team, How::Burst)) || !sturdy(p.hp, &team));
         let saving = |save: bool| q.goals.iter().cloned().chain(save.then(|| "no limit bursts".to_string())).collect::<Vec<_>>();
-        let (goals, tactics) = (saving(save), saving(keep));
-        let now: Vec<Want> = q.wants.iter().filter(|w| !filling || !matches!(w.need, Need::Evoke(_))).cloned().collect();
+        let (goals, tactics, sparing) = (saving(save), saving(keep), saving(true));
+        // A full gauge is kept for the enemy that has to fall to an esper, like the bursts, until it is hurt enough.
+        let kept = kill.as_ref().is_some_and(|(who, how)| *how == How::Esper && prey.as_ref().map_or(!q.met.contains(who), |p| held(p, &team, How::Esper)));
+        let now: Vec<Want> = q.wants.iter().filter(|w| !(filling || kept) || !matches!(w.need, Need::Evoke(_))).cloned()
+            .map(|w| if coming && w.need == Need::LimitBurst { Want { left: w.left.saturating_sub(1), ..w } } else { w }).collect();
         let mut steps = plan(&now, &team, &q.menus, &goals);
-        let ender = only(&team, &q.menus, end);
+        let ender = self.ender(q, &team, end, frail);
         steps.retain(|(i, k)| ender != Some(*i) || q.menus[&team[*i].name][*k].esper);
         for (i, skill) in chosen(&team, &q.menus, steps) {
             if self.cast(q, &team[i], &skill) {
                 done(&mut q.wants, &skill);
                 team[i].ready = false;
+                if let (Some(prey), Some((_, how))) = (&prey, &kill) {
+                    if ends(&skill, *how) && self.fell(q, prey) {
+                        return; // the next call sees who is left
+                    }
+                }
             }
         }
-        // The enemy that has to fall may be the last one: the esper comes before its end. Without area
-        // skills only the weakest strikes it (`finish`), which gives most orbs for its HP.
-        let fills = filling && (prey.is_none() || !fillers(&team, &q.menus, &q.goals).is_empty() && far(&q.wants, &foes, &team));
-        if let (Some(prey), Some((_, burst)), false) = (prey, kill, fills) {
+        // What was done may have ended the wave: the next one is for the next call, which counts it.
+        let shown = parse_screen(&self.screen);
+        let now = shown.iter().find_map(|i| i.3.strip_prefix("turn ")?.parse().ok()).unwrap_or(turn);
+        if q.acted && new_wave(turn, true, now, &fighters(&shown)) {
+            return;
+        }
+        let last = self.waits(q, &team, end, frail);
+        // The enemy that has to fall may be the last one: the esper comes before its end. When a
+        // blow of everybody could take it, or there are no area skills, `finish` fills the gauge with more care.
+        let fills = filling && (prey.is_none() || !fillers(&team, &q.menus, &q.goals).is_empty() && far(&q.wants, &enemies(&shown), &team, q.took));
+        if let (Some(prey), Some((_, how)), false) = (prey, kill, fills) {
             // Healing goes on, but not by the only unit that can bring the end.
-            if let Some((i, k)) = heal(&team, &q.menus, &q.goals).filter(|(i, _)| self.fights() && only(&team, &q.menus, end) != Some(*i)) {
-                let skill = q.menus[&team[i].name][k].clone();
-                team[i].ready = !self.cast(q, &team[i], &skill);
-            }
+            let ender = self.ender(q, &team, end, frail);
+            self.somebody_heals(q, &mut team, ender);
             if self.fights() {
                 // Near its end each blow may be the last one, so then it is the one that is asked for.
-                self.finish(q, &team, &prey, burst, filling && prey.hp * 3 > prey.most);
+                let prey = enemies(&parse_screen(&self.screen)).into_iter().find(|e| e.name == prey.name).unwrap_or(prey);
+                let spare = filling && prey.hp * 3 > prey.most || how == How::Esper && orbs < 10 || last;
+                q.careful += u32::from(last && !held(&prey, &team, how));
+                self.finish(q, &team, &prey, how, spare, if filling || how == How::Esper { ORBS } else { 0 });
             }
             return;
         }
+        // What was done for the objectives in this turn has hurt the enemies already.
+        let strongest = enemies(&parse_screen(&self.screen)).into_iter().max_by_key(|e| e.hp);
+        if let Some(foe) = strongest.filter(|_| last && self.calm()) {
+            let blow = blow_of_all(&foe, &team, q.took);
+            if blow != Blow::Everybody {
+                q.careful += 1;
+                self.somebody_heals(q, &mut team, None);
+                if self.calm() {
+                    self.strike_gently(q, &team, blow, &foe, if fills { ORBS } else { 0 });
+                }
+                return;
+            }
+            // Far from its end: an ordinary turn. One for the gauge of the espers tells nothing about such turns.
+            q.struck = (!fills && whole(&team) && self.aimed(&foe)).then_some((foe.name, foe.hp, 0));
+        }
+        // Bursts take more than the turns before have shown.
+        let tactics = if last { sparing } else { tactics };
         if fills && self.calm() {
             self.fill(q, &mut team);
         } else {
@@ -981,13 +1331,106 @@ impl Session {
         if !self.calm() || team.iter().all(|f| !f.ready) {
             return;
         }
+        q.acted = true;
+        self.act(&team, if fills { ORBS } else { 2 }, q.confuses);
+    }
+
+    /// The only unit that can bring the end which is asked for now. While the last wave waits, no end comes, and that unit is
+    /// free for the rest.
+    fn ender(&self, q: &mut Quest, team: &[Fighter], end: Option<How>, frail: bool) -> Option<usize> {
+        only(team, &q.menus, end).filter(|_| !self.waits(q, team, end, frail))
+    }
+
+    /// Whether this is the last wave, which must not fall while something is still to be done in it. Not for ever: it may be
+    /// out of MP. `frail`: the enemy that has to fall in a certain way would fall to a limit burst now, so these are over.
+    fn waits(&self, q: &mut Quest, team: &[Fighter], end: Option<How>, frail: bool) -> bool {
+        let enders = end.map_or(0, |how| team.iter().filter(|f| f.ready && shot(f, &q.menus, how).is_some()).count() as u32);
+        let by_the_way = |w: &Want| end.is_some_and(|how| how.meets(&w.need) && (how == How::Burst || w.left <= enders.max(1)));
+        let over = |w: &Want| match &w.need {
+            Need::Kill(..) => true,
+            Need::Item(name) => q.no_items.contains(name),
+            Need::LimitBurst => frail,
+            _ => false,
+        };
+        let open = q.wants.iter().any(|w| w.left > 0 && !over(w) && !by_the_way(w) && impossible(std::slice::from_ref(w), team, &q.menus).is_none());
+        if !open || q.careful >= 20 || !self.screen.starts_with("WaveBattle") {
+            return false;
+        }
+        let many = *q.waves.get_or_insert_with(|| waves(&q.name, &self.dev.agent(&format!("ahead;i quest {}", q.name.replace(';', " ")))));
+        (1..=q.wave).contains(&many)
+    }
+
+    /// Everybody who is ready acts: ordinary attacks on the frames that chain them, commands that were chosen `apart`
+    /// frames from each other. `first`: the companion before the others, as an enemy confuses: the strongest unit is
+    /// the greatest danger for the party, and may not come to strike for it again.
+    fn act(&mut self, team: &[Fighter], apart: u32, first: bool) {
         // Who got a skill or guards has another command now.
         let now = fighters(&parse_screen(&self.screen));
-        let (strike, other): (Vec<&Fighter>, Vec<&Fighter>) = team.iter().filter(|f| f.ready).partition(|f| now.iter().any(|n| n.name == f.name && n.strikes));
-        let frames = [self.chain(&strike), at_once(other.len())].concat();
-        let taps: String = strike.iter().chain(&other).zip(frames).map(|(f, t)| format!(" {} {} {t}", f.at.0, f.at.1)).collect();
-        self.push(Step::Agent(format!("x{taps}")));
+        let (strike, other): (Vec<&Fighter>, Vec<&Fighter>) = team.iter().filter(|f| f.ready).partition(|f| now.iter().any(|n| n.at == f.at && n.strikes));
+        let frames = [self.chain(&strike), (0..other.len() as u32).map(|n| apart * n).collect()].concat();
+        let companion = helper_now(team).filter(|_| first).map(|i| team[i].at);
+        let leads = |f: &Fighter| companion == Some(f.at);
+        let wait = if strike.iter().chain(&other).any(|f| leads(f)) { 60 } else { 0 };
+        let mut taps: Vec<(u32, (f32, f32))> = strike.iter().chain(&other).zip(frames).map(|(f, t)| (if leads(f) { 0 } else { t + wait }, f.at)).collect();
+        if wait > 0 {
+            taps.sort_by_key(|t| t.0);
+        }
+        self.push(Step::Agent(format!("x{}", taps.iter().map(|(t, at)| format!(" {} {} {t}", at.0, at.1)).collect::<String>())));
         self.flush();
+    }
+
+    /// A blow on an enemy that must not fall yet; `apart`: see `act`.
+    fn strike_gently(&mut self, q: &mut Quest, team: &[Fighter], blow: Blow, foe: &Enemy, apart: u32) {
+        let mut ready: Vec<usize> = (0..team.len()).filter(|i| team[*i].ready).collect();
+        if ready.is_empty() {
+            return; // all did something for the objectives
+        }
+        q.acted = true;
+        if blow == Blow::Weakest {
+            return self.weakest(team, &ready.iter().map(|i| &team[*i]).collect::<Vec<_>>());
+        }
+        // A turn of a part of them tells nothing about the next one.
+        let whole = whole(team);
+        // The companion may take more than all the others: it strikes only what is very far from its end.
+        let companion = helper_now(team).filter(|_| blow == Blow::Volley || !far_off(foe, team));
+        let own = |i: &usize| companion != Some(*i);
+        let mut strikes = chosen(team, &q.menus, fillers(team, &q.menus, &q.goals));
+        strikes.retain(|(i, skill)| own(i) && (blow == Blow::Everybody || cheap(&team[*i], skill)));
+        if blow == Blow::Volley {
+            ready = if strikes.is_empty() { weak(team) } else { strikes.iter().map(|s| s.0).collect() };
+        }
+        ready.retain(own);
+        if blow == Blow::Volley && strikes.is_empty() {
+            ready.truncate(2);
+        }
+        let by_skill = blow == Blow::Volley && !strikes.is_empty();
+        self.strike_with(q, team, &ready, strikes);
+        if self.calm() {
+            q.struck = (whole && (by_skill || self.aimed(foe))).then(|| (foe.name.clone(), foe.hp, usize::from(blow == Blow::Volley)));
+            self.act(team, apart, q.confuses && blow == Blow::Everybody);
+        }
+    }
+
+    /// Whether attacks go to this enemy: only then their damage tells about a turn against it.
+    fn aimed(&self, foe: &Enemy) -> bool {
+        let foes = enemies(&parse_screen(&self.screen));
+        foes.len() == 1 || foes.iter().any(|e| e.target && e.name == foe.name)
+    }
+
+    /// Of those who are left only the weakest of the team strikes, the others guard.
+    fn weakest(&mut self, team: &[Fighter], left: &[&Fighter]) {
+        let weakest = weak(team).first().map(|i| team[*i].at);
+        for f in left {
+            if weakest != Some(f.at) {
+                self.guard(f);
+            }
+            self.push(Step::Agent(format!("t {} {}", f.at.0, f.at.1)));
+        }
+        self.flush();
+    }
+
+    fn guard(&mut self, f: &Fighter) {
+        self.push(Step::Agent(format!("s {} {} {} {} 200", f.at.0, f.at.1, f.at.0, f.at.1 + 150.0)));
     }
 
     /// The frames at which the ordinary attacks of these units chain best. They are kept for each
@@ -1012,20 +1455,29 @@ impl Session {
     /// A turn to fill the gauge of the espers: one heals when somebody needs it, who can fill the gauge
     /// strikes, the others guard. When nobody can fill it, everybody attacks.
     fn fill(&mut self, q: &mut Quest, team: &mut [Fighter]) {
-        if let Some((i, k)) = heal(team, &q.menus, &q.goals) {
-            let skill = q.menus[&team[i].name][k].clone();
+        self.somebody_heals(q, team, None);
+        let fillers = chosen(team, &q.menus, fillers(team, &q.menus, &q.goals));
+        if self.calm() && !fillers.is_empty() {
+            let strikers: Vec<usize> = fillers.iter().map(|s| s.0).collect();
+            self.strike_with(q, team, &strikers, fillers);
+        }
+    }
+
+    /// One heals at once when somebody needs it, but not the unit `ender`.
+    fn somebody_heals(&mut self, q: &mut Quest, team: &mut [Fighter], ender: Option<usize>) {
+        let healer = heal(team, &q.menus, &q.goals).filter(|(i, _)| self.fights() && ender != Some(*i));
+        for (i, skill) in chosen(team, &q.menus, healer.into_iter().collect()) {
             team[i].ready = !self.cast(q, &team[i], &skill);
-            if !self.calm() {
-                return;
-            }
         }
-        let fillers = fillers(team, &q.menus, &q.goals);
-        for (_, f) in team.iter().enumerate().filter(|(i, f)| f.ready && !fillers.is_empty() && fillers.iter().all(|s| s.0 != *i)) {
-            self.push(Step::Agent(format!("s {} {} {} {} 200", f.at.0, f.at.1, f.at.0, f.at.1 + 150.0)));
-        }
-        for (i, skill) in chosen(team, &q.menus, fillers) {
+    }
+
+    /// These units get their commands, some of them a skill; the others guard.
+    fn strike_with(&mut self, q: &mut Quest, team: &[Fighter], strikers: &[usize], skills: Vec<(usize, Skill)>) {
+        (0..team.len()).filter(|i| team[*i].ready && !strikers.contains(i)).for_each(|i| self.guard(&team[i]));
+        for (i, skill) in skills {
             self.prepare(q, &team[i], &skill);
         }
+        self.flush();
     }
 
     /// Learn the menus of the units that are not known yet, and keep them for the next quest.
@@ -1077,6 +1529,7 @@ impl Session {
     /// Choose a skill in the menu of a unit and use it.
     fn cast(&mut self, q: &mut Quest, f: &Fighter, skill: &Skill) -> bool {
         let there = self.prepare(q, f, skill);
+        q.acted |= there;
         if there {
             self.tap(f.at);
         }
@@ -1111,11 +1564,13 @@ impl Session {
         BATTLES.iter().any(|b| self.screen.starts_with(b))
     }
 
-    /// A turn against the enemy that has to fall to a limit burst (or to magic). Who can, uses it, the
-    /// companion first, who is the strongest. Until somebody can, everybody fights the other enemies,
-    /// and when there are none only the weakest strikes it, to fill the gauges. `spare`: not yet.
-    fn finish(&mut self, q: &mut Quest, team: &[Fighter], prey: &Enemy, burst: bool, spare: bool) {
-        let shot = |f: &Fighter, q: &Quest| if spare { None } else { shot(f, &q.menus, burst) };
+    /// A turn against the enemy that has to fall in a certain way. Who can, does it, the companion first, who is
+    /// the strongest, but not before a strong enemy is hurt enough (`limit`). Until then everybody fights the other
+    /// enemies, and when there are none this one, as hard as it can stand (`blow`). `spare`: not yet. `apart`: see `act`.
+    fn finish(&mut self, q: &mut Quest, team: &[Fighter], prey: &Enemy, how: How, spare: bool, apart: u32) {
+        q.acted = true;
+        let hold = held(prey, team, how);
+        let shot = |f: &Fighter, q: &Quest| if spare || hold { None } else { shot(f, &q.menus, how) };
         let mut left: Vec<&Fighter> = team.iter().filter(|f| f.ready).collect();
         // Another one that has to fall in such a way is not struck down by the way.
         let next: Vec<String> = kills(&q.wants).filter(|(who, _)| !prey.name.contains(who.as_str())).map(|(who, _)| who.clone()).collect();
@@ -1134,11 +1589,18 @@ impl Session {
                 }
                 return;
             }
+            if !prey.target {
+                self.tap(prey.at);
+            }
+            // Another one that has to fall in its own way gets its part of a blow on all enemies.
+            let foes = enemies(&parse_screen(&self.screen));
+            let rest = foes.iter().filter(|e| e.name != prey.name && next.iter().any(|n| e.name.contains(n))).map(|e| blow(e.hp, e.most, team, q.took, 0));
+            let blow = rest.fold(blow(prey.hp, prey.most, team, q.took, if hold { limit(how) } else { 100 }), Ord::max);
+            return self.strike_gently(q, team, blow, prey, apart);
         }
         if !prey.target {
             self.tap(prey.at);
         }
-        let there = |s: &Session| s.fights() && enemies(&parse_screen(&s.screen)).iter().any(|e| e.name == prey.name);
         for f in team.iter().rev().filter(|f| f.ready) {
             let Some(skill) = shot(f, q) else { continue };
             if !self.cast(q, f, &skill) {
@@ -1146,19 +1608,20 @@ impl Session {
             }
             done(&mut q.wants, &skill);
             left.retain(|l| l.at != f.at);
-            if !there(self) {
-                q.wants.iter_mut().filter(|w| matches!(&w.need, Need::Kill(who, _) if prey.name.contains(who.as_str()))).for_each(|w| w.left = 0);
+            if self.fell(q, prey) {
                 return;
             }
         }
-        let weakest = left.iter().min_by_key(|f| f.most).map(|f| f.at);
-        for f in left {
-            if weakest != Some(f.at) {
-                self.push(Step::Agent(format!("s {} {} {} {} 200", f.at.0, f.at.1, f.at.0, f.at.1 + 150.0))); // guards
-            }
-            self.push(Step::Agent(format!("t {} {}", f.at.0, f.at.1)));
+        self.weakest(team, &left);
+    }
+
+    /// Whether the enemy is gone after the blow that was to bring it down: then that is done.
+    fn fell(&self, q: &mut Quest, prey: &Enemy) -> bool {
+        let there = self.fights() && enemies(&parse_screen(&self.screen)).iter().any(|e| e.name == prey.name);
+        if !there {
+            q.wants.iter_mut().filter(|w| matches!(&w.need, Need::Kill(who, _) if prey.name.contains(who.as_str()))).for_each(|w| w.left = 0);
         }
-        self.flush();
+        !there
     }
 
     fn menu(&mut self, (x, y): (f32, f32)) {
@@ -1234,9 +1697,10 @@ mod tests {
             ("evoke siren and ifrit", Goal::Unknown),
             ("evoke titan & lakshmi", Goal::Unknown),
             ("evoke an esper 2 times or more", Goal::Unknown),
-            ("defeat the chimera with a limit burst", want(Need::Kill("chimera".into(), true), 1)),
-            ("defeat siren using magic", want(Need::Kill("siren".into(), false), 1)),
-            ("defeat the flamesblade with an esper", Goal::Unknown),
+            ("defeat the chimera with a limit burst", want(Need::Kill("chimera".into(), How::Burst), 1)),
+            ("defeat siren using magic", want(Need::Kill("siren".into(), How::Magic), 1)),
+            ("defeat the flamesblade with an esper", want(Need::Kill("flamesblade".into(), How::Esper), 1)),
+            ("defeat the flamesblade with a counter", Goal::Unknown),
             ("defeat 2 glacial sculptures with a limit burst", Goal::Unknown),
             ("defeat the red, blue, and orange wings with a limit burst", Goal::Unknown),
             ("clear all stages in the area", Goal::Free),
@@ -1330,6 +1794,9 @@ mod tests {
         assert_eq!([acted("Santa Roselia LB0% 1500/1564 6"), acted("Santa Roselia LB0% 0/1564 95"), acted("Santa Roselia LB0% 9/1564 petrify 95")], [(false, false); 3]);
         let hurt = fighters(&items(&["Santa Roselia LB0% 1500/1564 95 cmd=attack", "Rain LB5% 0/900 9"]));
         assert_eq!(heal(&hurt, &menus, &[]), None, "nobody heals the dead");
+        let burst = menu(&["Celestial Healing Restore HP and cure poison, silence, and confusion for all allies +LB"]);
+        let mad = |lb: u32| mend(&fighters(&items(&[&format!("Santa Roselia LB{lb}% 1500/1564 95 cmd=attack"), "Rain LB5% 500/900 confusion 2t 9"])), &HashMap::from([("Santa Roselia 1564".to_string(), burst.clone())]), &[], None).len();
+        assert_eq!((mad(100), mad(99)), (1, 0), "a full gauge cures confusion");
         assert_eq!(whom("cure restore hp for one ally", &team("Rain LB5% 500/900 9")).unwrap().name, "Cecil 900");
     }
 
@@ -1342,7 +1809,7 @@ mod tests {
         let (first, second, target) = (menu(&format!("~{raise}")), menu(raise), format!("BattleMagicTargetSelectScene 900 1600\n{units}"));
         let turn = |rosa: &str, lid: &str| {
             let screen = std::cell::RefCell::new(battle.clone());
-            let next = [("s 100 1200 350", first.clone()), ("s 700 1200 950", second.clone()), ("Key(4)", battle.clone()), ("t 450 400", target.clone()), ("t 400 1200", battle.clone())];
+            let next = [("s 100 1200 350", first.clone()), ("s 700 1200 950", second.clone()), ("Key(4)", battle.clone()), ("t 450 400", target.clone()), ("t 400 1200", battle.clone()), ("t 700 1200", battle.replace("700/700 50 cmd=attack", "700/700 50"))];
             let (mut s, asked) = crate::fake::game(&battle, move |cmd| {
                 if let Some((_, page)) = next.iter().find(|n| cmd.contains(n.0)) {
                     *screen.borrow_mut() = page.clone();
@@ -1351,7 +1818,7 @@ mod tests {
             });
             let own = |unit: &str, raise: &str| (unit.to_string(), skill(raise).into_iter().collect());
             let mut q = Quest { menus: HashMap::from([own("Rosa 800", rosa), own("Lid 700", lid), own("Rain 900", "")]), ..Quest::new("", vec!["use white magic".into()]) };
-            s.turn(&mut q, false);
+            s.turn(&mut q, &Order::default());
             assert_eq!(q.wants[0].left, 0, "it counts for the objective");
             let asked = asked.borrow();
             asked.iter().flat_map(|a| a.split(';')).filter(|c| ["s ", "t ", "x ", "Key"].iter().any(|w| c.starts_with(w))).map(String::from).collect::<Vec<_>>()
@@ -1362,13 +1829,336 @@ mod tests {
         assert_eq!(turn("", ""), [&[rosa, "Key(4)", lid, "Key(4)", rosa, "Key(4)", lid], &cast[..]].concat(), "kept menus without the spell are read again before the end");
         let opens = |screen: String| {
             let (mut s, asked) = crate::fake::game(&screen.clone(), move |_| screen.clone());
-            s.turn(&mut Quest { menus: HashMap::new(), ..Quest::new("", Vec::new()) }, false);
+            s.turn(&mut Quest { menus: HashMap::new(), ..Quest::new("", Vec::new()) }, &Order::default());
             let asked = asked.borrow();
             asked.iter().any(|a| a.contains("s 100"))
         };
         let well = battle.replace("0/900 9", "900/900 9");
         let two = well.replace("4 700 1540 auto", "4 700 300 Wasp 40/40\n5 700 1540 auto");
         assert_eq!([opens(well), opens(two.replace("Encount", "Wave")), opens(two)], [false, false, true], "menus open for several enemies on a map");
+    }
+
+    #[test]
+    fn an_enemy_that_must_not_fall_yet_is_struck_as_hard_as_it_can_stand() {
+        let team = fighters(&items(&["Rain LB0% 1000/1000 9", "Edgar LB0% 500/500 9"])); // 750 HP on average
+        assert_eq!([(20_000, 45), (17_000, 45), (2300, 100), (2200, 100)].map(|(hp, limit)| blow(hp, 20_000, &team, [0, 0], limit)), [Blow::Everybody, Blow::Volley, Blow::Volley, Blow::Weakest]);
+        // Once it is known what a turn takes, that counts with half of it more.
+        assert_eq!([12_100, 12_000].map(|hp| blow(hp, 20_000, &team, [2000, 0], 45)), [Blow::Everybody, Blow::Volley]);
+        assert_eq!([15_001, 15_000].map(|hp| blow(hp, 20_000, &team, [0, 1000], 45)), [Blow::Everybody, Blow::Volley], "a volley tells about everybody");
+        assert_eq!([301, 300].map(|hp| blow(hp, 20_000, &team, [0, 200], 100)), [Blow::Volley, Blow::Weakest]);
+        assert_eq!(blow(4_000_000_000, 4_000_000_000, &team, [0, 0], 45), Blow::Everybody);
+    }
+
+    #[test]
+    fn a_wave_is_known_by_its_first_turn() {
+        let team = |rain: &str| fighters(&items(&["Edgar LB0% 500/500 9 cmd=attack", rain]));
+        let (ready, acted) = (team("Rain LB0% 9/9 9 cmd=attack"), team("Rain LB0% 9/9 9"));
+        assert!(new_wave(u32::MAX, false, 1, &ready) && new_wave(3, true, 1, &acted), "the first one, and a lower turn");
+        assert!(new_wave(1, true, 1, &ready) && new_wave(1, true, 1, &team("Rain LB0% 0/9 9")) && new_wave(1, true, 1, &team("Rain LB0% 9/9 paralysis 2t 9")), "a wave that took one turn");
+        assert!(!new_wave(1, true, 1, &acted) && !new_wave(1, false, 1, &ready) && !new_wave(1, true, 2, &ready) && !new_wave(4, true, 4, &ready), "a tap that got lost");
+        let told = "11101 quest Earth Shrine\nEarth Shrine - Exit: 5NRG 3 battles 10 rank exp\nobjectives: No items\nEarth Shrine: 5NRG 1 battles 9 rank exp\n";
+        assert_eq!(["Earth Shrine - Exit", "Earth Shrine", "Earth", "this battle"].map(|name| waves(name, told)), [3, 1, 0, 0]);
+        assert_eq!(waves("Darkness\u{2019}s Influence", "Darkness's Influence: 5NRG 2 battles"), 2);
+        assert_eq!(["★0/3 Earth Shrine - Exit energy 5 battles 3 difficulty 10", "★0/3 700 Years energy 5"].map(listed_waves), [Some(3), None]);
+        let kept = "Suzume\u{2019}s Hill\n★0/3 Suzume\u{2019}s Hill energy 5 battles 4";
+        assert_eq!(["Suzume's Hill", "Suzume's", ""].map(|name| seen_waves(name, kept)), [Some(4), None, None]);
+    }
+
+    #[test]
+    fn a_quest_that_is_taken_up_again_goes_on_in_its_wave() {
+        let quest = |wave: &str| Quest::resumed("Earth Shrine\nuse magic\n", wave);
+        assert_eq!([quest("2 5 3"), quest("2 5 "), quest(""), quest("2")].map(|q| (q.wants.len(), q.wave, q.last, q.waves)), [(1, 2, 5, Some(3)), (1, 2, 5, None), (1, 0, u32::MAX, None), (1, 0, u32::MAX, None)]);
+        assert_eq!(Quest::resumed("", "").name, "this battle");
+    }
+
+    #[test]
+    fn what_the_party_cannot_do_is_known_before_the_quest() {
+        let menu = |l: &[&str]| skills(&items(&[&["mp 99"], l].concat()));
+        let menus = HashMap::from([
+            ("Edgar 670".to_string(), menu(&["Tools Damage all enemies +LB", "Auto Crossbow Damage all enemies mp 3"])),
+            ("Rosa 800".to_string(), menu(&["Banish Light damage to one enemy mp 3 white 2", "Prayer Restore HP for all allies +LB"])),
+        ]);
+        let page = |more: &[&str]| items(&[&["Edgar lv 60", "Edgar lv 40"], more, &["Companion", "Zack lv 90"]].concat());
+        let want = |goal: &str| Quest::new("", vec![goal.into()]).wants;
+        let lacks = |goal: &str, more: &[&str]| lacking(&want(goal), &page(more), &menus).is_some();
+        assert!(lacks("use magic", &[]) && !lacks("use magic", &["Rosa lv 50"]) && !lacks("use magic", &["Rosa lv 50", "Cid lv 1"]));
+        assert!(lacks("deal fire damage to an enemy", &["Rosa lv 50", "no esper"]) && !lacks("use a limit burst", &[]) && !lacks("use an item", &[]));
+        assert!(lacks("evoke an esper", &["empty slot", "Party 10", "no esper", "no esper"]) && !lacks("evoke an esper", &["no esper", "Ifrit 18"]));
+        assert!(lacks("defeat golem with an esper", &["no esper"]) && !lacks("defeat golem with an esper", &["Ifrit 18"]));
+        assert!(lacks("evoke siren", &["Ifrit 18"]) && !lacks("evoke siren", &["Siren 21"]) && !lacks("evoke siren", &["Siren 1 lv"]), "a new esper stands on the page");
+        assert!(!lacks("use magic", &["Cid lv 1"]), "his menu is not known");
+        let _game = crate::fake::script("", &[]); // its own folder for files
+        let mut quest = Quest { menus: menus.clone(), ..Quest::new("Woods", vec!["use magic".into()]) };
+        let magic = want("use magic").pop();
+        assert_eq!((quest.refuses(&page(&[]), false), quest.menus.len()), (magic.clone(), 2));
+        assert_eq!(quest.refuses(&page(&["Edgar lv 9"]), false), magic, "another party");
+        assert_eq!((quest.refuses(&page(&["Edgar lv 9"]), false), quest.menus.len()), (None, 1), "the same command departs and reads their menus again");
+        quest.menus = menus.clone();
+        assert_eq!(quest.refuses(&page(&["Edgar lv 9"]), false), magic, "it departs once");
+        assert_eq!(Quest { menus: menus.clone(), ..Quest::new("", Vec::new()) }.refuses(&page(&[]), true), Some(theft()));
+        let esper_of = |goals: &[&str]| esper(&Quest::new("", goals.iter().map(|g| g.to_string()).collect()).wants).map(String::from);
+        assert_eq!(esper_of(&["evoke siren", "evoke an esper"]).as_deref(), Some("siren"));
+        assert_eq!([esper_of(&["defeat golem with an esper", "evoke siren"]), esper_of(&["defeat golem with an esper"]), esper_of(&["use magic"])], [Some("siren".into()), Some("".into()), None]);
+        assert_eq!(outlook(&["no continues", "use magic", "evoke siren", "defeat the ochu with a limit burst", "use an item", "dance"].map(String::from), &menus), [
+            "no continues: nothing to do", "use magic: Rosa", "evoke siren: nobody whose menu is known", "defeat the ochu with a limit burst: Edgar", "use an item: from the item set of the party", "dance: NOT COVERED",
+        ]);
+    }
+
+    #[test]
+    fn a_plan_is_only_shown() {
+        let page = "MissionChallengeScene 900 1600\n0 90 270 return\n1 450 270 Latius Woods - Central\n2 100 400 mission +selected\n3 450 500 Initial Completion Reward\n4 450 600 Use Blizzard Lapis x 20\n5 450 1500 Next\n";
+        let (mut s, asked) = crate::fake::game(page, move |_| page.into());
+        s.play(&Order { plan: true, ..Order::default() });
+        assert_eq!(*asked.borrow(), ["goals Use Blizzard Lapis x 20"], "nothing is tapped");
+    }
+
+    /// The taps of one turn of play against this enemy, whose fight is on.
+    fn against(foe: &str, units: &[&str], mut q: Quest, order: &Order) -> (Vec<String>, Quest) {
+        let menu = "BattleAbilityMenuScene 900 1600\n0 450 200 mp 60\n1 450 400 Auto Crossbow Damage all enemies mp 3\n2 450 500 Tools Damage all enemies +LB\n3 450 600 Steal Steal an item from one enemy mp 4\n4 450 700 Hellfire Deal fire damage to all Ifrit enemies\n5 450 800 Cura Restore HP for all allies mp 7 white 3\n6 450 900 Raise Revive all KO'd allies mp 9 white 4\n7 450 1000 Banish Light damage to one enemy mp 3 white 2\n8 90 1500 list_return\n";
+        // A swipe to the side opens the menu of a unit, one down makes it guard, a tap on a skill gives it a command,
+        // one on the unit lets it act.
+        let mut units: Vec<String> = units.iter().map(|u| u.to_string()).collect();
+        let foe = std::cell::RefCell::new(foe.to_string());
+        let battle = move |units: &[String], burst: bool| {
+            if burst {
+                foe.replace_with(|f| f.replace("Gol 500/900", "Hornet 90/130").replace("4000/4000", "900/4000").replace("turn 4", "turn 1"));
+            }
+            let rows: String = units.iter().enumerate().map(|(n, u)| format!("{} {} 1200 {u}\n", n + 1, 100 * (n + 1))).collect();
+            format!("WaveBattleScene 900 1600\n0 450 300 {} +target\n{rows}9 700 1540 auto\n", foe.borrow())
+        };
+        let first = battle(&units, false);
+        let state = std::cell::RefCell::new((first.clone(), 0, std::mem::take(&mut units)));
+        let (mut s, asked) = crate::fake::game(&first, move |cmd| {
+            if cmd.starts_with("ahead;i quest ") {
+                return "1 quest Woods\nWoods - North: 5NRG 1 battles\nWoods - South: 5NRG 2 battles\n".into();
+            }
+            let (screen, open, units) = &mut *state.borrow_mut();
+            for c in cmd.split(';') {
+                let words: Vec<&str> = c.split(' ').collect();
+                match words[..] {
+                    ["s", x, _, _, "1350", _] => {
+                        let n = x.parse::<usize>().unwrap() / 100 - 1;
+                        units[n] = units[n].replace("cmd=attack", "cmd=guard");
+                    }
+                    ["s", x, "1200", ..] => (*screen, *open) = (menu.into(), x.parse::<usize>().unwrap() / 100 - 1),
+                    ["t", "450", skill @ ("400" | "500" | "600" | "700" | "800" | "900" | "1000")] => {
+                        units[*open] = units[*open].replace("cmd=attack", "cmd=ability");
+                        *screen = battle(units, ["500", "700"].contains(&skill));
+                    }
+                    ["t", x, "1200"] => {
+                        let n = x.parse::<usize>().unwrap() / 100 - 1;
+                        units[n] = units[n].split(" cmd=").next().unwrap().into(); // it has acted
+                    }
+                    _ if c == "Key(4)" => *screen = battle(units, false),
+                    _ => {}
+                }
+            }
+            if screen.starts_with("Wave") { battle(units, false) } else { screen.clone() }
+        });
+        s.turn(&mut q, order);
+        let asked = asked.borrow();
+        (asked.iter().flat_map(|a| a.split(';')).filter(|c| ["s ", "t ", "x "].iter().any(|w| c.starts_with(w))).map(String::from).collect(), q)
+    }
+
+    #[test]
+    fn a_boss_that_has_to_fall_to_a_limit_burst_is_hurt_first() {
+        let edgars = ["Edgar LB100% 670/670 30 cmd=attack", "Edgar LB9% 670/670 30 cmd=attack", "Rain LB9% 900/900 9 cmd=attack"];
+        let menu = skills(&items(&["mp 99", "Auto Crossbow Damage all enemies mp 3", "Tools Damage all enemies +LB"]));
+        let quest = || Quest { menus: HashMap::from([("Edgar 670".to_string(), menu.clone()), ("Rain 900".into(), vec![])]), ..Quest::new("", vec!["defeat golem with a limit burst".into()]) };
+        let turn = |foe: &str| against(foe, &edgars, quest(), &Order::default());
+        let (taps, q) = turn("Golem 9000/10000");
+        assert_eq!(taps, ["s 300 1200 300 1350 200", "s 100 1200 350 1200 200", "t 450 400", "s 200 1200 450 1200 200", "t 450 400", "x 100 1200 0 200 1200 0 300 1200 0"], "a volley on one frame, the gauge is kept");
+        assert_eq!((q.struck, q.wants[0].left), (Some(("golem".into(), 9000, 1)), 1));
+        let (taps, _) = turn("Golem 4000/10000");
+        assert_eq!(taps[..3], ["s 100 1200 350 1200 200", "t 450 500", "t 100 1200"], "now the burst");
+        // Two units of one name: the one without MP attacks, the other has a command.
+        let two = ["Edgar LB9% 670/670 30 cmd=attack", "Edgar LB9% 670/670 2 cmd=attack"];
+        assert_eq!(against("Golem 50000/50000", &two, quest(), &Order::default()).0.last().unwrap(), "x 200 1200 0 100 1200 0", "the attacks stand first");
+        // Without such skills two attack, until it is known what that takes.
+        let plain = |took| Quest { took, menus: HashMap::from([("Edgar 670".to_string(), menu[1..].to_vec()), ("Rain 900".into(), vec![])]), ..Quest::new("", vec!["defeat golem with a limit burst".into()]) };
+        let turn = |took| against("Golem 9000/10000", &["Edgar LB9% 670/670 30 cmd=attack", edgars[1], edgars[2]], plain(took), &Order::default()).0;
+        assert_eq!((turn([0, 0]).len(), turn([0, 0])[0].as_str(), turn([0, 300])), (2, "s 300 1200 300 1350 200", vec!["x 100 1200 0 200 1200 2 300 1200 4".into()]));
+        // A strong skill is no part of a volley: this unit is one of the two that only attack.
+        let strong = Quest { menus: HashMap::from([("Edgar 670".to_string(), skills(&items(&["mp 99", "Chainsaw Damage all enemies mp 12", "Tools Damage all enemies +LB"]))), ("Rain 900".into(), vec![])]), ..quest() };
+        let (taps, q) = against("Golem 9000/10000", &["Edgar LB9% 670/670 30 cmd=attack", "Edgar LB9% 670/670 30", edgars[2]], strong, &Order::default());
+        assert_eq!((taps, q.struck), (["s 300 1200 300 1350 200", "x 100 1200 0 300 1200 0"].map(String::from).to_vec(), None), "Rain is none of the two weakest, though one of them has acted; and a part of the party tells nothing");
+        // Nor is any skill of the companion, the strongest unit.
+        std::fs::write(cached("companion"), "Mams\nMiyuki").unwrap();
+        let helped = Quest { menus: HashMap::from([("Edgar 670".to_string(), menu.clone()), ("Mams 900".into(), menu.clone())]), ..quest() };
+        let taps = against("Golem 9000/10000", &[edgars[1], "Mams LB9% 900/900 30 cmd=attack"], helped, &Order::default()).0;
+        assert_eq!(taps, ["s 200 1200 200 1350 200", "s 100 1200 350 1200 200", "t 450 400", "x 100 1200 0 200 1200 0"]);
+        // It guards also when all the others strike, unless the enemy is very far from its end.
+        let with = |foe: &str| against(foe, &[edgars[1], "Mams LB9% 900/900 30 cmd=attack"], Quest { menus: HashMap::from([("Edgar 670".to_string(), menu.clone()), ("Mams 900".into(), vec![])]), ..quest() }, &Order::default()).0[0].clone();
+        assert_eq!([with("Golem 30000/30000"), with("Golem 90000/90000")], ["s 200 1200 200 1350 200", "s 100 1200 350 1200 200"]);
+        // Nobody is left when all did something for the objectives.
+        let busy = Quest { waves: Some(1), menus: HashMap::from([("Edgar 670".to_string(), menu.clone())]), ..Quest::new("", vec!["use 3 or more limit bursts".into()]) };
+        assert_eq!(against("Golem 90000/90000", &edgars[..1], busy, &Order::default()).0.last().unwrap(), "t 100 1200", "no empty command");
+        // More bursts are asked for than the one that ends it: they come while it is far from its end.
+        let turn = |hp: u32| {
+            let q = quest();
+            let q = Quest { wants: [q.wants.clone(), vec![Want { need: Need::LimitBurst, left: 2 }]].concat(), ..q };
+            let (taps, q) = against(&format!("Golem {hp}/10000"), &edgars, q, &Order::default());
+            (taps.contains(&"t 450 500".to_string()), q.wants[1].left)
+        };
+        assert_eq!([turn(9000), turn(4000)], [(true, 1), (true, 1)]);
+        // Before it comes one burst is used, though two gauges are full: the other one ends it.
+        let bursts = |goal: &str| {
+            let q = quest();
+            let q = Quest { wants: [q.wants.clone(), Quest::new("", vec![goal.into()]).wants].concat(), ..q };
+            against("Hornet 90/130", &[edgars[0], edgars[0], edgars[2]], q, &Order::default()).0.iter().filter(|t| *t == "t 450 500").count()
+        };
+        assert_eq!(["use 2 or more limit bursts", "use a limit burst"].map(bursts), [1, 0]);
+        assert!(!against("Golem 9000/10000", &edgars, quest(), &Order::default()).0.contains(&"t 450 500".to_string()));
+        // A blow on all would bring down another one that has to fall in its own way.
+        let both = Quest { menus: HashMap::from([("Edgar 670".to_string(), menu.clone())]), ..Quest::new("", vec!["defeat golem with a limit burst".into(), "defeat doga with a limit burst".into()]) };
+        let taps = against("Golem 9000/10000 +target\n8 700 300 Doga 1500/9000", &edgars[1..2], both, &Order::default()).0;
+        assert_eq!(taps, ["t 100 1200"]);
+        let taken = Quest { struck: Some(("golem".into(), 9000, 1)), ..quest() };
+        assert_eq!(against("Golem 8000/10000", &edgars, taken, &Order::default()).1.took, [0, 1000]);
+        let gone = Quest { struck: Some(("doga".into(), 9000, 1)), ..quest() };
+        assert_eq!(against("Golem 8000/10000", &edgars, gone, &Order::default()).1.took, [0, 0], "another enemy");
+    }
+
+    #[test]
+    fn an_esper_brings_an_enemy_down_when_its_gauge_is_full() {
+        let menu = skills(&items(&["mp 99", "Auto Crossbow Damage all enemies mp 3", "Hellfire Deal fire damage to all Ifrit enemies"]));
+        let turn = |orbs: u32, hp: u32| {
+            let q = Quest { menus: HashMap::from([("Edgar 670".to_string(), menu.clone())]), ..Quest::new("", vec!["defeat golem with an esper".into()]) };
+            let foe = format!("Golem {hp}/10000 +target\n8 450 250 evoke gauge {orbs}/10");
+            against(&foe, &["Edgar LB9% 670/670 30 cmd=attack", "Edgar LB9% 670/670 30 cmd=attack"], q, &Order::default()).0
+        };
+        let volley = ["s 100 1200 350 1200 200", "t 450 400", "s 200 1200 450 1200 200", "t 450 400", "x 100 1200 0 200 1200 45"];
+        assert_eq!(turn(4, 4000), volley, "each hit fills the gauge");
+        assert_eq!(turn(10, 6000), volley, "too much HP");
+        assert_eq!(turn(10, 4000)[..3], ["s 200 1200 450 1200 200", "t 450 700", "t 200 1200"]);
+        // The evocation that is asked for too brings it down by the way.
+        let q = Quest { menus: HashMap::from([("Edgar 670".to_string(), menu.clone())]), ..Quest::new("", vec!["evoke an esper".into(), "defeat gol with an esper".into()]) };
+        let foe = "Gol 500/900 +target\n8 450 250 evoke gauge 10/10";
+        assert_eq!(against(foe, &["Edgar LB9% 670/670 30 cmd=attack"], q, &Order::default()).1.wants.iter().map(|w| w.left).collect::<Vec<_>>(), [0, 0]);
+        // Too much HP, or not here yet: the gauge is kept for it, and filled before it comes.
+        let both = |foe: &str, orbs: u32| {
+            let q = Quest { menus: HashMap::from([("Edgar 670".to_string(), menu.clone())]), ..Quest::new("", vec!["evoke an esper".into(), "defeat golem with an esper".into()]) };
+            against(&format!("{foe} +target\n8 450 250 evoke gauge {orbs}/10"), &["Edgar LB9% 670/670 30 cmd=attack"], q, &Order::default()).0.contains(&"t 450 700".to_string())
+        };
+        assert_eq!([both("Golem 9000/10000", 10), both("Hornet 90/130", 10), both("Golem 4000/10000", 10)], [false, false, true]);
+        let early = Quest { menus: HashMap::from([("Edgar 670".to_string(), menu.clone())]), ..Quest::new("", vec!["defeat golem with an esper".into()]) };
+        assert_eq!(against("Hornet 90/130 +target\n8 450 250 evoke gauge 4/10", &["Edgar LB9% 670/670 30 cmd=attack", "Edgar LB9% 670/670 30 cmd=attack"], early, &Order::default()).0, volley);
+        // The only holder does what else is asked for as long as the last wave waits; a burst on a weak enemy is over.
+        let one = |goal: &str, hp: u32| {
+            let q = Quest { waves: Some(1), menus: HashMap::from([("Edgar 670".to_string(), [&menu[..], &skills(&items(&["mp 99", "Steal Steal an item from one enemy mp 4"]))].concat())]), ..Quest::new("", vec!["defeat golem with an esper".into(), goal.into()]) };
+            against(&format!("Golem {hp}/10000 +target\n8 450 250 evoke gauge 10/10"), &["Edgar LB9% 670/670 30 cmd=attack"], q, &Order::default()).0[1].clone()
+        };
+        assert_eq!([one("use steal", 4000), one("use a limit burst", 1500)], ["t 450 600", "t 450 700"]);
+        // The only holder heals until the esper can bring the end.
+        let holder = skills(&items(&["mp 99", "Hellfire Deal fire damage to all Ifrit enemies", "Cura Restore HP for all allies mp 7 white 3"]));
+        let opens = |orbs: u32, hp: u32| {
+            let q = Quest { menus: HashMap::from([("Rosa 900".to_string(), holder.clone()), ("Rain 900".into(), vec![])]), ..Quest::new("", vec!["defeat golem with an esper".into()]) };
+            let foe = format!("Golem {hp}/10000 +target\n8 450 250 evoke gauge {orbs}/10");
+            against(&foe, &["Rosa LB9% 900/900 30 cmd=attack", "Rain LB9% 500/900 9 cmd=attack"], q, &Order::default()).0.contains(&"s 100 1200 350 1200 200".to_string())
+        };
+        assert_eq!([opens(4, 4000), opens(10, 9000)], [true, true]);
+        // The companion does not help to fill the gauge when that could bring it down.
+        let helped = |hp: u32| {
+            let menus = ["Edgar 670", "Mams 900"].map(|u| (u.to_string(), menu.clone())).into();
+            std::fs::write(cached("companion"), "Mams\nMiyuki").unwrap();
+            let q = Quest { menus, ..Quest::new("", vec!["defeat golem with an esper".into()]) };
+            against(&format!("Golem {hp}/30000 +target\n8 450 250 evoke gauge 6/10"), &["Edgar LB9% 670/670 30 cmd=attack", "Mams LB9% 900/900 30 cmd=attack"], q, &Order::default()).0.contains(&"s 200 1200 200 1350 200".to_string())
+        };
+        assert_eq!([helped(7000), helped(29_000)], [true, false]);
+        // So does the only one with magic while the last wave waits for something else, and it revives.
+        let mage = skills(&items(&["mp 99", "Banish Light damage to one enemy mp 3 white 2", "Cura Restore HP for all allies mp 7 white 3", "Raise Revive all KO'd allies mp 9 white 4"]));
+        let first = |waves: u32, hp: u32| {
+            let burst = skills(&items(&["mp 99", "Tools Damage all enemies +LB"]));
+            let q = Quest { fresh: true, waves: Some(waves), menus: HashMap::from([("Rosa 900".to_string(), mage.clone()), ("Rain 900".into(), burst)]), ..Quest::new("", vec!["defeat golem with magic".into(), "use a limit burst".into()]) };
+            let taps = against("Golem 4000/10000", &["Rosa LB9% 900/900 30 cmd=attack", &format!("Rain LB9% {hp}/900 9{}", if hp > 0 { " cmd=attack" } else { "" })], q, &Order { anyway: true, ..Order::default() }).0;
+            taps[1].clone()
+        };
+        assert_eq!([first(1, 500), first(2, 500), first(1, 0), first(2, 0)], ["t 450 800", "t 450 1000", "t 450 900", "t 450 1000"]);
+        // The last wave has to stand until the rest is done, for some turns.
+        let turn = |waves: u32, careful: u32| {
+            let q = Quest { waves: Some(waves), careful, menus: HashMap::from([("Edgar 670".to_string(), [&menu[..], &skills(&items(&["mp 99", "Tools Damage all enemies +LB"]))].concat())]), ..Quest::new("", vec!["defeat golem with an esper".into(), "use a limit burst".into()]) };
+            let (taps, q) = against("Golem 4000/10000 +target\n8 450 250 evoke gauge 10/10", &["Edgar LB9% 670/670 30 cmd=attack"], q, &Order::default());
+            (taps.contains(&"t 450 700".to_string()), q.careful)
+        };
+        assert_eq!([turn(1, 0), turn(2, 0), turn(1, 20)], [(false, 1), (true, 0), (true, 20)]);
+        assert!(How::Burst.meets(&Need::LimitBurst) && !How::Magic.meets(&Need::LimitBurst), "what the end itself does is not waited for");
+        assert!(How::Esper.meets(&Need::Evoke("".into())) && !How::Esper.meets(&Need::Evoke("siren".into())) && !How::Magic.meets(&Need::Magic("white".into())));
+    }
+
+    #[test]
+    fn the_last_wave_waits_for_what_is_still_to_be_done() {
+        let units = ["Edgar LB9% 670/670 30 cmd=attack", "Rain LB9% 900/900 9 cmd=attack"];
+        let menu = skills(&items(&["mp 99", "Auto Crossbow Damage all enemies mp 3", "Tools Damage all enemies +LB"]));
+        let turn = |waves: u32, foe: &str| {
+            let q = Quest { waves: Some(waves), menus: HashMap::from([("Edgar 670".to_string(), menu.clone()), ("Rain 900".into(), vec![])]), ..Quest::new("", vec!["use a limit burst".into()]) };
+            against(foe, &units, q, &Order::default())
+        };
+        assert_eq!(turn(1, "Hornet 90/130").0, ["t 100 1200", "s 200 1200 200 1350 200", "t 200 1200"], "only the weakest strikes");
+        assert!([2, 0].iter().all(|n| turn(*n, "Hornet 90/130").0.last().unwrap().starts_with("x ")), "not the last one, or not known");
+        assert_eq!(turn(1, "Ochu 4000/4000").0.last().unwrap(), "x 100 1200 0 200 1200 0");
+        let (boss, q) = turn(1, "Ochu 90000/90000");
+        assert!(!boss.iter().any(|t| t.contains(" 1350 ")) && boss.last().unwrap().starts_with("x "), "nobody guards against one that stands for long: {boss:?}");
+        assert_eq!((q.careful, q.struck), (0, Some(("ochu".into(), 90_000, 0))));
+        // When no list told how many waves there are, the tables do.
+        let asks = |name: &str| {
+            let q = Quest { menus: HashMap::from([("Edgar 670".to_string(), menu.clone()), ("Rain 900".into(), vec![])]), ..Quest::new(name, vec!["use a limit burst".into()]) };
+            let (_, q) = against("Hornet 90/130", &units, q, &Order::default());
+            (q.waves, q.careful)
+        };
+        assert_eq!(["Woods - North", "Woods - South", "Woods"].map(asks), [(Some(1), 1), (Some(2), 0), (Some(0), 0)]);
+        // Its MP are gone, so the objective stays open: a full gauge is not spent on the boss.
+        let q = |waves| Quest { waves: Some(waves), menus: HashMap::from([("Edgar 670".to_string(), menu.clone())]), ..Quest::new("", vec!["use auto crossbow".into()]) };
+        let bursts = |waves| against("Ochu 90000/90000", &["Edgar LB100% 670/670 1 cmd=attack"], q(waves), &Order::default()).0.contains(&"t 450 500".to_string());
+        assert_eq!([bursts(1), bursts(2)], [false, true]);
+        let tired = Quest { waves: Some(1), careful: 20, menus: HashMap::from([("Edgar 670".to_string(), menu.clone()), ("Rain 900".into(), vec![])]), ..Quest::new("", vec!["use a limit burst".into()]) };
+        assert!(against("Hornet 90/130", &units, tired, &Order::default()).0.last().unwrap().starts_with("x "), "not for ever");
+        // Nothing waits for an item that the party does not have, but it is not done either.
+        let q = Quest { waves: Some(1), menus: HashMap::from([("Edgar 670".to_string(), menu.clone()), ("Rain 900".into(), vec![])]), ..Quest::new("", vec!["use an item".into()]) };
+        let (taps, q) = against("Hornet 90/130", &units, q, &Order { anyway: true, ..Order::default() });
+        assert!(taps.last().unwrap().starts_with("x ") && q.careful == 0 && q.wants[0].left == 1, "{taps:?}");
+        // A burst (it takes most of these 4000 HP) comes first: what is left then counts for the blow.
+        let q = Quest { waves: Some(1), menus: HashMap::from([("Edgar 670".to_string(), menu.clone())]), ..Quest::new("", vec!["use 2 or more limit bursts".into()]) };
+        let taps = against("Ochu 4000/4000", &["Edgar LB100% 670/670 30 cmd=attack", units[0]], q, &Order::default()).0;
+        assert_eq!(taps, ["s 100 1200 350 1200 200", "t 450 500", "t 100 1200", "s 200 1200 200 1350 200", "t 200 1200"], "no volley any more, and the weakest has acted");
+        // The burst ends the wave: what comes then is for the next call.
+        let q = Quest { menus: HashMap::from([("Edgar 670".to_string(), menu.clone()), ("Rain 900".into(), vec![])]), ..Quest::new("", vec!["use a limit burst".into()]) };
+        let (taps, q) = against("turn 4\n8 450 300 Hornet 90/130", &["Edgar LB100% 670/670 30 cmd=attack", units[1]], q, &Order::default());
+        assert_eq!((taps, q.wave, q.last), (["s 100 1200 350 1200 200", "t 450 500", "t 100 1200"].map(String::from).to_vec(), 1, 4));
+        // What a volley took counts: this one would not stand the next.
+        let q = |took| Quest { waves: Some(1), took: [0, took], menus: HashMap::from([("Edgar 670".to_string(), menu.clone()), ("Rain 900".into(), vec![])]), ..Quest::new("", vec!["use a limit burst".into()]) };
+        assert_eq!([2000, 3000].map(|took| against("Ochu 4000/9000", &units, q(took), &Order::default()).0.last().unwrap().starts_with("x ")), [true, false]);
+        // The damage to an enemy that nobody aims at tells nothing.
+        let q = || Quest { waves: Some(1), menus: HashMap::from([("Edgar 670".to_string(), menu.clone()), ("Rain 900".into(), vec![])]), ..Quest::new("", vec!["use a limit burst".into()]) };
+        assert_eq!(against("Ochu 90000/90000\n8 700 300 Hornet 90/130", &units, q(), &Order::default()).1.struck, None);
+        assert_eq!(against("Hornet 90/130\n8 700 300 Ochu 90000/90000", &units, q(), &Order::default()).1.struck, Some(("ochu".into(), 90_000, 0)));
+        // For an esper its gauge is filled, and somebody who needs it is healed.
+        let menus = HashMap::from([("Edgar 670".to_string(), [menu.clone(), skills(&items(&["mp 99", "Hellfire Deal fire damage to all Ifrit enemies"]))].concat()), ("Rain 900".into(), vec![])]);
+        let q = Quest { waves: Some(1), menus: menus.clone(), ..Quest::new("", vec!["evoke ifrit".into()]) };
+        assert_eq!(against("Ochu 90000/90000", &units, q, &Order::default()).1.struck, None, "it tells nothing about ordinary turns");
+        let q = Quest { waves: Some(1), menus, ..Quest::new("", vec!["evoke ifrit".into()]) };
+        assert_eq!(against("Ochu 4000/4000", &units, q, &Order::default()).0.last().unwrap(), "x 100 1200 0 200 1200 45");
+        let cura = skills(&items(&["mp 99", "Cura Restore HP for all allies mp 7 white 3"]));
+        let q = Quest { waves: Some(1), menus: HashMap::from([("Edgar 670".to_string(), menu.clone()), ("Rosa 900".into(), cura)]), ..Quest::new("", vec!["use a limit burst".into()]) };
+        let taps = against("Ochu 4000/4000", &["Edgar LB9% 300/670 30 cmd=attack", "Rosa LB9% 900/900 9 cmd=attack"], q, &Order::default()).0;
+        assert_eq!(taps[0], "s 200 1200 450 1200 200", "Rosa opens her menu first: {taps:?}");
+    }
+
+    #[test]
+    fn a_thief_steals_once_in_each_wave_and_the_companion_goes_first_when_confusion_is_about() {
+        let units = ["Edgar LB9% 670/670 30 cmd=attack", "Mams LB9% 900/900 9 cmd=attack"];
+        let menu = skills(&items(&["mp 99", "Steal Steal an item from one enemy mp 4"]));
+        let quest = |stolen, goals: &[&str]| Quest { stolen, confuses: true, menus: HashMap::from([("Edgar 670".to_string(), menu.clone()), ("Mams 900".into(), vec![])]), ..Quest::new("", goals.iter().map(|g| g.to_string()).collect()) };
+        let order = Order { steal: true, ..Order::default() };
+        let (taps, q) = against("Hornet 90/130", &units, quest(0, &["use steal"]), &order);
+        assert_eq!(q.wants[0].left, 0, "it counts for an objective too");
+        assert_eq!((&taps[..3], q.stolen), (&["s 100 1200 350 1200 200".to_string(), "t 450 600".into(), "t 100 1200".into()][..], 1));
+        std::fs::write(cached("companion"), "Mams\nMiyuki").unwrap();
+        let taps = against("Hornet 90/130", &units, quest(1, &[]), &order).0;
+        assert_eq!(taps, ["x 200 1200 0 100 1200 60"]);
+        let seen = |ill: &str| against("Hornet 90/130", &["Edgar LB9% 670/670 30 cmd=attack", &format!("Mams LB9% 900/900 {ill}9")], Quest { confuses: false, ..quest(1, &[]) }, &Order::default()).1.confuses;
+        assert_eq!([seen("confusion 2t "), seen("poison ")], [true, false]);
+        let without = Quest { menus: ["Edgar 670", "Mams 900"].map(|u| (u.to_string(), Vec::new())).into(), ..Quest::new("", Vec::new()) };
+        assert!(against("Hornet 90/130", &units, without, &order).1.no_thief, "it says that nobody can");
     }
 
     #[test]
@@ -1391,6 +2181,7 @@ mod tests {
         let of = |row: usize| helper(&list, &list[row].3);
         assert_eq!([of(2), of(4), of(6)], [("Mams", "Miyuki"), ("Big Joe", "Dark Fina"), ("Lan", "Paladin Sylvie")].map(|(p, u)| Some((p.into(), u.into()))));
         let team = fighters(&items(&["Rain LB9% 9/9 9 cmd=attack", "Alice/Half-Nightmare LB9% 9/9 9 cmd=attack", "Rain LB9% 8/8 9 cmd=attack"]));
+        assert_eq!(["Rain\nKefka", "Half\nKefka", ""].map(|kept| helper_at(&team, kept)), [Some(2), None, None]);
         assert_eq!(units(&team.iter().collect::<Vec<_>>(), "Rain\nKefka"), ["Rain", "Alice Half-Nightmare", "Kefka"], "a player with the name of a unit");
         assert_eq!(fighters(&items(&["Rain LB9% 9/9 9 cmd=attack", "Fina LB9% 9/9 9 cmd=guard"])).iter().map(|f| f.strikes).collect::<Vec<_>>(), [true, false]);
     }
@@ -1594,9 +2385,9 @@ mod tests {
         assert_eq!(impossible(&[fire.clone(), white.clone()], &team[..2], &menus), Some(&white), "nobody has white magic");
         assert_eq!(impossible(&[fire], &team[..2], &menus), None);
         assert_eq!(impossible(&[white], &team, &menus), None, "the menu of Cecil is not known yet");
-        let kill = |burst| want(Need::Kill("siren".into(), burst), 1);
-        assert_eq!(impossible(&[kill(true), kill(false)], &team[..2], &menus), None);
-        let two = [want(Need::Kill("unei".into(), true), 1), want(Need::Kill("doga".into(), false), 1)];
+        let kill = |how| want(Need::Kill("siren".into(), how), 1);
+        assert_eq!(impossible(&[kill(How::Burst), kill(How::Magic)], &team[..2], &menus), None);
+        let two = [want(Need::Kill("unei".into(), How::Burst), 1), want(Need::Kill("doga".into(), How::Magic), 1)];
         let next = |wants: &[Want], foes: &[&str]| {
             let (kill, prey) = hunted(wants, enemies(&items(foes)));
             (kill.map(|k| k.0), prey.map(|e| e.name))
@@ -1604,12 +2395,12 @@ mod tests {
         assert_eq!(next(&two, &["Doga 500/500", "Hornet 9/9"]), (Some("doga".into()), Some("doga".into())), "the one that is here");
         assert_eq!(next(&two, &["Hornet 9/9"]), (Some("unei".into()), None));
         assert_eq!(next(&two[..0], &["Doga 500/500"]), (None, None));
-        let area = |foes: &[&str]| far(&two, &enemies(&items(foes)), &team);
-        assert!(area(&["Doga 5000/9000", "Hornet 9/9"]) && area(&["Hornet 9/9"]));
-        assert!(!area(&["Doga 300/9000"]) && !area(&["Doga 5000/9000", "Unei 300/9000"]), "each of them counts");
-        assert_eq!([only(&team, &menus, Some(true)), only(&team, &menus, Some(false)), only(&team, &menus, None)], [Some(0), None, None], "one gauge is full, two have spells");
+        let area = |foes: &[&str]| far(&two, &enemies(&items(foes)), &team, [0, 0]);
+        assert!(area(&["Doga 50000/60000", "Hornet 9/9"]) && area(&["Hornet 9/9"]));
+        assert!(!area(&["Doga 300/9000"]) && !area(&["Doga 50000/60000", "Unei 300/9000"]), "each of them counts");
+        assert_eq!([only(&team, &menus, Some(How::Burst)), only(&team, &menus, Some(How::Magic)), only(&team, &menus, None)], [Some(0), None, None], "one gauge is full, two have spells");
         let healer = HashMap::from([("Cecil 9".to_string(), menu(&["Moon's Protection Boost DEF and SPR for all allies +LB", "Blizzard Ice damage to one enemy mp 9 black 1"]))]);
-        assert_eq!(impossible(&[kill(true)], &team[2..], &healer), Some(&kill(true)), "a limit burst that does not strike");
-        assert_eq!(impossible(&[kill(false)], &team[2..], &healer), Some(&kill(false)), "5 MP are too few");
+        assert_eq!(impossible(&[kill(How::Burst)], &team[2..], &healer), Some(&kill(How::Burst)), "a limit burst that does not strike");
+        assert_eq!(impossible(&[kill(How::Magic)], &team[2..], &healer), Some(&kill(How::Magic)), "5 MP are too few");
     }
 }

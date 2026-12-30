@@ -196,7 +196,7 @@ const KINDS: &[Kind] = &[
     ] },
     Kind { tag: "quest", num: "", name: ("DUNGEON_NAME", "MST_DUNGEONS_NAME_"), mst: ("DUNGEON", "U9iHsau3"), fields: &[
         rows("MISSION", "qo3PECw6", "U9iHsau3", "", &[
-            Text("{}:", "qo3PECw6", "MISSION", "MST_MISSION_NAME_"), V("{}NRG", "B6kyCQ9M"), V("{} rank exp", "B6H34Mea"), V("{} unit exp (shared)", "C2Hani5g"), V("{} gil", "7UR4J2SE"), Party("Kn03YQLk"),
+            Text("{}:", "qo3PECw6", "MISSION", "MST_MISSION_NAME_"), V("{}NRG", "B6kyCQ9M"), V("{} battles", "8xi6Xvyk"), V("{} rank exp", "B6H34Mea"), V("{} unit exp (shared)", "C2Hani5g"), V("{} gil", "7UR4J2SE"), Party("Kn03YQLk"),
             list("objectives: {}", "CHALLENGE", "V36ygRYs", "qo3PECw6", "", &[
                 Text("{}", "V36ygRYs", "CHALLENGE_NAME", "MST_CHALLENGE_NAME_"), Goods("= {}", "dX6cor8j"),
             ]),
@@ -2246,7 +2246,7 @@ pub mod tests {
         g.write("data/static/text_decoded/F_TEXT_GAME_TITLE_NAME.ndjson", "{\"key\":\"MST_GAME_TITLE_NAME_10006\",\"v\":[\"FFVI\"]}\n");
         g.write("data/static/text_decoded/F_TEXT_UNIT_SUB_CATEGORY_NAME.ndjson", "{\"key\":\"MST_UNIT_SUB_CATEGORY_NAME_5\",\"v\":[\"Wind\"]}\n{\"key\":\"MST_UNIT_SUB_CATEGORY_NAME_6\",\"v\":[\"Dark\"]}\n");
         g.write("data/static/text_decoded/F_TEXT_MISSION.ndjson", "{\"key\":\"MST_MISSION_NAME_9\",\"v\":[\"Lv1\"]}\n");
-        g.write("data/static/mst_decoded/F_MISSION_MST.ndjson", "{\"qo3PECw6\":\"9\",\"U9iHsau3\":\"1\",\"B6kyCQ9M\":\"5\",\"Kn03YQLk\":\"7\"}\n");
+        g.write("data/static/mst_decoded/F_MISSION_MST.ndjson", "{\"qo3PECw6\":\"9\",\"U9iHsau3\":\"1\",\"B6kyCQ9M\":\"5\",\"8xi6Xvyk\":\"3\",\"Kn03YQLk\":\"7\"}\n");
         for (rule, told) in [
             ("1003:0:10006", " party only of FFVI units"),
             ("1021:0:5:6", " party only of Wind/Dark units"),
@@ -2257,7 +2257,7 @@ pub mod tests {
             ("13001:167:300501:7000", ""),
         ] {
             g.write("data/static/mst_decoded/F_RULE_MST.ndjson", &format!("{{\"Nd1B6ioG\":\"7\",\"Pzn5h0Ga\":\"{rule}\"}}\n"));
-            assert_eq!(info_in(&g, "quest raid"), format!("1 quest Raid\nLv1: 5NRG{told}\n"));
+            assert_eq!(info_in(&g, "quest raid"), format!("1 quest Raid\nLv1: 5NRG 3 battles{told}\n"));
         }
         // The hints of the game about the fight; an equal mission without them is counted with it.
         let capture = |id: u32, quest: u32| format!("{{\"1tA8EWxe\":\"{id}\",\"qo3PECw6\":\"{quest}\"}}\n");
