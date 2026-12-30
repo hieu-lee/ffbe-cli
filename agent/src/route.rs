@@ -76,12 +76,12 @@ pub fn tile(stem: &str) -> Option<&'static str> {
     stem.split('-').find_map(|part| TILES.into_iter().find(|t| *t == part))
 }
 
-/// The tile that a picture of the Home of 2016 belongs to, as in FFBE ReVision: "homeBanner_02",
-/// "homeBanner_03_blank" while it is locked, "duel-home-en".
-pub fn old_tile(stem: &str) -> Option<String> {
+/// The tile that a picture of the Home of 2016 belongs to. The blank artwork is also drawn
+/// behind orb counts when Arena and the Vortex are open. Only the locked tiles are tinted.
+pub fn old_tile(stem: &str, dimmed: bool) -> Option<String> {
     let tiles = [("homeBanner_01", "arena"), ("homeBanner_02", "world"), ("homeBanner_03", "vortex"), ("duel-home", "duel")];
     let (picture, name) = tiles.into_iter().find(|t| stem.starts_with(t.0))?;
-    Some(if stem[picture.len()..].starts_with("_blank") { format!("{name} (locked)") } else { name.into() })
+    Some(if dimmed && stem[picture.len()..].starts_with("_blank") { format!("{name} (locked)") } else { name.into() })
 }
 
 /// A place on the way to another.
@@ -431,6 +431,10 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
         format!("!{} is not open (way: {way}){}\n", goal.name, hidden(&way))
     };
     let vortex = way[0].id == VORTEX;
+    let old_home = crate::host::online();
+    let home_tile = if menu { &goal.id } else if old_home && vortex { "vortex" } else { "world" };
+    let home_tile_suffix = format!("* {home_tile}");
+    let locked_home_tile = format!("{home_tile} (locked)");
     // Its list has two halves with a button between them.
     let halves = way.iter().any(|s| s.name == "Chamber of the Fallen");
     // The places from which the way did not go on; the tile tapped last and where it was.
@@ -478,6 +482,13 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
         // What lies behind Home's tiles; the bar below them leads to the other pages.
         let carousel = scene == "HomeScene" && !footer;
         let item = |want: &[&str]| item(&screen, want);
+        let home_point = || {
+            if old_home {
+                return item(&[home_tile, &home_tile_suffix]);
+            }
+            let [w, h] = crate::frame_size()?;
+            item(&[home_tile]).filter(|p| crate::is_wide(w, h) || p.1 < 0.5 * h || (p.0 - 0.5 * w).abs() < 0.2 * w)
+        };
         // A tile of the vortex may have the number of a dungeon on the map that it opens: there it is
         // another place than the one wanted.
         let next = way.iter().enumerate().rev().find(|(_, s)| !(s.folder && scene == "ParadeAreaScene") && s.id.parse().is_ok_and(|id| tiles.iter().any(|t| t.2 == s.kind && t.3.contains(&id))));
@@ -602,13 +613,13 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
             // After four taps, whatever lies over the bar is closed first.
             tapped = Some((0, here));
             p
-        } else if let Some(p) = item(&[if menu { &goal.id } else { "world" }]).filter(|p| carousel && crate::frame_size().is_some_and(|[w, h]| crate::is_wide(w, h) || p.1 < 0.5 * h || (p.0 - 0.5 * w).abs() < 0.2 * w)) {
+        } else if let Some(p) = carousel.then(home_point).flatten() {
             if !left.insert(scene.clone()) && !lost {
                 return locked();
             }
             tapped = menu.then_some((0, here));
             p
-        } else if carousel && (item(&[&format!("{} (locked)", goal.id)]).is_some() || waits >= 12 && TILES.iter().any(|t| item(&[t]).is_some())) {
+        } else if carousel && (item(&[&locked_home_tile]).is_some() || waits >= 12 && TILES.iter().any(|t| item(&[t]).is_some())) {
             return locked(); // or all around the carousel: other locked tiles have no name
         } else if carousel && waits < 12 {
             // The carousel appears seconds after the rest; only its middle tile opens. (The wide
@@ -655,12 +666,16 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
     "!the way took too long\n".into()
 }
 
-/// Where to tap for the first of the wanted items on a screen; "text*" is any item with that text.
-/// An open tab counts by its name.
+/// Where to tap for the first of the wanted items on a screen. "text*" matches a label containing
+/// the text and "* text" matches an enabled item ending in that word or phrase.
 fn item(screen: &str, want: &[&str]) -> Option<(f32, f32)> {
     want.iter().find_map(|w| screen.lines().skip(1).filter_map(|l| {
         let v: Vec<&str> = l.trim_end_matches(" +selected").splitn(4, ' ').collect();
-        (v.get(3) == Some(w) || (w.ends_with('*') && v.get(3)?.contains(w.trim_end_matches('*')))).then(|| Some((v[1].parse().ok()?, v[2].parse().ok()?)))?
+        let text = *v.get(3)?;
+        (text == *w
+            || w.strip_suffix('*').is_some_and(|part| text.contains(part))
+            || w.strip_prefix('*').is_some_and(|end| !text.starts_with('~') && text.ends_with(end)))
+            .then(|| Some((v[1].parse().ok()?, v[2].parse().ok()?)))?
     }).next())
 }
 
@@ -733,6 +748,7 @@ fn arrived(goal: &Step, scene: &str, at: [i32; 4]) -> bool {
         "land" => scene == "LandScene" && at[2] == id,
         "area" => scene == "AreaScene" && at[1] == id,
         "dungeon" => QUESTS.contains(&scene) && at[0] == id,
+        "menu" if goal.id == "arena" && scene == "RbRankingScene" => true,
         "menu" => scene.eq_ignore_ascii_case(&format!("{}{}", goal.id, if goal.id == "home" { "Scene" } else { "TopScene" })),
         _ => false,
     }
@@ -828,6 +844,15 @@ mod tests {
         let at = |id: &str, scene: &str| arrived(&Step { kind: "menu", id: id.into(), name: String::new(), folder: false }, scene, [0; 4]);
         assert!(at("home", "HomeScene") && at("unit", "UnitTopScene") && at("gacha", "GachaTopScene"));
         assert!(!at("unit", "HomeScene") && !at("gacha", "GachaDetailScene"));
+        assert!(at("arena", "RbRankingScene"));
+    }
+
+    #[test]
+    fn home_tiles_can_be_labeled_with_orb_counts() {
+        let screen = "HomeScene 900 1600\n0 120 1310 ~0/10 arena\n1 109 1310 remaining 52:32 0/10 arena\n2 320 1327 10/10 vortex\n3 582 1327 world\n";
+        assert_eq!(item(screen, &["arena", "* arena"]), Some((109.0, 1310.0)));
+        assert_eq!(item(screen, &["vortex", "* vortex"]), Some((320.0, 1327.0)));
+        assert_eq!(item(screen, &["world", "* world"]), Some((582.0, 1327.0)));
     }
 
     #[test]

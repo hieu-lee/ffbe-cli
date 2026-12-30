@@ -383,7 +383,7 @@ impl Ctx {
         ["monster_anime_", "unit_anime_", "battle_bg_", "gradation", "gradient", "shadow", "glow", "light", "effect", "fade", "frame_cornerdot", "bg_cornerDot", WIDE].iter().any(|k| name.contains(k))
     }
 
-    fn element(&mut self, n: u64, info: &ClassInfo, r: [f32; 4]) -> Option<(Kind, String, [f32; 4])> {
+    fn element(&mut self, n: u64, info: &ClassInfo, r: [f32; 4], dimmed: bool) -> Option<(Kind, String, [f32; 4])> {
         let c = &info.0;
         if &**c == "11TouchObject" {
             return Some((Kind::Touch, String::new(), r));
@@ -443,7 +443,7 @@ impl Ctx {
                 // Just under the unit that it is about.
                 Some("unit_chara_label_party") => Some((Kind::Cap, "party".into(), [r[0], r[1] - 0.6 * (r[3] - r[1]), r[2], r[3] - 0.6 * (r[3] - r[1])])),
                 Some(f) if decor(f) => None,
-                Some(f) if f.starts_with("homeBanner_") => route::old_tile(f).map(|t| (Kind::Cap, t, r)),
+                Some(f) if f.starts_with("homeBanner_") => route::old_tile(f, dimmed).map(|t| (Kind::Cap, t, r)),
                 Some(f) => {
                     let (k, s) = classify(f);
                     Some((k, s, r))
@@ -477,7 +477,7 @@ impl Ctx {
                     if let Some(name) = stem.strip_prefix("unit_ills_").and_then(data::unit_name) {
                         return Some((Kind::Cap, name, r));
                     }
-                    if let Some(tile) = route::old_tile(stem) {
+                    if let Some(tile) = route::old_tile(stem, dimmed) {
                         return Some((Kind::Cap, tile, r));
                     }
                     // A hand that shows what to do moves about: only the words are listed, with what is below.
@@ -596,9 +596,10 @@ impl Ctx {
                 let r = [r[0] - edge, r[1] - edge, r[2] + edge, r[3] + edge];
                 self.out.push(El { k: Kind::Cover, r: overlap(&r, &clip), s: String::new(), node: n });
             }
-            if let Some((k, mut s, mut r)) = self.element(n, &info, r) {
-                let color = &h[(N_COLOR - HDR) as usize..][..3];
-                if color.iter().all(|c| *c < 200) {
+            let color = &h[(N_COLOR - HDR) as usize..][..3];
+            let dimmed = color.iter().all(|c| *c < 200);
+            if let Some((k, mut s, mut r)) = self.element(n, &info, r, dimmed) {
+                if dimmed {
                     if self.view == View::Raw && k == Kind::Img {
                         let _ = write!(s, " color {color:?}");
                     } else if s.starts_with("button_") {
@@ -2586,8 +2587,9 @@ mod tests {
         assert_eq!(atlas([644.0, 578.0, 100.0, 100.0]), Some("image/ui/footer/footer.png"));
         assert_eq!(atlas([60.0, 0.0, 60.0, 75.0]), None, "digits of two fonts");
         assert_eq!(atlas([1.0, 2.0, 3.0, 4.0]), None);
-        let tiles = ["homeBanner_02", "homeBanner_03_blank", "duel-home-en", "home_bg_blurgradation"].map(route::old_tile);
-        assert_eq!(tiles, [Some("world".into()), Some("vortex (locked)".into()), Some("duel".into()), None]);
+        let tiles = ["homeBanner_01_blank", "homeBanner_02", "homeBanner_03_blank", "duel-home-en", "home_bg_blurgradation"];
+        assert_eq!(tiles.map(|f| route::old_tile(f, false)), [Some("arena".into()), Some("world".into()), Some("vortex".into()), Some("duel".into()), None]);
+        assert_eq!(tiles.map(|f| route::old_tile(f, true)), [Some("arena (locked)".into()), Some("world".into()), Some("vortex (locked)".into()), Some("duel".into()), None]);
     }
 
     #[test]
