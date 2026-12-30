@@ -20,6 +20,8 @@ const PLACES: [(&str, &str, &str, &str, &str); 6] = [
 ];
 /// The world whose areas are the vortex's event tiles: many copies of story places.
 const VORTEX: &str = "2";
+/// A town that its row puts far off the map of its area: a button of the vortex leads there.
+const FARPLANE: (&str, &str) = ("9001", "another");
 
 /// Dungeons that no story quest opens, and what does (the game's texts do not tell). Several names
 /// of one place are split by `|`. The steps and tiles are those of the game's own map scripts: the
@@ -76,12 +78,12 @@ pub fn tile(stem: &str) -> Option<&'static str> {
     stem.split('-').find_map(|part| TILES.into_iter().find(|t| *t == part))
 }
 
-/// The tile that a picture of the Home of 2016 belongs to, as in FFBE ReVision: "homeBanner_02",
-/// "homeBanner_03_blank" while it is locked, "duel-home-en".
-pub fn old_tile(stem: &str) -> Option<String> {
+/// The tile that a picture of the Home of 2016 belongs to. The blank artwork is also drawn
+/// behind orb counts when Arena and the Vortex are open. Only the locked tiles are tinted.
+pub fn old_tile(stem: &str, dimmed: bool) -> Option<String> {
     let tiles = [("homeBanner_01", "arena"), ("homeBanner_02", "world"), ("homeBanner_03", "vortex"), ("duel-home", "duel")];
     let (picture, name) = tiles.into_iter().find(|t| stem.starts_with(t.0))?;
-    Some(if stem[picture.len()..].starts_with("_blank") { format!("{name} (locked)") } else { name.into() })
+    Some(if dimmed && stem[picture.len()..].starts_with("_blank") { format!("{name} (locked)") } else { name.into() })
 }
 
 /// A place on the way to another.
@@ -252,6 +254,9 @@ fn find(db: &Db, only: Option<&str>, want: &str) -> (u8, Vec<Step>) {
             }
         }
         let level = best.as_ref().map_or(u8::MAX, |b| b.0 .2);
+        if way.last().is_some_and(farplane) {
+            return (level, vortex(way.split_off(way.len() - 1)));
+        }
         if way.first().is_none_or(|w| w.id != VORTEX) {
             return (level, way);
         }
@@ -265,6 +270,10 @@ fn find(db: &Db, only: Option<&str>, want: &str) -> (u8, Vec<Step>) {
         way.retain(|s| s.kind != "world" && s.kind != "land" && (into.is_none() || s.kind != "area"));
         (level, vortex(into.unwrap_or_default().into_iter().chain(way).collect()))
     })
+}
+
+fn farplane(place: &Step) -> bool {
+    place.kind == "town" && place.id == FARPLANE.0
 }
 
 /// The tiles of the running map or list as the game tells them apart: the node tag of the first
@@ -431,6 +440,10 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
         format!("!{} is not open (way: {way}){}\n", goal.name, hidden(&way))
     };
     let vortex = way[0].id == VORTEX;
+    let old_home = crate::host::online();
+    let home_tile = if menu { &goal.id } else if old_home && vortex { "vortex" } else { "world" };
+    let home_tile_suffix = format!("* {home_tile}");
+    let locked_home_tile = format!("{home_tile} (locked)");
     // Its list has two halves with a button between them.
     let halves = way.iter().any(|s| s.name == "Chamber of the Fallen");
     // The places from which the way did not go on; the tile tapped last and where it was.
@@ -442,6 +455,8 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
     // How often a folder was opened only to make the vortex's page anew, or by mistake, and whether
     // it is open.
     let (mut renewed, mut aside) = (0, false);
+    // How often the button of the bar was tapped, and whether what lay over it was closed.
+    let (mut pressed, mut cleared) = (0, false);
     let mut screen = crate::stable(250, 6000, 1500);
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(110) {
@@ -471,6 +486,16 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
         if opened || arrived(goal, &scene, at) {
             return String::new();
         }
+        // A page of the bar that does not come is not looked for in a circle.
+        let bar = footer.then(|| bar(pressed, item(&screen, &["close", "Close", "return", "back", "cancel", "no"]).filter(|_| !cleared)));
+        if let Some(Bar::Fail) = bar {
+            if waits < 2 {
+                waits += 1; // it may load
+                screen = crate::stable(500, 3000, 0);
+                continue;
+            }
+            return format!("!{} did not open: this page is {scene}\n", goal.id);
+        }
         // The last tap changed nothing: it got lost, unless this goes on.
         let taps = before.as_ref().filter(|b| b.0 == here).map_or(0, |b| b.1 + 1);
         let lost = (1..=3).contains(&taps);
@@ -478,9 +503,16 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
         // What lies behind Home's tiles; the bar below them leads to the other pages.
         let carousel = scene == "HomeScene" && !footer;
         let item = |want: &[&str]| item(&screen, want);
+        let home_point = || {
+            if old_home {
+                return item(&[home_tile, &home_tile_suffix]);
+            }
+            let [w, h] = crate::frame_size()?;
+            item(&[home_tile]).filter(|p| crate::is_wide(w, h) || p.1 < 0.5 * h || (p.0 - 0.5 * w).abs() < 0.2 * w)
+        };
         // A tile of the vortex may have the number of a dungeon on the map that it opens: there it is
-        // another place than the one wanted.
-        let next = way.iter().enumerate().rev().find(|(_, s)| !(s.folder && scene == "ParadeAreaScene") && s.id.parse().is_ok_and(|id| tiles.iter().any(|t| t.2 == s.kind && t.3.contains(&id))));
+        // another place than the one wanted. The map of an area lists the Farplane without showing it.
+        let next = way.iter().enumerate().rev().find(|(_, s)| !(s.folder && scene == "ParadeAreaScene") && !farplane(s) && s.id.parse().is_ok_and(|id| tiles.iter().any(|t| t.2 == s.kind && t.3.contains(&id))));
         let half = item(&[crate::SCORN]).filter(|_| halves && (lost || !left.contains(crate::SCORN)));
         // A map with "skip" is only a scene of the story, which any tap here may start; the button
         // comes after a while. Any other map outside of towns is a quest that is on.
@@ -516,6 +548,19 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
             continue;
         } else if let Some(p) = item(&["close"]).filter(|_| scene == "WorldScene" && way[0].id == at[3].to_string()) {
             p // the window that changes the world lies over the lands
+        } else if scene == "GateScene" && farplane(goal) {
+            match item(&[FARPLANE.1]).filter(|_| taps < 4) {
+                Some(p) => {
+                    tapped = Some((way.len() - 1, here));
+                    p
+                }
+                None if waits < 4 && taps < 4 => {
+                    waits += 1;
+                    screen = crate::stable(500, 3000, 0);
+                    continue;
+                }
+                None => return locked(),
+            }
         } else if let Some(p) = unfilter(&screen, next.is_some()).filter(|_| vortex && way.len() > 1 && scene.starts_with("Gate") && taps < 4) {
             p
         } else if let Some((i, step)) = next {
@@ -598,17 +643,20 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
         } else if let Some(p) = half {
             left.insert(crate::SCORN.into());
             p
-        } else if let Some(p) = item(&[&goal.id]).filter(|p| footer && taps % 5 < 4 && (goal.id == "home" || crate::frame_size().is_some_and(|[_, h]| p.1 > 0.9 * h))) {
-            // After four taps, whatever lies over the bar is closed first.
+        } else if let Some(Bar::Clear(p)) = bar {
+            (cleared, pressed) = (true, 1);
+            p
+        } else if let Some(p) = item(&[&goal.id]).filter(|p| footer && (goal.id == "home" || crate::frame_size().is_some_and(|[_, h]| p.1 > 0.9 * h))) {
+            pressed += 1;
             tapped = Some((0, here));
             p
-        } else if let Some(p) = item(&[if menu { &goal.id } else { "world" }]).filter(|p| carousel && crate::frame_size().is_some_and(|[w, h]| crate::is_wide(w, h) || p.1 < 0.5 * h || (p.0 - 0.5 * w).abs() < 0.2 * w)) {
+        } else if let Some(p) = carousel.then(home_point).flatten() {
             if !left.insert(scene.clone()) && !lost {
                 return locked();
             }
             tapped = menu.then_some((0, here));
             p
-        } else if carousel && (item(&[&format!("{} (locked)", goal.id)]).is_some() || waits >= 12 && TILES.iter().any(|t| item(&[t]).is_some())) {
+        } else if carousel && (item(&[&locked_home_tile]).is_some() || waits >= 12 && TILES.iter().any(|t| item(&[t]).is_some())) {
             return locked(); // or all around the carousel: other locked tiles have no name
         } else if carousel && waits < 12 {
             // The carousel appears seconds after the rest; only its middle tile opens. (The wide
@@ -655,12 +703,30 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
     "!the way took too long\n".into()
 }
 
-/// Where to tap for the first of the wanted items on a screen; "text*" is any item with that text.
-/// An open tab counts by its name.
+/// What to do for a page of the bar.
+#[derive(Debug, PartialEq)]
+enum Bar { Press, Clear((f32, f32)), Fail }
+
+/// `pressed`: how often its button was tapped and the page did not come; `close`: the way out of what may lie
+/// over the bar. That is closed once, for one more tap.
+fn bar(pressed: u32, close: Option<(f32, f32)>) -> Bar {
+    match close {
+        _ if pressed < 2 => Bar::Press,
+        Some(p) => Bar::Clear(p),
+        None => Bar::Fail,
+    }
+}
+
+/// Where to tap for the first of the wanted items on a screen. "text*" matches a label containing
+/// the text and "* text" matches an enabled item ending in that word or phrase.
 fn item(screen: &str, want: &[&str]) -> Option<(f32, f32)> {
     want.iter().find_map(|w| screen.lines().skip(1).filter_map(|l| {
         let v: Vec<&str> = l.trim_end_matches(" +selected").splitn(4, ' ').collect();
-        (v.get(3) == Some(w) || (w.ends_with('*') && v.get(3)?.contains(w.trim_end_matches('*')))).then(|| Some((v[1].parse().ok()?, v[2].parse().ok()?)))?
+        let text = *v.get(3)?;
+        (text == *w
+            || w.strip_suffix('*').is_some_and(|part| text.contains(part))
+            || w.strip_prefix('*').is_some_and(|end| !text.starts_with('~') && text.ends_with(end)))
+            .then(|| Some((v[1].parse().ok()?, v[2].parse().ok()?)))?
     }).next())
 }
 
@@ -733,6 +799,7 @@ fn arrived(goal: &Step, scene: &str, at: [i32; 4]) -> bool {
         "land" => scene == "LandScene" && at[2] == id,
         "area" => scene == "AreaScene" && at[1] == id,
         "dungeon" => QUESTS.contains(&scene) && at[0] == id,
+        "menu" if goal.id == "arena" && scene == "RbRankingScene" => true,
         "menu" => scene.eq_ignore_ascii_case(&format!("{}{}", goal.id, if goal.id == "home" { "Scene" } else { "TopScene" })),
         _ => false,
     }
@@ -828,6 +895,29 @@ mod tests {
         let at = |id: &str, scene: &str| arrived(&Step { kind: "menu", id: id.into(), name: String::new(), folder: false }, scene, [0; 4]);
         assert!(at("home", "HomeScene") && at("unit", "UnitTopScene") && at("gacha", "GachaTopScene"));
         assert!(!at("unit", "HomeScene") && !at("gacha", "GachaDetailScene"));
+        assert!(at("arena", "RbRankingScene"));
+    }
+
+    #[test]
+    fn a_page_of_the_bar_that_does_not_come_is_given_up() {
+        assert_eq!([0, 1, 2].map(|n| bar(n, None)), [Bar::Press, Bar::Press, Bar::Fail]);
+        let (mut pressed, mut cleared, mut taps) = (0, false, Vec::new());
+        loop {
+            match bar(pressed, (!cleared).then_some((1.0, 2.0))) {
+                Bar::Press => (pressed, taps) = (pressed + 1, [taps, vec!["gacha"]].concat()),
+                Bar::Clear(_) => (pressed, cleared, taps) = (1, true, [taps, vec!["close"]].concat()),
+                Bar::Fail => break,
+            }
+        }
+        assert_eq!(taps, ["gacha", "gacha", "close", "gacha"]);
+    }
+
+    #[test]
+    fn home_tiles_can_be_labeled_with_orb_counts() {
+        let screen = "HomeScene 900 1600\n0 120 1310 ~0/10 arena\n1 109 1310 remaining 52:32 0/10 arena\n2 320 1327 10/10 vortex\n3 582 1327 world\n";
+        assert_eq!(item(screen, &["arena", "* arena"]), Some((109.0, 1310.0)));
+        assert_eq!(item(screen, &["vortex", "* vortex"]), Some((320.0, 1327.0)));
+        assert_eq!(item(screen, &["world", "* world"]), Some((582.0, 1327.0)));
     }
 
     #[test]
@@ -857,7 +947,7 @@ mod tests {
         text("LAND_NAME", &[("LAND_NAME_11", "Grandshelt")]);
         text("AREA_NAME", &[("AREA_NAME_111", "Grandshelt Isles"), ("AREA_NAME_725", "The Gathering"), ("AREA_NAME_729", "A Promise Beyond Time"), ("AREA_NAME_218", "Cactuar Dunes"), ("AREA_NAME_950", "Daily Challenge"), ("AREA_NAME_1044", "Daily Challenge")]);
         text("DUNGEON_NAME", &[("DUNGEONS_NAME_72902", "Earth Shrine"), ("DUNGEONS_NAME_11101", "Earth Shrine"), ("DUNGEONS_NAME_21801", "Desert"), ("DUNGEONS_NAME_21802", "Quest of Doom"), ("DUNGEONS_NAME_21803", "Vortex Dungeon 1"), ("DUNGEONS_NAME_95301", "Domain of Fire"), ("DUNGEONS_NAME_95302", "Phantom Domain"), ("DUNGEONS_NAME_96001", "Cruel Creations")]);
-        text("TOWN_NAME", &[("TOWN_NAME_1101", "Town of Mitra")]);
+        text("TOWN_NAME", &[("TOWN_NAME_1101", "Town of Mitra"), ("TOWN_NAME_9001", "Farplane")]);
         text("MISSION", &[("MISSION_NAME_1110102", "Earth Shrine - Exit"), ("MISSION_NAME_7290201", "Mitra Under Siege")]);
         mst("WORLD", "{\"9Pb24aSy\":\"1\"}\n{\"9Pb24aSy\":\"2\"}\n");
         mst("LAND", "{\"Esxe71j3\":\"11\",\"9Pb24aSy\":\"1\"}\n");
@@ -867,7 +957,7 @@ mod tests {
             "DUNGEON",
             "{\"U9iHsau3\":\"96001\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"960\"}\n{\"U9iHsau3\":\"95301\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"953\"}\n{\"U9iHsau3\":\"95302\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"953\"}\n{\"U9iHsau3\":\"72902\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"729\"}\n{\"U9iHsau3\":\"11101\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\"}\n{\"U9iHsau3\":\"21801\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n{\"U9iHsau3\":\"21802\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n{\"U9iHsau3\":\"21803\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"218\"}\n",
         );
-        mst("TOWN", "{\"Gh92V3Tx\":\"1101\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\"}\n");
+        mst("TOWN", "{\"Gh92V3Tx\":\"1101\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\"}\n{\"Gh92V3Tx\":\"9001\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\"}\n");
         mst(
             "MISSION",
             "{\"qo3PECw6\":\"1110102\",\"9Pb24aSy\":\"1\",\"Esxe71j3\":\"11\",\"uv60hgDW\":\"111\",\"U9iHsau3\":\"11101\"}\n{\"qo3PECw6\":\"7290201\",\"9Pb24aSy\":\"2\",\"uv60hgDW\":\"729\",\"U9iHsau3\":\"72902\"}\n",
@@ -894,6 +984,7 @@ mod tests {
         assert_eq!(way("nowhere"), "");
         let vortex = "world 2 Dimensional Vortex";
         assert_eq!(way("Vortex"), vortex);
+        assert_eq!(way("farplane"), format!("{vortex} > town 9001 Farplane"), "not on the map of the area that its row names");
         assert_eq!(way("daily challenge"), format!("{vortex} > area 1044 Daily Challenge"), "the copy that is open");
         assert_eq!(way("cactuar dunes"), format!("{vortex} > area 218 Cactuar Dunes"), "a tile of the vortex itself");
         assert_eq!(way("story events"), format!("{vortex} > area 725 Story Events"));

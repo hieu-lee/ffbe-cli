@@ -2,9 +2,12 @@
 //! or its Windows port.
 //! Every command prints the settled screen: scene line, then "id label" per item.
 
+#[cfg(test)]
+mod fake;
 mod pc;
 mod phone;
 mod play;
+mod tour;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -15,20 +18,21 @@ use std::time::Duration;
 
 const AGENT_VER: &str = env!("FFBE_AGENT_VER");
 /// After actions: wait up to 1.5s for the screen to react, then until the game takes input and
-/// the screen is unchanged for 250ms (6s at most, longer while the game is busy).
+/// the screen is unchanged for 250ms, less in a fight (6s at most, longer while the game is busy).
 const SETTLE: &str = "d 250 6000 1500";
 const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  s            screen (default)        t T          tap
- h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms; D = u|d|l|r[N] (400) or T
+ h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms (200 on the field of a battle); D = u|d|l|r[N] (400) or T
  x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22;
-              in battle it waits until the attacks are over
- hits         when the last `x` hit and for how much; a gap that ends a chain starts a new line (last)
+              in battle it waits until the attacks are over, and leaves out taps once all foes are down
+ hits         when the last `x` hit and for how much; taps that came too late come first; a gap that
+              ends a chain starts a new line, of several foes each with its name (last)
  k KEY        key (back|home|menu|enter|N; on the PC back|enter)   w ms   wait
  num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
               summon up to the list of its results; from that list, closes it; from the results
-              of a quest, a lost battle, or a fight on a map, taps through all their pages (never
-              answers a question);
+              of a quest, Arena, a lost battle, or a fight on a map, taps through their pages (answers
+              no question, only yes to skipping a scene);
               ends the show of an awakening; closes picture hints
  start        launch the game; wake it when it sleeps, relaunch it when it hangs
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
@@ -39,11 +43,17 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               other commands may follow; quote a name that holds a command word (map)
  play [QUEST] [all] [anyway]   play a quest from the open list (the lowest without all its
               stars) or a named one up to its reward, with its objectives: picks the strongest
-              companion, casts what they ask for, attacks; tough enemies meet the best skills and healing;
+              companion, casts and evokes what they ask for, attacks in chains; tough enemies meet the best skills and healing;
               walks an exploration and takes what lies there, also with keys. all = one after the
               other; anyway = although an objective or the HP speaks against it. No lapis or
               continues, an item only for an objective; stops at any question that it does not know.
               `play` alone goes on with what has begun. Takes the rest of the line
+ tour [plan] [keys]   take everything on the open town or exploration on the shortest way, which is
+              known before the first step: chests, harvest points, and people with a quest that
+              begins or can be finished, or who open a way in a talk (says Yes to them, never for
+              lapis; gives no rare things or gear). Fights on the way as `play` does; does not
+              touch the goal. Prints what each thing gave, then what is left and why. keys = locked
+              chests too; plan = only print the way
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
               as 'id kind name'; the name of a stage shows its quest with only the stages of that
               name; /TEXT = only lines with that text, of a quest whole missions (/from, /chain, /drop;
@@ -64,7 +74,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  st UNIT +STAT   owned gear, materia, cards, espers that raise STAT (atk, evade, provoke,
               dragon, fire ..; a wrong STAT lists all), best first
  chain A / B x2 ..   best tap frames for `x` to chain 2-6 attacks (ability, LB, magic, or a
-              unit's normal attack; x2 = cast twice), with hits and damage multipliers;
+              unit's normal attack, `unit A` if an ability has its name; x2 = cast twice), with hits and
+              damage multipliers;
               `finish C +200` = C has to land on the top of the chain, its chaincap is 200;
               `C @566` = its first hit comes 566 frames after the tap (from `hits`), for a `~`
  map [R]      exploration map around you, radius R tiles (default 10; no screen, last)
@@ -79,6 +90,8 @@ T = id from the last printed screen | x,y | label text (case-insensitive; exact,
     in a list type whole words: a part of a word is slow, it searches the whole list first
 -c  show item centers (x y); the screen counts as 900 wide at any size,
     or 1800 in the wide picture of the PC version
+Lookups (i own st opt chain) never start the game; only in the emulator they need it. They and looks (s map hits raw, tour plan)
+may run beside a call that plays; of two that touch the game the second one waits up to 20 s.
 Output: scene, then 'id label' top-to-bottom; '~' disabled, '»' dialog, '?x,y' unlabeled
 button, [name] picture/sprite, LBn% limit gauge, +word panel state, (on)/(off) a mark to tap.";
 
@@ -137,13 +150,15 @@ fn wslpath(form: &str, p: &str) -> String {
     w.ok().filter(|o| o.status.success()).map_or(p.into(), |o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-/// Run a program, with this text as its input. WSL gives up on a Windows program that
+/// Run a program, with this line as its input, if any, which then stays open: the agent for the PC breaks off
+/// a request when it ends with this program. WSL gives up on a Windows program that
 /// does not start within 10 seconds, as on a busy PC; nothing has run then, so it is tried again.
 fn run(c: &mut Command, input: &str) -> std::io::Result<Output> {
     for left in (0..6).rev() {
         let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
         // An error here is one of the program, which tells it itself.
-        let _ = child.stdin.take().map_or(Ok(()), |mut i| i.write_all(input.as_bytes()));
+        let mut open = child.stdin.take().filter(|_| !input.is_empty());
+        let _ = open.as_mut().map_or(Ok(()), |i| i.write_all(format!("{input}\n").as_bytes()));
         let o = child.wait_with_output()?;
         if left == 0 || o.status.success() || !String::from_utf8_lossy(&o.stderr).contains("UtilAcceptVsock") {
             return Ok(o);
@@ -161,7 +176,7 @@ fn limit(cmd: &str) -> u32 {
             ("t", 4) | ("s", 6) => v.last()?.parse::<f32>().ok(),
             ("x", _) => Some(v.iter().skip(3).step_by(3).filter_map(|f| f.parse().ok()).fold(0.0, f32::max) * 50.0 + 20000.0), // may stand still for a cut-in
             ("opt", _) => Some(90000.0),
-            ("g", _) => Some(300000.0), // a walk across a big map, on a slow device
+            ("g" | "visit" | "talk", _) => Some(300000.0), // a walk across a big map, on a slow device
             ("to", _) => Some(120000.0), // many screens
             ("num" | "pan", _) => Some(60000.0), // a pan drags across up to 40 screens
             ("m", _) => Some(20000.0), // a film may have to end first
@@ -187,6 +202,12 @@ trait Host {
     fn wake(&self) -> bool;
     /// Whether the system says that the game does not respond.
     fn hung(&self) -> bool;
+    /// Answer what needs only the tables of the game (`i`, `chain` ..). It never starts the game.
+    fn lookup(&self, request: &str) -> String;
+    /// Another game whose tables tell what this one keeps on its server.
+    fn other(&self) -> Option<Box<dyn Host>> {
+        None
+    }
     /// Copy a data file of the game out, given by its path on a phone. Its size or the error.
     fn pull(&self, from: &str, to: &str) -> Result<String, String>;
 
@@ -199,10 +220,17 @@ trait Host {
         !self.agent("d").starts_with('!') && !self.frozen(ms)
     }
     /// Make sure the current agent is loaded in the game; idempotent. Returns the live
-    /// screen when the check could fetch it in the same round trip.
-    fn ensure_agent(&self) -> Option<String> {
-        if let Some(screen) = self.agent("v;d").strip_prefix(AGENT_VER) {
-            return Some(screen.to_string());
+    /// screen when the check could fetch it in the same round trip. `alone` runs before
+    /// the agent is started or replaced, which ends what another call does.
+    fn ensure_agent(&self, alone: &dyn Fn()) -> Option<String> {
+        for held in [false, true] {
+            if let Some(screen) = self.agent("v;d").strip_prefix(AGENT_VER) {
+                return Some(screen.to_string());
+            }
+            // The call that held the game may have started it meanwhile.
+            if !held {
+                alone();
+            }
         }
         self.connect();
         None
@@ -228,9 +256,14 @@ trait Host {
     }
 }
 
+/// Where the Windows version of Exvius Offline is expected.
+fn exvius() -> String {
+    format!("/mnt/c/Users/{}/Exvius", var("USER", ""))
+}
+
 /// The Windows port when it is there, else the emulator.
 fn host() -> Box<dyn Host> {
-    let dir = PathBuf::from(var("FFBE_PC", &format!("/mnt/c/Users/{}/Exvius", var("USER", ""))));
+    let dir = PathBuf::from(var("FFBE_PC", &exvius()));
     if pc::game(&dir).is_some() { Box::new(pc::Pc::new(&dir)) } else { Box::new(phone::Phone::new()) }
 }
 
@@ -358,6 +391,9 @@ fn stone(label: &str) -> &str {
     label.split(" X").next().unwrap_or(label)
 }
 
+/// How the page begins that a skill like Libra opens.
+const LIBRA: &str = "BattleLibra";
+
 /// How the screen with the ring of stones begins.
 const STONES: &str = "BeastMixScene ";
 
@@ -377,9 +413,40 @@ fn results(screen: &str) -> bool {
     ["Result", "WaveResult", "MissionResult", "RaidResult", "BattleGameOver"].iter().any(|s| screen.starts_with(s)) || fight_over(screen)
 }
 
+fn arena_results(screen: &str) -> bool {
+    ["RbResultScene ", "RbResultPointScene ", "RbResultRankingScene "].iter().any(|s| screen.starts_with(s))
+}
+
+/// Whether the field of a battle is open.
+fn field(screen: &str) -> bool {
+    screen.split(' ').next().is_some_and(|s| s.ends_with("BattleScene"))
+}
+
+/// Whether the menu of a unit in a fight is open: its skills or items.
+fn unit_menu(screen: &str) -> bool {
+    screen.starts_with("BattleAbilityMenu") || screen.starts_with("BattleItemMenu")
+}
+
+/// Where the choices begin in the menu of a unit: over them stand the enemy, the unit and its MP.
+fn choices(items: &Items) -> Option<usize> {
+    items.iter().position(|i| i.3.starts_with("mp ")).map(|i| i + 1)
+}
+
 /// Whether the result of a fight on a map shows; the map comes back after a tap.
 fn fight_over(screen: &str) -> bool {
     screen.starts_with("EncountBattle") && parse_screen(screen).iter().any(|i| i.3 == "battle_result")
+}
+
+/// The button that closes a page that only tells something, like a recipe that was won or a page of help: no
+/// question.
+fn only_tells(items: &Items) -> Option<(f32, f32)> {
+    let at = |what: &str| items.iter().find(|i| i.3 == what).map(|i| (i.1, i.2));
+    at("[tuto_close_btn]").or(at("ok")).filter(|_| !["no", "cancel", "return", "yes"].iter().any(|b| at(b).is_some()))
+}
+
+/// Whether somebody talks, or a scene runs that can be skipped.
+fn talks(items: &Items) -> bool {
+    items.iter().any(|i| i.3 == "skip" || i.3.starts_with('»'))
 }
 
 /// Whether the map is there to walk on: no talk or question covers it.
@@ -392,7 +459,17 @@ fn on_map(screen: &str) -> bool {
 fn past_results(screen: &str) -> Option<(f32, f32)> {
     let items = parse_screen(screen);
     let at = |what: &[&str]| items.iter().find(|i| what.contains(&i.3.to_lowercase().as_str())).map(|i| (i.1, i.2));
-    if !results(screen) || at(&["yes", "no", "ok", "cancel"]).is_some() {
+    if at(&["yes", "no", "cancel"]).is_some() {
+        return None;
+    }
+    let ok = at(&["ok"]);
+    if screen.starts_with("RbResultRankingScene ") {
+        return ok;
+    }
+    if arena_results(screen) {
+        return ok.or_else(|| frame(screen).map(|(w, h)| (0.5 * w, 0.5 * h)));
+    }
+    if !results(screen) || ok.is_some() {
         return None;
     }
     at(&["next", "close"]).or_else(|| frame(screen).map(|(w, h)| (0.5 * w, 0.8 * h)))
@@ -405,7 +482,7 @@ fn is_move(m: &str) -> bool {
 
 /// The words of a name, up to the next command; a quoted name may hold any word.
 fn name<'a>(cmd: &str, a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
-    const COMMANDS: [&str; 21] = ["s", "play", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
+    const COMMANDS: [&str; 22] = ["s", "play", "tour", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
     let mut words = vec![need(cmd, a.next())];
     while let Some(w) = a.next_if(|w| !COMMANDS.contains(w)) {
         words.push(w);
@@ -501,6 +578,7 @@ impl Session {
         };
         self.keep(screen);
         if err == "frozen" {
+            hold(); // also when the call only looks
             if !self.dev.wake() {
                 die(HANGS);
             }
@@ -563,6 +641,14 @@ impl Session {
             return self.printed.iter().find(|i| i.0 == id).map(|i| (i.1, i.2)).unwrap_or_else(|| die(&format!("no id {id} on last screen")));
         }
         self.refresh();
+        // The menu of the last unit may still be closing: this is for the field below it.
+        let listed = |mut items: Items| {
+            items.drain(..choices(&items).unwrap_or(0));
+            find_label(&items, t, false).is_some()
+        };
+        if unit_menu(&self.screen) && self.ran && !listed(parse_screen(&self.screen)) && !listed(self.all_rows()) {
+            self.leave_menu();
+        }
         if let Some(p) = self.turn_to(t) {
             return p;
         }
@@ -592,11 +678,26 @@ impl Session {
     fn button(&mut self, t: &str) -> (f32, f32) {
         let p = self.target(t);
         let here = parse_screen(&self.screen).into_iter().find(|i| (i.1, i.2) == p && self.queue.is_empty());
-        let Some((.., label)) = here else { return p };
+        // No list on the field of a battle.
+        let Some((.., label)) = here.filter(|_| !field(&self.screen)) else { return p };
         let Some(q) = cut_off(&self.dev.agent("a"), &label, p) else { return p };
         self.scroll(&format!("pan {} {}", q.0, q.1));
         self.printed.clear(); // ids of later steps would tap what was there before
         only(&parse_screen(&self.screen), &label).unwrap_or_else(|| die(&format!("'{label}' was cut off, the list has moved to it: choose again")))
+    }
+    /// Wait until the menu of a unit has closed after a choice in it.
+    fn leave_menu(&mut self) {
+        for _ in 0..10 {
+            if !unit_menu(&self.screen) {
+                return;
+            }
+            let out = self.dev.agent("d 60 300");
+            self.accept(out);
+        }
+    }
+    /// Everything on the page, also what a list has beyond its edge.
+    fn all_rows(&self) -> Items {
+        parse_screen(&self.dev.agent("a").replace(" @", " "))
     }
     /// Turn the stones for an esper until the one of this whole name can be tapped.
     fn turn_to(&mut self, t: &str) -> Option<(f32, f32)> {
@@ -628,7 +729,7 @@ impl Session {
     fn scroll_to(&mut self, t: &str, sure: bool) -> Option<(f32, f32)> {
         let mut last = None;
         loop {
-            let at = find_label(&parse_screen(&self.dev.agent("a").replace(" @", " ")), t, sure)?;
+            let at = find_label(&self.all_rows(), t, sure)?;
             if last == Some(at) {
                 return None; // the end of the map or list, or not scrollable
             }
@@ -690,11 +791,15 @@ impl Session {
     /// `n`: skip or read on through talk, films, results and summons.
     fn go_on(&mut self) {
         self.refresh();
+        if self.screen.starts_with("RbResultRankingScene ") && past_results(&self.screen).is_none() {
+            let out = self.dev.agent("d 250 6000 1500");
+            self.accept(out);
+        }
         // Skip a cutscene when offered, else tap the dialog; a short gap between lines
         // gets one more settle before giving up. A summon plays on at each tap, up to the
         // whole list of its results.
         let (mut waited, mut silent) = (false, 0);
-        let (results, mut same) = (results(&self.screen), 0);
+        let (results, mut same) = (results(&self.screen) || arena_results(&self.screen), 0);
         for step in 0..200 {
             let items = parse_screen(&self.screen);
             let at = |what: &str| items.iter().find(|i| i.3 == what).map(|i| (i.1, i.2));
@@ -718,16 +823,27 @@ impl Session {
                 self.accept(out);
                 continue;
             }
+            // What a skill like Libra shows about an enemy.
+            if shows(LIBRA) {
+                self.close_libra();
+                if self.screen.starts_with(LIBRA) {
+                    break;
+                }
+                continue;
+            }
             if results {
                 let Some((x, y)) = past_results(&self.screen).filter(|_| same < 4) else { break };
                 let before = self.screen.clone();
-                self.push(Step::Agent(format!("t {x} {y}")));
-                self.flush();
+                // The next page gets its tap as soon as it is drawn; the last one settles below.
+                let settle = if arena_results(&self.screen) { SETTLE } else { "d 60 3000 1000" };
+                let out = self.dev.agent(&format!("m;t {x} {y};{settle}"));
+                (self.ran, self.live) = (true, false);
+                self.waiting = None;
+                self.accept(out);
                 same = if self.screen == before { same + 1 } else { 0 };
                 continue;
             }
-            let next = items.iter().find(|i| i.3 == "skip").or_else(|| items.iter().find(|i| i.3.starts_with('»')));
-            let Some(i) = next.cloned() else {
+            if !talks(&items) {
                 if waited {
                     break;
                 }
@@ -739,32 +855,26 @@ impl Session {
                 silent += 1;
                 waited = start.elapsed() < Duration::from_millis(4000) || silent > 5;
                 continue;
-            };
+            }
             (waited, silent) = (false, 0);
-            let before = self.screen.clone();
-            if i.3.starts_with('»') {
-                // One tap brings the next line, another one shows it whole; the words change, so
-                // nothing has to settle for long. After the last line the second tap would hit what
-                // lies behind the talk. The mark, and a time to react, make the agent wait
-                // through a scene without words.
-                self.ran = true;
-                self.waiting = None;
-                let out = self.dev.agent(&format!("m;t {} {};d 60 120 1", i.1, i.2));
-                self.accept(out);
-                let now = parse_screen(&self.screen);
-                if self.screen != before && now.iter().any(|n| n.3.starts_with('»') && (n.1, n.2) == (i.1, i.2)) && !now.iter().any(|n| ["yes", "no", "ok", "skip"].contains(&n.3.to_lowercase().as_str())) {
-                    let out = self.dev.agent(&format!("t {} {};d 150 400", i.1, i.2));
-                    self.accept(out);
-                }
-                if self.screen != before {
-                    continue;
-                }
+            // The agent taps each line and the skip button in the frame in which it shows.
+            if self.read_on("talk;d 100 2000").error.is_some() {
+                break; // it waits for a choice
             }
-            self.push(Step::Agent(format!("t {} {}", i.1, i.2)));
+        }
+        if results {
+            let out = self.dev.agent(SETTLE);
+            self.live = false;
+            self.accept(out);
+        }
+    }
+    /// Close the page that a skill like Libra opens over a battle.
+    fn close_libra(&mut self) {
+        let close = |s: &Session| parse_screen(&s.screen).iter().find(|i| i.3 == "libra_close").map(|i| (i.1, i.2)).filter(|_| s.screen.starts_with(LIBRA));
+        for _ in 0..5 {
+            let Some((x, y)) = close(self) else { return };
+            self.push(Step::Agent(format!("t {x} {y}")));
             self.flush();
-            if self.screen == before {
-                break; // the dialog does not advance (it waits for a choice)
-            }
         }
     }
     fn push(&mut self, st: Step) {
@@ -780,6 +890,81 @@ impl Session {
     }
 }
 
+/// What a call of the CLI needs of the game.
+#[derive(Debug, PartialEq)]
+enum Use {
+    /// Its tables: that never waits, and works without the game.
+    Data,
+    /// A look at it, which goes beside anything else.
+    Look,
+    /// It is touched: by one call at a time.
+    Act,
+}
+
+fn use_of(args: &[String]) -> Use {
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["i" | "own" | "st" | "opt" | "chain", ..] => Use::Data,
+        [] | ["s"] | ["hits" | "map" | "raw", ..] | ["tour", "plan"] | ["tour", "plan", "keys"] | ["tour", "keys", "plan"] => Use::Look,
+        _ => Use::Act,
+    }
+}
+
+/// The live screen, after the game and its agent are started where the call needs them: a lookup does not.
+fn connected(dev: &dyn Host, needs: Use, hold: &dyn Fn()) -> Option<String> {
+    if needs == Use::Data { None } else { dev.ensure_agent(hold) }
+}
+
+/// Answer a lookup. FFBE ReVision keeps what monsters have and do on its server: the tables of Exvius Offline
+/// tell it, where they have the same monster.
+fn look_up(dev: &dyn Host, cmd: &str, q: &str) -> String {
+    let request = format!("{cmd} {q}");
+    let own = dev.lookup(&request);
+    let Some(other) = dev.other().filter(|_| cmd == "i") else { return own };
+    // Its id and name, when the answer is one: "109001000 monster Hornet".
+    fn monster(r: &str) -> Option<(&str, &str)> {
+        r.lines().next()?.split_once(" monster ").filter(|r| !r.0.contains(' '))
+    }
+    // With a filter that only the server knows, the name alone tells which monster it is.
+    let plain = q.rsplit_once(" /").filter(|q| about_monsters(q.1)).map(|q| dev.lookup(&format!("i {}", q.0)));
+    let Some(wanted) = monster(plain.as_ref().unwrap_or(&own)) else { return own };
+    let r = other.lookup(&request);
+    // For a name that it does not have it tells of one that is only like it.
+    if monster(&r).is_some_and(|m| m.0 == wanted.0 || m.1 == wanted.1) {
+        format!("from Exvius Offline, FFBE ReVision may differ:\n{r}")
+    } else {
+        own
+    }
+}
+
+/// Does this filter of `i` ask for what a monster does, drops, or has: "ai", "drop", "hp130"?
+fn about_monsters(filter: &str) -> bool {
+    let filter = filter.trim().to_lowercase();
+    filter == "ai" || filter.starts_with("drop") || filter.strip_prefix("hp").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Wait until no other call touches the game; the file is locked as long as it is open. The error tells which
+/// call holds it.
+fn alone(what: &str, patience: Duration) -> Result<std::fs::File, String> {
+    let path = cached("acts");
+    let mut file = std::fs::File::options().create(true).read(true).write(true).truncate(false).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let start = std::time::Instant::now();
+    while file.try_lock().is_err() {
+        if start.elapsed() > patience {
+            let since = file.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(0, |t| t.as_secs());
+            return Err(format!("nothing was done: `ffbe {}` has held the game for {since} s", std::fs::read_to_string(&path).unwrap_or_default().trim()));
+        }
+        wait_ms(20);
+    }
+    let _ = file.set_len(0).and_then(|()| file.write_all(what.as_bytes()));
+    Ok(file)
+}
+
+/// Hold the game until this run ends.
+fn hold() {
+    static HELD: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+    HELD.get_or_init(|| alone(&std::env::args().skip(1).collect::<Vec<_>>().join(" "), Duration::from_secs(20)).unwrap_or_else(|e| die(&e)));
+}
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let coords = args.first().is_some_and(|a| a == "-c");
@@ -791,25 +976,30 @@ fn main() {
         println!("{HELP}");
         return;
     }
+    // Before another call that is waited for changes it: ids are those that the caller saw.
+    let last = std::fs::read_to_string(cached("screen")).unwrap_or_default();
+    let needs = use_of(&args);
+    if needs == Use::Act {
+        hold();
+    }
     let dev = host();
-    if args.first().is_some_and(|a| a == "start") {
-        args.remove(0);
+    let start = args.first().is_some_and(|a| a == "start");
+    if start {
         dev.start();
     }
-    let fresh = dev.ensure_agent();
-    let last = std::fs::read_to_string(cached("screen")).unwrap_or_default();
+    let fresh = connected(&*dev, needs, &hold);
     let mut s = Session { dev, printed: parse_screen(&last), screen: last, live: false, queue: Vec::new(), coords, ran: false, waiting: None };
     if let Some(live) = fresh {
         s.accept(live);
     }
-    let mut a = args.iter().map(String::as_str).peekable();
+    let mut a = args.iter().skip(usize::from(start)).map(String::as_str).peekable();
     while let Some(cmd) = a.next() {
         match cmd {
             "s" => {}
             "start" => {
                 s.flush();
                 s.dev.start();
-                s.dev.ensure_agent();
+                s.dev.ensure_agent(&hold);
                 (s.live, s.ran) = (false, true);
                 s.refresh();
             }
@@ -890,7 +1080,7 @@ fn main() {
                     die(&format!("{cmd}: missing name"));
                 }
                 s.settle_pending();
-                let r = s.dev.agent(&format!("{cmd} {q}"));
+                let r = look_up(&*s.dev, cmd, &q);
                 if r.is_empty() {
                     die("no reply from agent");
                 }
@@ -903,6 +1093,13 @@ fn main() {
                 let mut flag = |w: &str| words.iter().position(|x| *x == w).map(|i| words.remove(i)).is_some();
                 let (all, anyway) = (flag("all"), flag("anyway"));
                 s.play(&play::Order { name: words.join(" ").replace(';', " "), all, anyway });
+            }
+            "tour" => {
+                let words: Vec<&str> = std::iter::from_fn(|| a.next_if(|w| ["plan", "keys"].contains(w))).collect();
+                s.tour(words.contains(&"keys"), words.contains(&"plan"));
+                if words.contains(&"plan") && a.peek().is_none() {
+                    return;
+                }
             }
             "w" => {
                 let t = need("w", a.next()).parse::<f32>().ok().filter(|t| (0.0..=600000.0).contains(t));
@@ -934,6 +1131,8 @@ fn main() {
                     die("x: T@FRAME expected, for example x 3@0 4@22");
                 }
                 s.push(Step::Agent(format!("x{taps}")));
+                s.flush();
+                s.close_libra();
             }
             "h" => {
                 let (x, y) = s.button(need(cmd, a.next()));
@@ -944,7 +1143,7 @@ fn main() {
                 let (x, y) = s.target(need(cmd, a.next()));
                 let d = need(cmd, a.next());
                 let (ex, ey) = direction(x, y, d).unwrap_or_else(|| s.target(d));
-                let ms = opt_ms(&mut a, 300.0);
+                let ms = opt_ms(&mut a, if field(&s.screen) { 200.0 } else { 300.0 });
                 s.push(Step::Agent(format!("s {x} {y} {ex} {ey} {ms}")));
             }
             x => die(&format!("unknown command '{x}' (ffbe -h)")),
@@ -1065,6 +1264,19 @@ mod tests {
     }
 
     #[test]
+    fn arena_results_advance_the_animating_score_and_leave_the_rankings_with_ok() {
+        let animation = "RbResultScene 900 1600\n0 450 305 [rankingbattlebg_animation]\n";
+        let points = "RbResultPointScene 900 1600\n0 450 605 rb_rankingpt_total 3760 rb_pt\n";
+        let rankings = "RbResultRankingScene 900 1600\n0 450 605 No. 970 Player\n";
+        assert_eq!(past_results(animation), Some((450.0, 800.0)));
+        assert_eq!(past_results(&format!("{points}1 450 1400 ~ok\n")), Some((450.0, 800.0)));
+        assert_eq!(past_results(&format!("{points}1 450 1400 ok\n")), Some((450.0, 1400.0)));
+        assert_eq!(past_results(&format!("{rankings}1 450 1400 ~ok\n")), None);
+        assert_eq!(past_results(&format!("{rankings}1 450 1400 ok\n")), Some((450.0, 1400.0)));
+        assert_eq!(past_results("RbRankingScene 900 1600\n0 450 1400 rb_start\n"), None);
+    }
+
+    #[test]
     fn a_walk_goes_on_when_nothing_covers_the_map() {
         assert!(on_map("MapScene 900 1600\n0 90 270 minimap\n"));
         assert!(!on_map("MapScene 900 1600\n0 450 1200 »Do you wish to proceed?\n1 300 1400 Yes\n"));
@@ -1119,6 +1331,103 @@ mod tests {
         assert_eq!(settled(vec![Step::Key(4)]), [agent("m"), Step::Key(4), agent("d 250 6000 1500")]);
         assert_eq!(settled(vec![agent("to earth shrine")]), [agent("to earth shrine"), agent("d 250 6000 1500")]);
     }
+
+    #[test]
+    fn a_scene_of_20_lines_takes_three_requests() {
+        // Each line is printed letter by letter: a tap shows it whole, the next one goes on. The agent does
+        // that by itself at `talk`.
+        let read = std::cell::Cell::new(false);
+        let (mut s, asked) = fake::game("", move |cmd| {
+            read.set(read.get() || cmd.starts_with("talk"));
+            format!("MapScene 900 1600\n0 98 1510 menu\n{}", if read.get() { "" } else { "1 450 1200 »Line 1\n" })
+        });
+        s.go_on();
+        assert!(!s.screen.contains('»'));
+        assert_eq!(*asked.borrow(), ["d", "talk;d 100 2000", "scene;d 100 2000"], "it took 42 with a request for each tap");
+    }
+
+    #[test]
+    fn the_next_unit_is_looked_for_when_the_menu_has_closed() {
+        let menu = "BattleAbilityMenuScene 900 1600\n0 450 90 Rain\n1 450 300 mp 18\n2 450 500 Fira Fire damage to all enemies mp 9 black 3\n3 450 1500 list_return\n";
+        let battle = "WaveBattleScene 900 1600\n0 200 1200 Rain LB5% 9/9 18 cmd=magic\n1 600 1200 Lasswell LB5% 9/9 20 cmd=attack\n";
+        let (mut s, asked) = fake::script("", &[menu, menu, battle]);
+        s.push(Step::Agent("t 450 500".into()));
+        assert_eq!(s.target("Lasswell"), (600.0, 1200.0));
+        assert_eq!(asked.borrow()[1..], ["a", "d 60 300"]);
+        // The unit itself, whose name stands over its menu.
+        let (mut s, asked) = fake::script("", &[menu, menu, battle]);
+        s.push(Step::Agent("t 450 500".into()));
+        assert_eq!((s.target("Rain"), asked.borrow().len()), ((200.0, 1200.0), 3));
+        // A skill further down the list is no reason to wait.
+        let below = menu.replace("Fira Fire", "Cure Heal");
+        let whole: &'static str = format!("{below}4 450 2500 @Fira Fire damage to all enemies mp 9 black 3\n").leak();
+        let (mut s, asked) = fake::script("", &[below.clone().leak(), whole, whole, menu]);
+        s.push(Step::Agent("s 200 1200 450 1200 200".into()));
+        assert_eq!((s.target("Fira"), asked.borrow().len()), ((450.0, 500.0), 4));
+        // One more choice of the same skill: its menu stays.
+        let (mut s, asked) = fake::script("", &[menu]);
+        s.push(Step::Agent("t 450 500".into()));
+        assert_eq!((s.target("Fira"), asked.borrow().len()), ((450.0, 500.0), 1));
+        // On the field nothing is cut off, so the list is not asked for.
+        let (mut s, asked) = fake::script(battle, &[]);
+        assert_eq!((s.button("Rain"), asked.borrow().len()), ((200.0, 1200.0), 0));
+    }
+
+    #[test]
+    fn an_agent_that_another_call_has_just_started_is_not_started_again() {
+        let held = std::cell::Cell::new(false);
+        let (s, asked) = fake::script("", &["", concat!(env!("FFBE_AGENT_VER"), "MapScene 900 1600\n")]);
+        assert_eq!(s.dev.ensure_agent(&|| held.set(true)).as_deref(), Some("MapScene 900 1600\n"));
+        assert_eq!((held.get(), asked.borrow().len()), (true, 2));
+    }
+
+    #[test]
+    fn a_lookup_does_not_connect_and_asks_the_other_game_about_monsters() {
+        assert_eq!(["ai", "AI", "drop", "hp130", "hp", "fire", "new", "banner"].map(about_monsters), [true, true, true, true, false, false, false, false]);
+        let (s, asked) = fake::script("", &["1 unit Rain\n"]);
+        assert_eq!(connected(&*s.dev, Use::Data, &|| panic!("it waits")), None);
+        assert_eq!(look_up(&*s.dev, "i", "rain"), "1 unit Rain\n");
+        assert_eq!(*asked.borrow(), ["lookup: i rain"], "it is the only request");
+        // For a query, with what ReVision tells of the name, and what Exvius Offline tells.
+        let both = |q: &str, own: &'static str, other: &'static str| {
+            let own = move |r: &str| if r.contains(" /") { "!on its server\n".into() } else { own.to_string() };
+            look_up(&*fake::beside(own, fake::game("", |_| other.into()).0.dev), "i", q)
+        };
+        let (hornet, full) = ("7 monster Hornet\n", "7 monster Hornet\nhp120\n");
+        let told = "from Exvius Offline, FFBE ReVision may differ:\n7 monster Hornet\nhp120\n";
+        assert_eq!(["monster hornet", "7", "7 monster", "hornet /ai", "hornet /drop"].map(|q| both(q, hornet, full)), [told; 5]);
+        for other in ["!no match\n", "", "8 monster Horn\n"] {
+            assert_eq!(["hornet", "hornet /ai"].map(|q| both(q, hornet, other)), [hornet, "!on its server\n"], "Exvius Offline does not have it");
+        }
+        assert_eq!(["hornet /new", "hornet /ai"].map(|q| both(q, if q.ends_with("new") { hornet } else { "!no match\n" }, full)), ["!on its server\n"; 2]);
+        assert_eq!(both("rain", "1 unit Rain\n", "1 unit Rain\nof Exvius\n"), "1 unit Rain\n");
+    }
+
+    #[test]
+    fn calls_that_touch_the_game_go_one_after_the_other() {
+        let of = |s: &str| use_of(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+        assert_eq!(["i rain", "chain a / b", "", "s", "hits", "tour plan", "tour keys plan"].map(of), [Use::Data, Use::Data, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look]);
+        assert_eq!(["t 4", "s t 4", "tour", "tour plan t 4", "play", "n"].map(of), [Use::Act, Use::Act, Use::Act, Use::Act, Use::Act, Use::Act]);
+        let _game = fake::script("", &[]); // its own folder for files
+        let first = alone("play all", Duration::ZERO).unwrap();
+        let error = alone("t 4", Duration::from_millis(50)).unwrap_err();
+        assert!(error.starts_with("nothing was done: `ffbe play all` has held the game for 0 s"), "{error}");
+        drop(first);
+        assert!(alone("t 4", Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn a_question_is_left_open_and_a_page_about_an_enemy_is_closed() {
+        let (mut s, asked) = fake::script("MapScene 900 1600\n0 450 1200 »Go on?\n", &["!asks\n> Go on?\nMapScene 900 1600\n0 450 1200 »Go on?\n1 300 1400 Yes\n2 600 1400 No\n"]);
+        s.go_on();
+        assert_eq!((asked.borrow().len(), parse_screen(&s.screen).len()), (1, 3));
+        let battle = "WaveBattleScene 900 1600\n0 700 1540 menu\n";
+        let (mut s, asked) = fake::script(LIBRA_PAGE, &[battle, battle]);
+        s.go_on();
+        assert!(asked.borrow()[0].contains("t 450 1400") && s.screen == battle);
+    }
+
+    pub const LIBRA_PAGE: &str = "BattleLibraScene 900 1600\n0 450 200 Searcher\n1 450 250 Machina\n2 450 300 lv 9\n3 450 350 hp 2030/2030\n4 450 400 45/45\n5 450 600 unit_resist_label Fire 0%\n6 450 1400 libra_close\n";
 
     #[test]
     fn optional_milliseconds_only_consume_numbers() {

@@ -18,7 +18,9 @@ mod stats;
 mod summon;
 #[cfg(any(windows, test))]
 mod tables;
+mod talk;
 mod touch;
+mod tour;
 
 #[cfg(windows)]
 use pc as host;
@@ -383,7 +385,7 @@ impl Ctx {
         ["monster_anime_", "unit_anime_", "battle_bg_", "gradation", "gradient", "shadow", "glow", "light", "effect", "fade", "frame_cornerdot", "bg_cornerDot", WIDE].iter().any(|k| name.contains(k))
     }
 
-    fn element(&mut self, n: u64, info: &ClassInfo, r: [f32; 4]) -> Option<(Kind, String, [f32; 4])> {
+    fn element(&mut self, n: u64, info: &ClassInfo, r: [f32; 4], dimmed: bool) -> Option<(Kind, String, [f32; 4])> {
         let c = &info.0;
         if &**c == "11TouchObject" {
             return Some((Kind::Touch, String::new(), r));
@@ -443,7 +445,7 @@ impl Ctx {
                 // Just under the unit that it is about.
                 Some("unit_chara_label_party") => Some((Kind::Cap, "party".into(), [r[0], r[1] - 0.6 * (r[3] - r[1]), r[2], r[3] - 0.6 * (r[3] - r[1])])),
                 Some(f) if decor(f) => None,
-                Some(f) if f.starts_with("homeBanner_") => route::old_tile(f).map(|t| (Kind::Cap, t, r)),
+                Some(f) if f.starts_with("homeBanner_") => route::old_tile(f, dimmed).map(|t| (Kind::Cap, t, r)),
                 Some(f) => {
                     let (k, s) = classify(f);
                     Some((k, s, r))
@@ -477,7 +479,7 @@ impl Ctx {
                     if let Some(name) = stem.strip_prefix("unit_ills_").and_then(data::unit_name) {
                         return Some((Kind::Cap, name, r));
                     }
-                    if let Some(tile) = route::old_tile(stem) {
+                    if let Some(tile) = route::old_tile(stem, dimmed) {
                         return Some((Kind::Cap, tile, r));
                     }
                     // A hand that shows what to do moves about: only the words are listed, with what is below.
@@ -596,9 +598,10 @@ impl Ctx {
                 let r = [r[0] - edge, r[1] - edge, r[2] + edge, r[3] + edge];
                 self.out.push(El { k: Kind::Cover, r: overlap(&r, &clip), s: String::new(), node: n });
             }
-            if let Some((k, mut s, mut r)) = self.element(n, &info, r) {
-                let color = &h[(N_COLOR - HDR) as usize..][..3];
-                if color.iter().all(|c| *c < 200) {
+            let color = &h[(N_COLOR - HDR) as usize..][..3];
+            let dimmed = color.iter().all(|c| *c < 200);
+            if let Some((k, mut s, mut r)) = self.element(n, &info, r, dimmed) {
+                if dimmed {
                     if self.view == View::Raw && k == Kind::Img {
                         let _ = write!(s, " color {color:?}");
                     } else if s.starts_with("button_") {
@@ -644,7 +647,48 @@ impl Ctx {
     }
 }
 
+/// What the threads of the agent share.
+#[derive(Default)]
+struct Server {
+    /// Whether a client closes its own half of the connection while it waits for the reply.
+    halves: bool,
+    /// The agent ends: a newer one takes its place.
+    ends: std::sync::atomic::AtomicBool,
+}
+
+thread_local! {
+    /// The connection of the request that this thread answers.
+    static CLIENT: std::cell::RefCell<Option<(std::net::TcpStream, std::sync::Arc<Server>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the client of the request went away, for example because the CLI was stopped, or the agent ends.
+fn gone() -> bool {
+    CLIENT.with_borrow(|c| c.as_ref().is_some_and(|(s, server)| {
+        if server.ends.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
+        let _ = s.set_nonblocking(true);
+        let seen = s.peek(&mut [0]);
+        let _ = s.set_nonblocking(false);
+        match seen {
+            Ok(n) => n == 0 && !server.halves,
+            Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+        }
+    }))
+}
+
+/// What breaks off a request whose client is gone.
+struct Gone;
+
+/// Go on only while somebody waits for the reply. Never with the finger down: nothing would lift it.
+fn stay() {
+    if gone() {
+        std::panic::resume_unwind(Box::new(Gone));
+    }
+}
+
 fn with_finger<T>(finger: &mut Option<host::Finger>, f: impl FnOnce(&host::Finger) -> Result<T, String>) -> Result<T, String> {
+    stay();
     if finger.is_none() {
         *finger = Some(host::Finger::new()?);
     }
@@ -667,7 +711,7 @@ fn steer(finger: &mut Option<host::Finger>, mut way: impl FnMut((i32, i32)) -> O
     let (mut last, mut since, mut tile) = ((start.player, start.next), Span::new(), start.player);
     with_finger(finger, |j| {
         j.stick(mid, || {
-            let m = map::read(false).filter(|m| m.id == start.id && !m.scripted)?;
+            let m = map::read(false).filter(|m| m.id == start.id && !m.scripted && !gone())?;
             if (m.player, m.next) != last {
                 (last, since) = ((m.player, m.next), Span::new());
             }
@@ -807,7 +851,7 @@ fn go(finger: &mut Option<host::Finger>, to: (i32, i32)) -> String {
                 // The window of a talk that just begins covers the tile before its text shows.
                 let answers = (0..20).any(|_| {
                     std::thread::sleep(Duration::from_millis(50));
-                    map::read(false).is_none_or(|n| n.scripted) || !class(scene()).ends_with("8MapScene") || dialog(&snapshot(View::Screen))
+                    map::read(false).is_none_or(|n| n.scripted) || !on_map() || dialog(&snapshot(View::Screen))
                 });
                 // Some people do not notice a tap, only a bump.
                 return match bump {
@@ -834,7 +878,7 @@ fn go(finger: &mut Option<host::Finger>, to: (i32, i32)) -> String {
         // The tile itself can carry the player on: a ride, or a door to the same map.
         let mut arrived = false;
         let r = steer(finger, |at| {
-            arrived |= at == to;
+            arrived |= at == to || at == route.end() && m.same_door(at, to);
             if at == route.end() || t0.elapsed() > LONGEST {
                 return None;
             }
@@ -860,7 +904,7 @@ fn go(finger: &mut Option<host::Finger>, to: (i32, i32)) -> String {
                 // Without words, like a door that opens, it goes by.
                 dialog(&snapshot(View::Screen))
             } else {
-                !stands && (now.is_some() || !class(scene()).ends_with("8MapScene"))
+                !stands && (now.is_some() || !on_map())
             };
             if done && accepts_input() || t1.0.elapsed() > Duration::from_secs(if stands && !scripted { 2 } else { 6 }) {
                 break now;
@@ -869,7 +913,7 @@ fn go(finger: &mut Option<host::Finger>, to: (i32, i32)) -> String {
         };
         match now {
             None => return String::new(),
-            Some(_) if !class(scene()).ends_with("8MapScene") => return String::new(), // a fight, or a page that opens by itself
+            Some(_) if !on_map() => return String::new(), // a fight, or a page that opens by itself
             // A talk also ends the walk, and so does an exit. Bumping into a chest or door opens it.
             Some(n) if n.scripted || dialog(&snapshot(View::Screen)) || n.id != m.id || arrived || met && !n.chest(to) || n.player == at && next_to(&n) => {
                 keep(None);
@@ -901,7 +945,7 @@ fn timed_taps(finger: &mut Option<host::Finger>, taps: &[(f32, f32, u32)]) -> Re
     let counter = || rd::<u32>(unit + 0xf30);
     let points: Vec<(f32, f32)> = taps.iter().map(|t| (t.0, t.1)).collect();
     let mut start = None;
-    let mut watch = Watch { foes: foes_hp(), hits: Vec::new() };
+    let mut watch = Watch::new();
     let r = with_finger(finger, |j| {
         j.taps(&points, |i| {
             // Frame 0 is when the touch setup is done and the first tap is due.
@@ -912,17 +956,28 @@ fn timed_taps(finger: &mut Option<host::Finger>, taps: &[(f32, f32, u32)]) -> Re
             };
             let (mut last, mut moved) = (frame(), Instant::now());
             while last < taps[i].2 {
+                if gone() {
+                    return Ok(false);
+                }
                 if moved.elapsed() > STALL {
                     return Err(format!("the battle stood still before frame {}", taps[i].2));
                 }
                 std::thread::sleep(Duration::from_millis(2));
                 let now = frame();
                 watch.look(now);
+                // The wave is over: the next one, or its result, is not what these taps are for.
+                if unit != 0 && watch.left() <= 0 {
+                    return Ok(false);
+                }
                 if now != last {
                     (last, moved) = (now, Instant::now());
                 }
             }
-            Ok(())
+            let late = last - taps[i].2;
+            if late > 2 {
+                watch.late.push((taps[i].2, late));
+            }
+            Ok(true)
         })
     });
     // Until the attacks are over: a limit burst may hit seconds after all others.
@@ -930,7 +985,7 @@ fn timed_taps(finger: &mut Option<host::Finger>, taps: &[(f32, f32, u32)]) -> Re
     const LONGEST: u32 = 660;
     let end = taps.last().map_or(0, |t| t.2) + LONGEST;
     let (tapped, mut moved, mut frame) = (Instant::now(), Instant::now(), 0);
-    while let Some((_, Some(c0))) = start.filter(|_| moved.elapsed() < QUIET || (frame < end && tapped.elapsed() < STALL && watch.foes > 0)) {
+    while let Some((_, Some(c0))) = start.filter(|_| moved.elapsed() < QUIET || (frame < end && tapped.elapsed() < STALL && watch.left() > 0)) {
         let Some(now) = counter().filter(|_| class(scene()).ends_with("BattleScene")) else { break };
         frame = now.wrapping_sub(c0);
         if watch.look(frame) {
@@ -938,43 +993,65 @@ fn timed_taps(finger: &mut Option<host::Finger>, taps: &[(f32, f32, u32)]) -> Re
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    *HITS.lock().unwrap_or_else(|e| e.into_inner()) = watch.hits;
+    *HITS.lock().unwrap_or_else(|e| e.into_inner()) = watch;
     r
 }
 
-/// (frame, damage) of the hits on foes since the first tap of the last `x`.
-static HITS: std::sync::Mutex<Vec<(u32, i64)>> = std::sync::Mutex::new(Vec::new());
+/// What the last `x` did.
+static HITS: std::sync::Mutex<Watch> = std::sync::Mutex::new(Watch { foes: Vec::new(), hits: Vec::new(), late: Vec::new() });
 
-/// HP of all foes together.
-fn foes_hp() -> i64 {
-    party(0x318).into_iter().map(|u| cipher(u + 0x6c0)).sum()
+/// The HP of the foes while attacks run.
+#[derive(Default)]
+struct Watch {
+    /// Each foe with its name and HP.
+    foes: Vec<(u64, String, i64)>,
+    /// Frame, foe and damage of each hit.
+    hits: Vec<(u32, usize, i64)>,
+    /// The frames of taps that came too late, and by how many frames.
+    late: Vec<(u32, u32)>,
 }
-
-struct Watch { foes: i64, hits: Vec<(u32, i64)> }
 
 impl Watch {
+    fn new() -> Watch {
+        let foe = |u| (u, sstr(u + 0x1168).trim().to_string(), cipher(u + 0x6c0));
+        Watch { foes: party(0x318).into_iter().map(foe).collect(), ..Watch::default() }
+    }
+
+    fn left(&self) -> i64 {
+        self.foes.iter().map(|f| f.2).sum()
+    }
+
     /// Note what the foes lost since the last look; whether that was anything.
     fn look(&mut self, frame: u32) -> bool {
-        let lost = self.foes - foes_hp();
-        self.foes -= lost;
-        self.hits.extend((lost != 0).then_some((frame, lost)));
-        lost != 0
+        let before = self.hits.len();
+        // The units of a wave that is over are freed.
+        let here = party(0x318);
+        for (n, (unit, _, hp)) in self.foes.iter_mut().enumerate().filter(|f| here.contains(&f.1 .0)) {
+            let now = cipher(*unit + 0x6c0);
+            self.hits.extend((now != *hp).then_some((frame, n, *hp - now)));
+            *hp = now;
+        }
+        self.hits.len() > before
     }
-}
 
-/// The hits, a new line after 20 frames without one (which ends a chain): "@55-103 3330, 9 hit
-/// frames, most 1465 @103". Hits on the same frame are one here.
-fn chains(hits: &[(u32, i64)]) -> String {
-    let hits: Vec<(u32, i64)> = hits.iter().copied().filter(|h| h.1 > 0).collect();
-    if hits.is_empty() {
-        return "no hits in battle by the last x\n".into();
+    /// The hits on each foe, a new line after 20 frames without one (which ends a chain): "@55-103 3330, 9 hit
+    /// frames, most 1465 @103". Hits on the same frame are one here. Late taps come first.
+    fn text(&self) -> String {
+        let mut out: String = self.late.iter().map(|(at, late)| format!("the tap for @{at} came {late} frames late\n")).collect();
+        let mut none = true;
+        for (n, (_, name, _)) in self.foes.iter().enumerate() {
+            let hits: Vec<(u32, i64)> = self.hits.iter().filter(|h| h.1 == n && h.2 > 0).map(|h| (h.0, h.2)).collect();
+            none &= hits.is_empty();
+            // Also when only one was hit: it may have covered the one that was aimed at.
+            let name = if self.foes.len() > 1 { format!("{name} ") } else { String::new() };
+            for c in hits.chunk_by(|a, b| b.0.saturating_sub(a.0) <= 20) {
+                let most = c.iter().max_by_key(|h| h.1).unwrap_or(&c[0]);
+                let (from, to, sum) = (c[0].0, c[c.len() - 1].0, c.iter().map(|h| h.1).sum::<i64>());
+                out += &format!("{name}@{from}-{to} {sum}, {} hit frames, most {} @{}\n", c.len(), most.1, most.0);
+            }
+        }
+        if none { out + "no hits in battle by the last x\n" } else { out }
     }
-    let line = |c: &[(u32, i64)]| {
-        let most = c.iter().max_by_key(|h| h.1).unwrap_or(&c[0]);
-        let (from, to, sum) = (c[0].0, c[c.len() - 1].0, c.iter().map(|h| h.1).sum::<i64>());
-        format!("@{from}-{to} {sum}, {} hit frames, most {} @{}\n", c.len(), most.1, most.0)
-    };
-    hits.chunk_by(|a, b| b.0.saturating_sub(a.0) <= 20).map(line).collect()
 }
 
 fn battle_speed() -> Option<u32> {
@@ -1899,7 +1976,13 @@ fn my_move(s: &str) -> bool {
         return !loading(s, 0);
     }
     let units = waiting(&unit_states());
-    s.contains(" »") || (rd::<u8>(battle_manager() + 0x3ac) == Some(1) && units > 0 && !loading(s, units))
+    s.contains(" »") || (rd::<u8>(battle_manager() + 0x3ac) == Some(1) && commands_due(s, units))
+}
+
+/// Whether the units that wait for a command show it. One that an ailment keeps from acting waits too, but the
+/// turn goes on without it.
+fn commands_due(s: &str, waiting: usize) -> bool {
+    waiting > 0 && s.contains(" cmd=") && !loading(s, waiting)
 }
 
 fn unit_states() -> Vec<i32> {
@@ -1917,7 +2000,22 @@ fn waiting(states: &[i32]) -> usize {
 /// that at once, a long list only at its end), and a battle in which not every one of the
 /// `waiting` units shows its command yet.
 fn loading(s: &str, waiting: usize) -> bool {
-    s.matches(" cmd=").count() < waiting || (s.starts_with("SupportSelect") && ![" friend ", " Depart without companion", " spr "].iter().any(|t| s.contains(t))) || s.lines().skip(1).all(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with('[')))
+    let shows = |text| s.lines().skip(1).any(|l| l.splitn(4, ' ').nth(3) == Some(text));
+    if s.starts_with("RbResultScene ") && shows("[rankingbattlebg_animation]") {
+        return false; // the Arena result animation waits for a tap
+    }
+    if s.starts_with("RbResultRankingScene ") && shows("~ok") && !shows("ok") {
+        return true;
+    }
+    s.matches(" cmd=").count() + helpless(s) < waiting || (s.starts_with("SupportSelect") && ![" friend ", " Depart without companion", " spr "].iter().any(|t| s.contains(t))) || s.lines().skip(1).all(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with('[')))
+}
+
+/// How many units get no command because of an ailment, though they wait like the others:
+/// "Kefka LB0% 642/2131 paralysis 10t 169".
+fn helpless(s: &str) -> usize {
+    const AILMENTS: [&str; 7] = ["paralysis", "sleep", "petrify", "stop", "confusion", "charm", "berserk"];
+    let behind_hp = |l: &str| Some(l.split_once(" LB")?.1.split_once('/')?.1.to_string());
+    s.lines().filter(|l| !l.contains(" cmd=")).filter_map(behind_hp).filter(|l| l.split(' ').any(|w| AILMENTS.contains(&w))).count()
 }
 
 /// Whether two screens list the same items at the same places, but for the few pixels that a
@@ -1943,6 +2041,30 @@ fn plays() -> bool {
     ["GachaEffectScene", "GachaVisionCardEffectScene", "UnitGetScene"].contains(&scene.trim_start_matches(|c: char| c.is_ascii_digit()))
 }
 
+/// How long a screen has to stand still, in ms and in frames, of the `settle` ms that were asked for; `mark` is
+/// the screen before the input. In a fight `my_move` knows by itself when a command is due, so little is left
+/// to wait for.
+fn rest(settle: u64, screen: &str, mark: &str) -> (u64, u32) {
+    let scene = |s: &str| s.split(' ').next().unwrap_or("").to_string();
+    let (now, before) = (scene(screen), scene(mark));
+    let opened = !mark.is_empty() && now != before;
+    let menu = ["BattleAbilityMenu", "BattleItemMenu"].iter().any(|m| now.starts_with(m));
+    if menu && !mark.is_empty() && (!opened || before.contains("TargetSelect")) && settle >= 250 {
+        // After a choice, also of its target, it closes by itself, a while later. (When the CLI
+        // scrolls its list by itself, it asks for less.)
+        return (2 * settle, 6);
+    }
+    if menu || now.contains("TargetSelect") {
+        return (settle.min(60), 6);
+    }
+    if now.ends_with("BattleScene") {
+        return (settle.min(100), 6);
+    }
+    // A tab of the summon screen lists its banners a while after it opens; another page may still be filling.
+    let empty = now == "GachaTopScene" && !screen.lines().any(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit()) && t.contains(' ')));
+    (settle * if empty { 6 } else if opened { 2 } else { 1 }, 4)
+}
+
 /// Wait up to `react` ms for the marked screen to react (it changes, or the game stops taking
 /// input), then until the game takes input and the screen is unchanged for `settle` ms, both
 /// for a few drawn frames at least; at most `max` ms, or 20 s more while the game is busy after
@@ -1950,10 +2072,11 @@ fn plays() -> bool {
 fn stable(settle: u64, max: u64, react: u64) -> String {
     const SCENE: Duration = Duration::from_secs(4);
     let ms = Duration::from_millis;
-    let mark = std::mem::take(&mut *MARK.lock().unwrap_or_else(|e| e.into_inner()));
+    // A look at the screen beside another request leaves it its mark.
+    let mark = if react > 0 { std::mem::take(&mut *MARK.lock().unwrap_or_else(|e| e.into_inner())) } else { String::new() };
     let (t0, mut since, mut first, mut last, mut reacted) = (Span::new(), Span::new(), String::new(), String::new(), mark.is_empty());
-    let mut opened = false;
     loop {
+        stay();
         let t = Instant::now();
         let plays = plays();
         let mut idle = plays || accepts_input();
@@ -1962,7 +2085,7 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
             reacted |= !still(&s, &mark);
             // A new scene that still shows the old one's items has not drawn its own yet.
             let (old, new) = (mark.split_once('\n').unwrap_or_default(), s.split_once('\n').unwrap_or_default());
-            opened = !mark.is_empty() && old.0 != new.0;
+            let opened = !mark.is_empty() && old.0 != new.0;
             idle = plays || !(opened && old.1 == new.1) && my_move(&s);
             // A scene on a map goes on after an answer, sometimes with a pause before its next words.
             idle &= mark.is_empty() || t0.0.elapsed() > SCENE || !silent_scene(&s, map::scripted());
@@ -1979,10 +2102,8 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
         if !idle {
             since = Span::new();
         }
-        // A window that just opened may still be filling; a tab of the summon screen lists its
-        // banners a while after it opens.
-        let empty = last.starts_with("GachaTopScene") && !last.lines().any(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit()) && t.contains(' ')));
-        let settling = if reacted { !since.over(ms(if empty { settle * 6 } else if opened { settle * 2 } else { settle }), 4) } else { !t0.over(ms(react), 6) };
+        let (still_for, frames) = rest(settle, &last, &mark);
+        let settling = if reacted { !since.over(ms(still_for), frames) } else { !t0.over(ms(react), 6) };
         if !settling || t0.0.elapsed() >= ms(if idle || (react == 0 && !film(&class(scene()))) { max } else { max + 20_000 }) {
             // `last` may be older than the busy phase.
             return if idle && !last.is_empty() { last } else { snapshot(View::Screen) };
@@ -1990,6 +2111,11 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
         // Poll at most half the time: sleep at least as long as a look takes.
         std::thread::sleep(t.elapsed().max(ms(40)));
     }
+}
+
+/// Whether the page is a map to walk on, not its menu or a fight.
+fn on_map() -> bool {
+    class(scene()).ends_with("8MapScene")
 }
 
 /// Whether a scene runs on the map without anything to answer.
@@ -2051,6 +2177,7 @@ fn header_size(s: &str) -> Option<(f32, f32)> {
 
 /// Gesture through the cocos view; the handles are (re)made on first use or failure.
 fn gesture(finger: &mut Option<host::Finger>, from: (f32, f32), to: (f32, f32), ms: u64) -> String {
+    stay();
     for _ in 0..2 {
         if finger.is_none() {
             match host::Finger::new() {
@@ -2227,6 +2354,12 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         }
         ("to", _) => route::to(finger, cmd[2..].trim()),
         ("map", n) => map::read(true).map_or("!no map\n".into(), |m| m.ascii(n.first().map_or(10, |r| (*r as i32).clamp(2, 40)))),
+        // The menu of a map keeps the map loaded below it, where a walk would press the menu's buttons.
+        // A step before this one may have closed it just now.
+        ("g" | "mv", _) if !(0..30).any(|n| {
+            std::thread::sleep(Duration::from_millis(if n > 0 { 50 } else { 0 }));
+            on_map()
+        }) => "!no map to walk on is open: close this page first\n".into(),
         ("g", [x, y]) => go(finger, (*x as i32, *y as i32)),
         ("g", _) if cmd.trim() == "g" => {
             let to = WALK.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -2240,16 +2373,23 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
                 None => "!no map\n".into(),
             }
         }
+        ("visit", _) if !on_map() => "!no map to walk on is open: nothing was done\n".into(),
+        ("tour", _) if !on_map() => "!no map to walk on is open\n".into(),
+        ("tour", _) => tour::tour(cmd[4..].trim()),
+        ("talk", _) => talk::talk(finger),
+        ("visit", _) => talk::visit(finger, cmd[5..].trim()),
         ("num", [n]) => set_number(finger, Some(*n as u32)),
         ("num", _) => set_number(finger, None),
         ("mv", _) => moves(finger, &cmd.split_whitespace().skip(1).collect::<Vec<_>>()),
         ("own" | "st" | "opt", _) if host::online() => format!("!{}\n", data::NO_SAVE),
         ("i", _) => data::info(cmd[1..].trim()),
+        // What stands behind it is not to wait for the lookups of others (see `way`).
+        ("ahead", _) => String::new(),
         ("goals", _) => data::objectives(cmd[5..].trim()),
         ("own", _) => data::own(cmd[3..].trim()),
-        ("hits", _) => chains(&HITS.lock().unwrap_or_else(|e| e.into_inner())),
+        ("hits", _) => HITS.lock().unwrap_or_else(|e| e.into_inner()).text(),
         ("chain", _) => {
-            chain::command(cmd[5..].trim(), battle_speed().unwrap_or(1))
+            chain::command(cmd[5..].trim(), battle_speed())
         }
         ("opt", _) => stats::opt::optimize(&host::package_dir(), cmd[3..].trim()),
         ("st", _) => stats::stats(cmd[2..].trim()),
@@ -2313,48 +2453,191 @@ fn port_of(folder: &str) -> u16 {
     47200 + (hash % 1000) as u16
 }
 
+/// How a request is answered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    /// From the tables only: by a few threads of low priority, so that many of them do not slow the game down.
+    Data,
+    /// From the tables too, but `play` waits for it in a fight: not behind the others.
+    Plan,
+    /// By a look at the game: at once, beside anything else.
+    Look,
+    /// It touches the game or waits for it: one after the other.
+    Act,
+    /// The agent ends.
+    Quit,
+}
+
+fn way(line: &str) -> Way {
+    let one = |cmd: &str| {
+        let words: Vec<&str> = cmd.split_whitespace().collect();
+        match words[..] {
+            ["q"] => Way::Quit,
+            ["i" | "own" | "st" | "opt" | "chain", ..] => Way::Data,
+            ["goals" | "ahead", ..] => Way::Plan,
+            // With a third number `d` waits for the effect of an input.
+            ["d", ..] if words.len() > 3 => Way::Act,
+            ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "dir" | "scene", ..] => Way::Look,
+            _ => Way::Act,
+        }
+    };
+    let all: Vec<Way> = line.split(';').map(str::trim).filter(|c| !c.is_empty()).map(one).collect();
+    [Way::Quit, Way::Act, Way::Plan, Way::Data].into_iter().find(|w| all.contains(w)).unwrap_or(Way::Look)
+}
+
+/// How long a request waits for the one that acts now, before it is given up. The CLI waits longer.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// A request that waits for its turn. Who takes the connection, answers it: the thread that acts, or the one
+/// that is tired of waiting.
+struct Job { stream: std::sync::Arc<std::sync::Mutex<Option<std::net::TcpStream>>>, line: String }
+
+fn take(stream: &std::sync::Mutex<Option<std::net::TcpStream>>) -> Option<std::net::TcpStream> {
+    stream.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// What acts now, and since when.
+static ACTS: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
+
 /// One request per connection: ';'-separated commands in, their replies out (on an error:
 /// the error, then the current screen). "q" stops the server so that a newer agent can
-/// take the port.
-fn serve(port: u16) {
+/// take the port. This thread does all that touches the game. `halves`: see `Server`.
+fn serve(port: u16, halves: bool) {
     std::panic::set_hook(Box::new(|i| *PANIC.lock().unwrap_or_else(|e| e.into_inner()) = i.to_string()));
     let Ok(l) = TcpListener::bind(("127.0.0.1", port)) else { return };
-    let mut finger = None;
-    for s in l.incoming().flatten() {
-        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-        let mut line = String::new();
-        if BufReader::new(std::io::Read::take(&s, 4096)).read_line(&mut line).is_err() {
-            continue;
-        }
-        if line.trim() == "q" {
-            // Leave as little behind as possible: a replaced agent stays mapped.
-            data::clear();
-            *TEXTURES.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *CLASSES.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            let _ = (&s).write_all(b"bye\n");
-            return;
-        }
-        if line.trim() != "v" {
-            host::refresh();
-        }
-        let mut out = String::new();
-        for cmd in line.split(';').map(str::trim).filter(|c| !c.is_empty()) {
-            // A panic must never unwind into (or abort) the game process.
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(cmd, &mut finger)));
-            let r = r.unwrap_or_else(|_| format!("!agent error: {}\n", PANIC.lock().unwrap_or_else(|e| e.into_inner())));
-            // After a failed step, skip the rest; a failed gesture or walk also reports the
-            // screen.
-            let failed = r.starts_with('!');
-            out += &r;
-            if failed {
-                if cmd.split(' ').next().is_some_and(|c| ["t", "s", "x", "k", "mv", "g", "to", "num"].contains(&c)) {
-                    out += &with_info(snapshot(View::Screen));
+    serve_on(l, halves, PATIENCE);
+}
+
+/// The name tells the agent that replaces this one when all of it has ended.
+fn thread<'scope>(threads: &'scope std::thread::Scope<'scope, '_>, f: impl FnOnce() + Send + 'scope) {
+    let _ = std::thread::Builder::new().name(host::THREAD.into()).stack_size(8 << 20).spawn_scoped(threads, f);
+}
+
+fn serve_on(l: TcpListener, halves: bool, patience: Duration) {
+    let server = std::sync::Arc::new(Server { halves, ..Server::default() });
+    let (acts, act) = std::sync::mpsc::channel::<Job>();
+    let (lookups, lookup) = std::sync::mpsc::channel();
+    let (plans, plan) = std::sync::mpsc::channel();
+    let (lookup, plan) = (std::sync::Mutex::new(lookup), std::sync::Mutex::new(plan));
+    // They all end before this returns, as the code of an old agent is unloaded then.
+    std::thread::scope(|threads| {
+        for (jobs, slow) in [(&lookup, true), (&lookup, true), (&plan, false)] {
+            let server = server.clone();
+            thread(threads, move || {
+                if slow {
+                    host::priority(false);
                 }
-                break;
+                loop {
+                    let next = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok::<(std::net::TcpStream, String), _>((stream, line)) = next else { return };
+                    answer(stream, &line, &server, &mut None);
+                }
+            });
+        }
+        let ours = server.clone();
+        thread(threads, move || {
+            for s in l.incoming().flatten() {
+                let (acts, server) = (acts.clone(), ours.clone());
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut line = String::new();
+                // The CLI sends its request at once.
+                if BufReader::new(std::io::Read::take(&s, 4096)).read_line(&mut line).is_err() {
+                    continue;
+                }
+                let line = line.trim().to_string();
+                match way(&line) {
+                    Way::Quit => {
+                        server.ends.store(true, std::sync::atomic::Ordering::Relaxed);
+                        let _ = (&s).write_all(b"bye\n");
+                        return;
+                    }
+                    way @ (Way::Data | Way::Plan) => {
+                        let _ = if way == Way::Data { &lookups } else { &plans }.send((s, line));
+                    }
+                    Way::Look => {
+                        thread(threads, move || answer(s, &line, &server, &mut None));
+                    }
+                    Way::Act => {
+                        thread(threads, move || wait_for_turn(s, line, &acts, patience));
+                    }
+                }
+            }
+        });
+        host::priority(true);
+        let mut finger = None;
+        while let Ok(job) = act.recv() {
+            if let Some(stream) = take(&job.stream) {
+                *ACTS.lock().unwrap_or_else(|e| e.into_inner()) = Some((job.line.clone(), Instant::now()));
+                answer(stream, &job.line, &server, &mut finger);
+                *ACTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
         }
-        let _ = (&s).write_all(out.as_bytes());
+        host::ended();
+    });
+    // Leave as little behind as possible: a replaced agent stays mapped.
+    data::clear();
+    *TEXTURES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *CLASSES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Hand a request to the thread that acts, and say what holds the game when that takes too long.
+fn wait_for_turn(s: std::net::TcpStream, line: String, acts: &std::sync::mpsc::Sender<Job>, patience: Duration) {
+    let stream = std::sync::Arc::new(std::sync::Mutex::new(Some(s)));
+    let _ = acts.send(Job { stream: stream.clone(), line });
+    let start = Instant::now();
+    while start.elapsed() < patience {
+        if stream.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
+    if let Some(mut s) = take(&stream) {
+        let acts = ACTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (what, since) = acts.map_or((String::new(), 0), |(line, since)| (line, since.elapsed().as_secs()));
+        let _ = s.write_all(format!("!nothing was done: the game has been busy with '{what}' for {since} s\n").as_bytes());
+    }
+}
+
+/// The answer to a lookup without the game: only its tables are read.
+#[cfg(any(windows, test))]
+pub(crate) fn lookup(line: &str) -> String {
+    if way(line) != Way::Data {
+        return "!no lookup\n".into();
+    }
+    host::refresh();
+    handle(line.trim(), &mut None)
+}
+
+/// Answer one request.
+fn answer(s: std::net::TcpStream, line: &str, server: &std::sync::Arc<Server>, finger: &mut Option<host::Finger>) {
+    CLIENT.set(s.try_clone().ok().map(|s| (s, server.clone())));
+    if gone() {
+        return; // while it waited
+    }
+    if line != "v" {
+        host::refresh();
+    }
+    let mut out = String::new();
+    for cmd in line.split(';').map(str::trim).filter(|c| !c.is_empty()) {
+        // A panic must never unwind into (or abort) the game process.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(cmd, finger)));
+        if r.as_ref().is_err_and(|e| e.is::<Gone>()) {
+            break;
+        }
+        let r = r.unwrap_or_else(|_| format!("!agent error: {}\n", PANIC.lock().unwrap_or_else(|e| e.into_inner())));
+        // After a failed step, skip the rest; a failed gesture or walk also reports the
+        // screen.
+        let failed = r.starts_with('!');
+        out += &r;
+        if failed {
+            if cmd.split(' ').next().is_some_and(|c| ["t", "s", "x", "k", "mv", "g", "to", "num", "tour", "visit", "talk"].contains(&c)) {
+                out += &with_info(snapshot(View::Screen));
+            }
+            break;
+        }
+    }
+    CLIENT.set(None);
+    let _ = (&s).write_all(out.as_bytes());
 }
 
 #[cfg(test)]
@@ -2393,6 +2676,85 @@ mod tests {
     #[test]
     fn no_unit_waits_while_another_one_acts() {
         assert_eq!([[2, 2, 2], [2, 11, 2], [5, 2, 7], [44, 2, 44], [17, 17, 17]].map(|s| waiting(&s)), [3, 2, 0, 0, 0]);
+    }
+
+    /// Send a request to an agent; its answer and the time that took.
+    fn ask(port: u16, request: &str) -> (String, Duration) {
+        let t = Instant::now();
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(format!("{request}\n").as_bytes()).unwrap();
+        let mut reply = String::new();
+        let _ = std::io::Read::read_to_string(&mut s, &mut reply);
+        (reply, t.elapsed())
+    }
+
+    #[test]
+    fn requests_that_only_read_run_beside_one_that_acts() {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let agent = std::thread::spawn(move || serve_on(l, false, Duration::from_millis(1500)));
+        // `talk` waits for a game that takes no input here, for 240 s.
+        let mut talk = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        talk.write_all(b"talk\n").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let quick = |request: &str| {
+            let (reply, time) = ask(port, request);
+            assert!(time < Duration::from_secs(2), "{request}: {time:?}");
+            reply
+        };
+        assert_eq!(quick("v"), VERSION);
+        assert!(quick("i rain").starts_with("!no game tables"));
+        assert_eq!(quick("hits"), "no hits in battle by the last x\n");
+        // Another one that acts waits, and gets its turn when the client of the first goes away.
+        let next = move || std::thread::spawn(move || ask(port, "mv u1"));
+        let waits = next();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waits.is_finished());
+        drop(talk);
+        assert!(waits.join().unwrap().0.starts_with("!no map to walk on is open"));
+        // It gives up when that takes too long, and the end of the agent breaks off what still runs.
+        let talk = std::thread::spawn(move || ask(port, "talk"));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(quick("mv u1").starts_with("!nothing was done: the game has been busy with 'talk' for "));
+        assert_eq!(quick("q"), "bye\n");
+        agent.join().unwrap();
+        assert_eq!(talk.join().unwrap().0, "");
+    }
+
+    #[test]
+    fn a_lookup_needs_no_game_and_nothing_else_goes_that_way() {
+        assert!(lookup("i rain\n").starts_with("!no game tables"));
+        assert_eq!(["t 1 2", "i rain;t 1 2", "g 3 4", "q"].map(lookup), ["!no lookup\n"; 4]);
+    }
+
+    #[test]
+    fn a_request_whose_client_is_gone_does_nothing() {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mark = || MARK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let send = |stays: bool| {
+            *MARK.lock().unwrap_or_else(|e| e.into_inner()) = "before".into();
+            let client = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (served, _) = l.accept().unwrap();
+            let client = Some(client).filter(|_| stays);
+            answer(served, "m", &Default::default(), &mut None);
+            drop(client);
+            mark()
+        };
+        assert_eq!(send(false), "before");
+        assert_ne!(send(true), "before", "it takes the mark of the screen");
+    }
+
+    #[test]
+    fn a_request_is_known_by_what_it_does() {
+        assert_eq!(["i rain", "chain a / b", "v;d", "d 300 5000", "tour plan", "scene;d 100 2000", "m;t 1 2;d 250 6000 1500", "x 1 2 0", "talk;d 100 2000", "d 250 6000 1500", "v;i rain", "q", "to gacha", "ahead;i quest x", "ahead;chain a / b", "goals x"].map(way), [
+            Way::Data, Way::Data, Way::Look, Way::Look, Way::Look, Way::Look, Way::Act, Way::Act, Way::Act, Way::Act, Way::Data, Way::Quit, Way::Act, Way::Plan, Way::Plan, Way::Plan]);
+    }
+
+    #[test]
+    fn nothing_is_touched_for_a_walk_without_a_map() {
+        for walk in ["g 25 13", "mv u3 r5"] {
+            assert_eq!(handle(walk, &mut None), "!no map to walk on is open: close this page first\n", "{walk}");
+        }
     }
 
     #[test]
@@ -2598,12 +2960,51 @@ mod tests {
     }
 
     #[test]
+    fn a_fight_needs_no_long_rest() {
+        let (field, unit) = ("WaveBattleScene 900 1600\n", "UnitTopScene 900 1600\n");
+        let menu = |picks: &str| format!("BattleAbilityMenuScene 900 1600\n0 450 300 Fira mp 9 black 3{picks}\n");
+        assert_eq!(rest(250, field, &menu("")), (100, 6));
+        assert_eq!(rest(250, &menu(""), field), (60, 6), "it has just opened");
+        assert_eq!(rest(250, &menu(" +selected"), &menu("")), (500, 6), "it closes by itself after a choice");
+        assert_eq!(rest(250, &menu(" +pick1"), &menu("")), (500, 6), "that may be the last one");
+        let target = "BattleMagicTargetSelectScene 900 1600\n";
+        assert_eq!([rest(250, target, &menu("")), rest(250, &menu(" +pick1"), target)], [(60, 6), (500, 6)]);
+        assert_eq!(rest(200, &menu(""), &menu("")), (60, 6), "only scrolled");
+        assert_eq!([rest(250, unit, unit), rest(250, unit, field), rest(0, unit, "")], [(250, 4), (500, 4), (0, 4)]);
+        assert_eq!(rest(250, "GachaTopScene 900 1600\n0 9 9 return\n", unit), (1500, 4), "its banners still come");
+        assert_eq!(rest(250, "GachaTopScene 900 1600\n0 9 9 9200009 Weekly\n", ""), (250, 4));
+    }
+
+    #[test]
+    fn units_that_cannot_act_are_not_waited_for() {
+        let row = |ailment: &str, end: &str| format!("8 450 970 Kefka LB0% 642/2131{ailment} 169{end}\n");
+        let others = "7 150 970 Edgar LB0% 1547/1547 70 cmd=attack\n9 750 970 Xiao LB0% 3259/3578 paralysis 10t 136\n10 150 1130 Terra LB0% 2040/2240 115 cmd=magic\n11 450 1130 Edgar LB0% 1996/1996 90 cmd=attack\n";
+        let screen = |ailment, end| format!("RbBattleScene 900 1600\n{others}{}", row(ailment, end));
+        assert!(commands_due(&screen(" paralysis 10t", ""), 5));
+        for ailment in [" sleep 2t", " petrify", " blind 3t stop 1t", " confusion 1t", " charm 1t", " berserk 1t"] {
+            assert!(commands_due(&screen(ailment, ""), 5), "{ailment}");
+        }
+        assert!(!commands_due(&screen(" poison 2t", ""), 5) && !commands_due(&screen("", ""), 5), "its command still comes");
+        assert!(commands_due(&screen(" poison 2t", " cmd=attack"), 5));
+        let acted = screen(" paralysis 10t", "").replace(" cmd=attack", "").replace(" cmd=magic", "");
+        assert!(!commands_due(&acted, 2), "all others have acted: now the foes do");
+    }
+
+    #[test]
+    fn arena_results_wait_for_the_ranking_button_but_let_the_player_skip_the_animation() {
+        assert!(!loading("RbResultScene 900 1600\n0 450 305 [rankingbattlebg_animation]\n", 0));
+        assert!(loading("RbResultRankingScene 900 1600\n0 450 1400 ~ok\n", 0));
+        assert!(!loading("RbResultRankingScene 900 1600\n0 450 1400 ok\n", 0));
+    }
+
+    #[test]
     fn a_texture_without_a_path_is_known_by_its_frame() {
         assert_eq!(atlas([644.0, 578.0, 100.0, 100.0]), Some("image/ui/footer/footer.png"));
         assert_eq!(atlas([60.0, 0.0, 60.0, 75.0]), None, "digits of two fonts");
         assert_eq!(atlas([1.0, 2.0, 3.0, 4.0]), None);
-        let tiles = ["homeBanner_02", "homeBanner_03_blank", "duel-home-en", "home_bg_blurgradation"].map(route::old_tile);
-        assert_eq!(tiles, [Some("world".into()), Some("vortex (locked)".into()), Some("duel".into()), None]);
+        let tiles = ["homeBanner_01_blank", "homeBanner_02", "homeBanner_03_blank", "duel-home-en", "home_bg_blurgradation"];
+        assert_eq!(tiles.map(|f| route::old_tile(f, false)), [Some("arena".into()), Some("world".into()), Some("vortex".into()), Some("duel".into()), None]);
+        assert_eq!(tiles.map(|f| route::old_tile(f, true)), [Some("arena (locked)".into()), Some("world".into()), Some("vortex (locked)".into()), Some("duel".into()), None]);
     }
 
     #[test]
@@ -2928,8 +3329,15 @@ mod tests {
 
     #[test]
     fn hits_show_where_a_chain_ended() {
-        assert_eq!(chains(&[(55, 234), (61, 233), (103, 1465), (106, -50), (120, 1), (566, 618_343_557)]), "@55-61 467, 2 hit frames, most 234 @55\n@103-120 1466, 2 hit frames, most 1465 @103\n@566-566 618343557, 1 hit frames, most 618343557 @566\n");
-        assert_eq!(chains(&[]), "no hits in battle by the last x\n");
+        let foes = |n: usize| ["Edgar", "Cecil"][..n].iter().map(|f| (0, f.to_string(), 0)).collect();
+        let hits = vec![(55, 0, 234), (61, 0, 233), (103, 0, 1465), (106, 0, -50), (120, 0, 1), (566, 0, 618_343_557)];
+        assert_eq!(Watch { foes: foes(1), hits, late: vec![] }.text(), "@55-61 467, 2 hit frames, most 234 @55\n@103-120 1466, 2 hit frames, most 1465 @103\n@566-566 618343557, 1 hit frames, most 618343557 @566\n");
+        // Cecil takes a blow for Edgar, later: the chain on Edgar goes on without it.
+        let covered = Watch { foes: foes(2), hits: vec![(180, 0, 50), (190, 0, 60), (195, 0, 70), (241, 1, 30)], late: vec![(174, 31)] };
+        assert_eq!(covered.text(), "the tap for @174 came 31 frames late\nEdgar @180-195 180, 3 hit frames, most 70 @195\nCecil @241-241 30, 1 hit frames, most 30 @241\n");
+        let only = Watch { foes: foes(2), hits: vec![(241, 1, 30)], late: vec![] };
+        assert_eq!(only.text(), "Cecil @241-241 30, 1 hit frames, most 30 @241\n", "though Edgar was aimed at");
+        assert_eq!(Watch::default().text(), "no hits in battle by the last x\n");
     }
 
     #[test]

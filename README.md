@@ -33,16 +33,17 @@ WaveBattle
 ```
 ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  s            screen (default)        t T          tap
- h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms; D = u|d|l|r[N] (400) or T
+ h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms (200 on the field of a battle); D = u|d|l|r[N] (400) or T
  x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22;
-              in battle it waits until the attacks are over
- hits         when the last `x` hit and for how much; a gap that ends a chain starts a new line (last)
+              in battle it waits until the attacks are over, and leaves out taps once all foes are down
+ hits         when the last `x` hit and for how much; taps that came too late come first; a gap that
+              ends a chain starts a new line, of several foes each with its name (last)
  k KEY        key (back|home|menu|enter|N; on the PC back|enter)   w ms   wait (up to 600000)
  num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
               summon up to the list of its results; from that list, closes it; from the results
-              of a quest, a lost battle, or a fight on a map, taps through all their pages (never
-              answers a question);
+              of a quest, Arena, a lost battle, or a fight on a map, taps through their pages (answers
+              no question, only yes to skipping a scene);
               ends the show of an awakening; closes picture hints
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
               world, or vortex event by name or id; stops where its quests are listed (a quest: at
@@ -52,11 +53,17 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               other commands may follow; quote a name that holds a command word (map)
  play [QUEST] [all] [anyway]   play a quest from the open list (the lowest without all its
               stars) or a named one up to its reward, with its objectives: picks the strongest
-              companion, casts what they ask for, attacks; tough enemies meet the best skills and healing;
+              companion, casts and evokes what they ask for, attacks in chains; tough enemies meet the best skills and healing;
               walks an exploration and takes what lies there, also with keys. all = one after the
               other; anyway = although an objective or the HP speaks against it. No lapis or
               continues, an item only for an objective; stops at any question that it does not know.
               `play` alone goes on with what has begun. Takes the rest of the line
+ tour [plan] [keys]   take everything on the open town or exploration on the shortest way, which is
+              known before the first step: chests, harvest points, and people with a quest that
+              begins or can be finished, or who open a way in a talk (says Yes to them, never for
+              lapis; gives no rare things or gear). Fights on the way as `play` does; does not
+              touch the goal. Prints what each thing gave, then what is left and why. keys = locked
+              chests too; plan = only print the way
  i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
               as 'id kind name'; the name of a stage shows its quest with only the stages of that
               name; /TEXT = only lines with that text, of a quest whole missions (/from, /chain, /drop;
@@ -70,7 +77,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  own trust TEXT   the trust rewards (TMR, STMR) of your units with TEXT in what they do (evade,
               provoke, stop, death, chain cap, a name), your progress, and your trust moogles
  chain A / B x2 ..   best tap frames for `x` to chain 2-6 attacks (ability, LB, magic, or a
-              unit's normal attack; x2 = cast twice), with hits and damage multipliers;
+              unit's normal attack, `unit A` if an ability has its name; x2 = cast twice), with hits and
+              damage multipliers;
               `finish C +200` = C has to land on the top of the chain, its chaincap is 200;
               `C @566` = its first hit comes 566 frames after the tap (from `hits`), for a `~`
  opt RACES UNIT / UNIT / ...   burst setups and gear from inventory for 5-6 maxed units (opt help)
@@ -96,12 +104,17 @@ T = id from the last printed screen | x,y | label text (case-insensitive; exact,
     or 1800 in the wide picture of the PC version
 ```
 
-Any command first launches the game if it is not running and starts or
-replaces the agent when needed. Errors print one `!message` line and exit with status 1. When the run fetched a
+A command that plays or looks at the game first launches it if it is not running, and starts or
+replaces the agent when needed. Lookups (`i`, `own`, `st`, `opt`, `chain`) never start the Windows version: without it they
+read its files. In the emulator they need the running game. Errors print one `!message` line and exit with status 1. When the run fetched a
 live screen (for example after earlier steps, or while looking up a text target), that
 screen follows and becomes the one ids refer to. `i`, `own`, `st`, `opt`, `chain`, `hits`,
 `map`, `raw` and `pull` print other output and
 end the run; if steps ran before them, the screen comes first.
+
+Several calls can run at the same time: lookups (`i`, `own`, `st`, `opt`, `chain`) and looks at the game (`s`, `map`,
+`hits`, `raw`, `tour plan`) never wait for a call that plays, and do not slow it down. Calls that touch the game go one after the other:
+a second one waits up to 20 seconds, then it ends with an error that names the call that holds the game.
 
 How to read the output:
 
@@ -159,6 +172,7 @@ items and back. `!.. is used up` means that the limit of the day or week is reac
 Travel: `ffbe to earth shrine`, `ffbe to "Dalnakya Cavern - Exit"` or `ffbe to raids` (a folder
 of vortex events) finds the place on the maps, goes back or Home when it is elsewhere, scrolls,
 and changes vortex tabs; where it does not see the place, it sets their season menu to All Events.
+`to farplane` takes the vortex's button `another`.
 The vortex lists the folder Awakening Quest only while its page is new; `to` then opens another
 folder and comes back.
 Story places win over their copies in the vortex. `!X is not open (way: ..)` means that the last
@@ -195,6 +209,7 @@ counted. Pass the chaincap of a unit as `+N`, and mark the attack that matters m
 `ffbe chain bolting strike x2 / bolting strike x2 / finish True Octaslash +200`. `~` marks a jump or an unmeasured limit
 burst, whose delay is an estimate. `hits` tells when the hits of the last `x` landed and what they did: use it once
 with that attack alone, and give the frame of its first hit to the planner (`Omnibus Omega @82`).
+An attack that takes a share of the HP (Graviga, Heartless Angel) can be planned like any other.
 Chains need Options > Limit Burst Display off, because cutscenes stop the clock.
 
 Lookup: `i` searches every kind of thing by English name (exact, then prefix, then
@@ -265,6 +280,26 @@ one, tap it to talk or open it; from farther away `go` to it, which walks next t
 tap has no effect. Conversations then show as
 `»` dialog (`n` to advance), and choices as plain items to tap.
 
+`ffbe tour` takes all of a town or an exploration in one call: the agent reads the rooms, doors, chests, harvest
+points and people of the whole place from the scripts that the game has loaded, with the switches that say what is taken,
+and plans the shortest way through them. `ffbe tour plan` prints it:
+
+```
+1 chest at 61,41 (17 s)
+2 door 63,48, chest at 41,14 in 72x59 (30 s)
+3 door 55,15, quest "Hammer Time" begun at 15,35 in 39x53 (41 s)
+left: locked chest at 41,30: 0 keys
+```
+
+`in 72x59` is the size of the room behind the door. Under `left` stands what a quest still wants, what needs a key, and
+what no open way leads to. Somebody who brings you to a room after a talk is a door too (`talk at 21,9, chest at ..`),
+and a talk that opens the way to something is on the plan, unless it starts a fight, costs a thing or belongs to a
+quest. A thing that is still there after a try comes again once at the end. The time is an estimate. Each line of the
+walk says what the thing gave, or else its first words; a line `also ..` belongs to the thing before, whose page opened
+late.
+`play` walks explorations by the same plan, but begins and ends no quests and takes no way that a talk opens. Then it goes
+to the goal.
+
 ### Optimize burst gear
 
 `opt` reads one save snapshot and prints a plan. It never equips, spends, or changes a party.
@@ -324,7 +359,7 @@ Requirements: Rust, the Android NDK (found through `ANDROID_NDK_HOME`, or the ne
 `ndk/*` under `ANDROID_HOME` or `~/Android/Sdk`), and
 `rustup target add x86_64-linux-android`. For the Windows version also mingw-w64
 (`apt install gcc-mingw-w64-x86-64`) and `rustup target add x86_64-pc-windows-gnu`; without the
-compiler the build warns and leaves that agent out.
+compiler the release build stops (`FFBE_NO_PC=1` builds a CLI for the emulator only).
 
 ```
 cargo build --release      # also builds the agent and embeds it in target/release/ffbe
@@ -341,9 +376,11 @@ during development.
 | env | default |
 | --- | --- |
 | `FFBE_PC` | `/mnt/c/Users/$USER/Exvius`: the folder of the Windows version. With an `Exvius.exe` or a `ReVision.exe` there, the CLI plays that one, else the emulator (`FFBE_PC= ffbe` forces it) |
+| `FFBE_TRACE` | when set, each request to the Windows version prints its time on the error output, and `play` each page that it sees |
 | `FFBE_ADB` | `/mnt/c/Program Files/BlueStacks_polar/HD-Adb.exe` (WSL plus BlueStacks) |
 | `FFBE_SERIAL` | `127.0.0.1:6610` |
 | `FFBE_PKG` | `com.exvius.offline.test` |
+| `FFBE_OFFLINE` | `/mnt/c/Users/$USER/Exvius`: the folder whose tables answer questions about monsters while FFBE ReVision is played |
 | `FFBE_CACHE` | `~/.cache/ffbe` (last screen, the agent `.so` to push), with `FFBE_PC` a folder in it for each game |
 
 The Windows version has to be newer than 0.2.13-2, which takes no touches from other programs. The CLI
@@ -359,8 +396,12 @@ FFBE_PC=/mnt/c/Users/$USER/ReVision ffbe
 
 Everything that works on the screen works there, and `i` for what the tables of the game hold: units, abilities, gear,
 materia, recipes, espers, quests with their objectives. The rest is on the server. So `own`, `st`, `opt`, `i banner`, `i event`
-and the filters `/new`, `/board`, `/drop`, `/banner`, `/ai` and `/hpN` say that they cannot know, `i monster` has only its kind and text (no HP, resistances, drops or AI), and `to`
-finds no banners and no folders of the vortex. Both games, and copies of them in other folders, can run at the same time.
+and the filters `/new`, `/board` and `/banner`, and `/drop` of an item, say that they cannot know, and `to`
+finds no banners and no folders of the vortex.
+What it tells about monsters, also `/ai`, `/drop` and `/hpN`, comes from the tables of the Windows version of Exvius Offline
+when it is there too and has the monster; it does not have to run. The first line says so: `from Exvius Offline, FFBE
+ReVision may differ:`. Otherwise a monster has only its kind and text, and these filters say that they cannot know.
+Both games, and copies of them in other folders, can run at the same time.
 
 For the emulator, enable ADB in the BlueStacks settings first. For portrait fullscreen on BlueStacks Desktop,
 close BlueStacks and set `bst.freeform_launch="0"` in `Users/<SID>/user.conf` under its data
@@ -397,6 +438,9 @@ directory. This affects all apps. Resizing after launch can crop or freeze the g
   effect parameters into text with the game's own explain templates. FFBE ReVision loads encrypted
   tables; `tables.rs` writes them in the plain form when the agent starts and when the game has loaded new ones. To try a query on host
   copies: `ROOT=<exvius dir> Q="i rain" cargo test real -- --ignored --nocapture` in `agent/`.
+- `tour` (`agent/src/tour.rs`) reads the scripts as the game's MapDrawManager does, from its memory; `visit`
+  (`agent/src/talk.rs`) walks to one thing and reads the talk: it looks at the screen after each frame and taps a line, the skip
+  button or the answer as soon as it shows. `n` leaves talks to it too, so a long scene takes one request.
 - `to` (`agent/src/route.rs`) takes the way from the master tables (and the vortex's folders from
   the rule file `event_banner_tree.json`) and finds each place on the screen by its id: every
   map scene keeps a list of its places, and the node tag of a tile is its position there. Only the

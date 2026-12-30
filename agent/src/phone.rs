@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 static VM: AtomicPtr<JavaVM> = AtomicPtr::new(std::ptr::null_mut());
-const THREAD: &str = "ffbe-agent";
+pub const THREAD: &str = "ffbe-agent";
 
 macro_rules! jni {
     ($env:expr, $f:ident $(, $a:expr)*) => {
@@ -234,6 +234,16 @@ pub fn online() -> bool {
 
 pub fn refresh() {}
 
+/// Make this thread run before the others of the game, or after them.
+pub fn priority(high: bool) {
+    if !high {
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+    }
+}
+
+/// The agent takes no more requests.
+pub fn ended() {}
+
 /// Where the game keeps the files of Exvius Offline.
 pub fn package_dir() -> String {
     let cmd = std::fs::read("/proc/self/cmdline").unwrap_or_default();
@@ -319,7 +329,7 @@ pub unsafe extern "C" fn Agent_OnAttach(vm: *mut jni_sys::JavaVM, _opt: *const s
     VM.store(vm, Ordering::Relaxed);
     let _ = std::thread::Builder::new().name(THREAD.into()).stack_size(8 << 20).spawn(move || {
         unload_replaced();
-        crate::serve(crate::PORT);
+        crate::serve(crate::PORT, true); // nc closes its half after the request
     });
     0
 }

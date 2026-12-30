@@ -5,7 +5,8 @@
 //!
 //! `ffbe-agent serve FOLDER` starts the game of that folder unless it runs, and answers until it
 //! ends. It has to run on the desktop of the user, to see the window. `ffbe-agent ask SECONDS` hands
-//! the request on its input to that one: programs of WSL cannot reach 127.0.0.1 of Windows.
+//! the request on its input to that one: programs of WSL cannot reach 127.0.0.1 of Windows. `ffbe-agent
+//! lookup` answers what needs only the tables by itself.
 
 use crate::data::top;
 use crate::touch::Deliver;
@@ -22,8 +23,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ,
+    GetCurrentThread, OpenProcess, QueryFullProcessImageNameW, SetThreadPriority, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_LOWEST,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetPropW, GetWindowThreadProcessId, IsIconic, PostMessageW, RegisterWindowMessageW, ShowWindowAsync, SW_SHOWNOACTIVATE, WM_KEYDOWN, WM_KEYUP,
@@ -41,6 +42,7 @@ pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["serve", folder] => serve(Path::new(folder)),
+        ["lookup"] => lookup(),
         ["ask", seconds] => {
             let _ = ask(seconds.parse().unwrap_or(30));
         }
@@ -53,18 +55,48 @@ fn game_in(folder: &Path) -> (&'static str, &'static str) {
     if folder.join("Exvius.exe").exists() { ("Exvius.exe", "Exvius") } else { ("ReVision.exe", "FFBE ReVision") }
 }
 
-/// Without an answer nothing is printed.
+/// Without an answer nothing is printed. The CLI keeps the input open while it waits: when it was stopped, this
+/// ends too, and with it the request.
 fn ask(seconds: u64) -> std::io::Result<()> {
-    let mut request = String::new();
-    std::io::stdin().read_to_string(&mut request)?;
-    let own = std::env::current_exe()?; // FOLDER\ffbe-cli\agent.exe
-    let port = own.ancestors().nth(2).map_or(0, |folder| crate::port_of(&folder.to_string_lossy()));
+    let request = request()?;
+    let port = crate::port_of(&own_folder()?.to_string_lossy());
     let mut s = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(500))?;
     s.set_read_timeout(Some(Duration::from_secs(seconds)))?;
     s.write_all(format!("{}\n", request.trim()).as_bytes())?;
     let mut reply = Vec::new();
     s.read_to_end(&mut reply)?;
     std::io::stdout().write_all(&reply)
+}
+
+/// The line on the input. When the input ends, the CLI was stopped, and this program ends too.
+fn request() -> std::io::Result<String> {
+    let mut request = String::new();
+    std::io::stdin().read_line(&mut request)?;
+    std::thread::spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        exit(1);
+    });
+    Ok(request)
+}
+
+/// The folder of the game: this program is FOLDER\ffbe-cli\agent.exe.
+fn own_folder() -> std::io::Result<PathBuf> {
+    Ok(std::env::current_exe()?.ancestors().nth(2).unwrap_or(Path::new("")).to_path_buf())
+}
+
+/// Where the game of this folder keeps its data.
+fn data_in(folder: &Path) -> String {
+    let settings = std::fs::read_to_string(folder.join("settings.json")).unwrap_or_default();
+    top(&settings, "data").map_or_else(|| folder.join("data"), PathBuf::from).to_string_lossy().into_owned()
+}
+
+/// `ffbe-agent lookup` answers a question that needs only the tables, and neither needs nor starts the game.
+fn lookup() {
+    let (Ok(request), Ok(folder)) = (request(), own_folder()) else { exit(1) };
+    // Without a process there is no memory to read.
+    let _ = GAME.set(Game { process: 0, window: 0, data: data_in(&folder), online: game_in(&folder).0 == "ReVision.exe" });
+    priority(false);
+    let _ = std::io::stdout().write_all(crate::lookup(&request).as_bytes());
 }
 
 fn serve(folder: &Path) {
@@ -90,10 +122,8 @@ fn serve(folder: &Path) {
         unsafe { WaitForSingleObject(process as _, INFINITE) };
         exit(0);
     });
-    let settings = std::fs::read_to_string(folder.join("settings.json")).unwrap_or_default();
-    let data = top(&settings, "data").map_or_else(|| folder.join("data"), PathBuf::from);
-    let _ = GAME.set(Game { process, window: window as usize, data: data.to_string_lossy().into_owned(), online: title == "FFBE ReVision" });
-    crate::serve(crate::port_of(&folder.to_string_lossy()));
+    let _ = GAME.set(Game { process, window: window as usize, data: data_in(folder), online: title == "FFBE ReVision" });
+    crate::serve(crate::port_of(&folder.to_string_lossy()), false);
 }
 
 /// The window and the process of the game that runs from this file. Its questions about the download
@@ -176,6 +206,18 @@ pub fn refresh() {
         crate::data::clear();
         *seen = Some(now);
     }
+}
+
+pub const THREAD: &str = "ffbe-agent";
+
+/// Make this thread run before others, so that a tap comes in its frame on a busy PC, or after them.
+pub fn priority(high: bool) {
+    unsafe { SetThreadPriority(GetCurrentThread(), if high { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_LOWEST }) };
+}
+
+/// The agent takes no more requests: lookups that still run need no end.
+pub fn ended() {
+    exit(0);
 }
 
 /// What is `/data/data/<package>` on a phone.

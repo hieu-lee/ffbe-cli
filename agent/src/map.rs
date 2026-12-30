@@ -27,6 +27,8 @@ pub struct Map {
     /// Tiles that block without being so in `ground`: opened chests, barriers that the story clears
     /// later, and all tiles of a solid event that is larger than one (it is in `events` too).
     shut: Vec<(i32, i32)>,
+    /// The tiles of each door to step on, also of hidden ones; a wide exit has several.
+    doors: Vec<Vec<(i32, i32)>>,
 }
 
 /// Something on the map: a person, a door, a shop ..
@@ -49,7 +51,7 @@ impl Event {
 
 /// How a tile is walked on (`MapManager::checkMoveStart*`).
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Ground {
+pub enum Ground {
     Wall,
     Flat,
     /// Stairs seen from the side: a step to the side also leads down or up. The number is what a
@@ -57,6 +59,19 @@ enum Ground {
     Stairs(i32),
     /// Only up and down.
     Ladder,
+}
+
+impl Ground {
+    /// By the hit flag and the type of a tile.
+    pub fn new(hit: bool, kind: i32) -> Ground {
+        match kind {
+            _ if hit => Ground::Wall,
+            1 => Ground::Stairs(1),
+            2 => Ground::Stairs(-1),
+            3 => Ground::Ladder,
+            _ => Ground::Flat,
+        }
+    }
 }
 
 /// The stick's directions.
@@ -79,15 +94,20 @@ fn kind(t: i32) -> Option<&'static str> {
     }
 }
 
+/// The MapManager.
+pub fn manager() -> Option<u64> {
+    Some(game_base()? + MAP_MANAGER)
+}
+
 /// Whether a script (a scene, a door, a harvest) runs on the map.
 pub fn scripted() -> bool {
-    game_base().is_some_and(|b| p(b + MAP_MANAGER + MM_EVENT) != 0)
+    manager().is_some_and(|m| p(m + MM_EVENT) != 0)
 }
 
 /// The current exploration map, if one is loaded; `grid` also reads the collision grid
 /// (needed for `path` and `ascii`).
 pub fn read(grid: bool) -> Option<Map> {
-    let mm = game_base()? + MAP_MANAGER;
+    let mm = manager()?;
     let (data, pl) = (p(mm + MM_DATA), p(mm + MM_PLAYER));
     if data == 0 || pl == 0 {
         return None;
@@ -100,17 +120,12 @@ pub fn read(grid: bool) -> Option<Map> {
     // chip+0x90 = its type.
     let chips = p(p(p(data + 0x38) + 0x30) + 0x10);
     let ground = |i: i32| match rd::<[i32; 6]>(p(chips + 8 * i as u64) + 0x7c) {
-        Some([hit, .., kind]) if hit & 0xff == 0 => match kind {
-            1 => Ground::Stairs(1),
-            2 => Ground::Stairs(-1),
-            3 => Ground::Ladder,
-            _ => Ground::Flat,
-        },
-        _ => Ground::Wall,
+        Some([hit, .., kind]) => Ground::new(hit & 0xff != 0, kind),
+        None => Ground::Wall,
     };
     let ground = if grid { (0..w * h).map(ground).collect() } else { Vec::new() };
     let (player, next) = player(pl)?;
-    let (mut events, mut signs, mut shut) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut events, mut signs, mut shut, mut doors) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let list = p(p(data + 0x48) + 0x30);
     let (n, arr) = (p(list).min(2000), p(list + 0x10));
     for i in 0..n {
@@ -126,9 +141,11 @@ pub fn read(grid: bool) -> Option<Map> {
         }
         // The tile is under the center of the collision box (offset from the sprite's
         // position; NPC sprites are drawn off their tile).
-        let [ox, oy, cw, ch]: [i32; 4] = rd(e + 0xe0).unwrap_or([0, 0, TILE as i32, TILE as i32]);
-        let tile = |v: f32, o: i32, s: i32| ((v + o as f32 + s as f32 / 2.0) / TILE).floor() as i32;
-        let at = (tile(x, ox, cw), tile(y, oy, ch));
+        let hits @ [ox, oy, cw, ch]: [i32; 4] = rd(e + 0xe0).unwrap_or([0, 0, TILE as i32, TILE as i32]);
+        let at = under([x, y], hits);
+        if grid && carries(e, t) {
+            doors.push(covered([x, y], rd(e + 0xd8).unwrap_or([0; 2])).collect());
+        }
         let solid = rd::<u8>(e + 0x7c) == Some(1);
         if solid && (kind(t).is_none() || cw.max(ch) > TILE as i32) {
             shut.extend(covered([x + ox as f32, y + oy as f32], [cw, ch]));
@@ -148,7 +165,22 @@ pub fn read(grid: bool) -> Option<Map> {
     }
     name(&mut events, &signs);
     harvest(&mut USED.lock().unwrap_or_else(|e| e.into_inner()), number, player, &mut events);
-    Some(Map { id: (data, number), w, h, ground, player, next, scripted: scripted(), events, shut })
+    Some(Map { id: (data, number), w, h, ground, player, next, scripted: scripted(), events, shut, doors })
+}
+
+/// The tile under the middle of a collision box, given by its offset from a point and its size.
+pub fn under([x, y]: [f32; 2], [ox, oy, w, h]: [i32; 4]) -> (i32, i32) {
+    let tile = |v: f32, o: i32, s: i32| ((v + o as f32 + s as f32 / 2.0) / TILE).floor() as i32;
+    (tile(x, ox, w), tile(y, oy, h))
+}
+
+/// Whether this event of a type is a door to step on, though it may be a hidden one.
+fn carries(event: u64, t: i32) -> bool {
+    let page = p(event + 0x140);
+    if !matches!(rd::<i32>(page + 0x74), Some(1 | 2)) {
+        return false;
+    }
+    t == 15 || crate::tour::bytes(p(page + 0x80)).is_some_and(|script| crate::tour::leads(&script).is_some())
 }
 
 /// The tile of the player (a MapCharacter) and the one to which a step is under way.
@@ -171,7 +203,7 @@ fn toward(at: (i32, i32), to: i32) -> (i32, i32) {
 }
 
 /// The tiles under a collision box: its corner and size in map pixels.
-fn covered(corner: [f32; 2], size: [i32; 2]) -> impl Iterator<Item = (i32, i32)> {
+pub fn covered(corner: [f32; 2], size: [i32; 2]) -> impl Iterator<Item = (i32, i32)> {
     let [x, y] = corner.map(|v| (v / TILE).round() as i32);
     let [w, h] = size.map(|v| ((v as f32 / TILE).round() as i32).clamp(1, 20));
     (0..w * h).map(move |i| (x + i % w, y + i / w))
@@ -231,6 +263,14 @@ fn sign(t: i32) -> Option<&'static str> {
 }
 
 impl Map {
+    /// A map that is not open: its ground, the tiles that block, and its doors.
+    pub fn away(w: i32, h: i32, mut ground: Vec<Ground>, shut: &[(i32, i32)], doors: Vec<Vec<(i32, i32)>>) -> Map {
+        for (x, y) in shut.iter().filter(|(x, y)| (0..w).contains(x) && (0..h).contains(y)) {
+            ground[(y * w + x) as usize] = Ground::Wall;
+        }
+        Map { id: (0, 0), w, h, ground, player: (0, 0), next: None, scripted: false, events: Vec::new(), shut: Vec::new(), doors }
+    }
+
     fn ground(&self, (x, y): (i32, i32)) -> Ground {
         let outside = x < 0 || y < 0 || x >= self.w || y >= self.h || self.shut.contains(&(x, y));
         if outside { Ground::Wall } else { self.ground.get((y * self.w + x) as usize).copied().unwrap_or(Ground::Wall) }
@@ -243,7 +283,28 @@ impl Map {
 
     /// Whether stepping there starts something.
     fn starts(&self, at: (i32, i32)) -> bool {
-        self.events.iter().any(|e| e.at == at && matches!(e.kind, "exit" | "goal" | "spot"))
+        self.doors.iter().any(|d| d.contains(&at)) || self.events.iter().any(|e| e.at == at && matches!(e.kind, "exit" | "goal" | "spot"))
+    }
+
+    /// The tiles from which a thing is taken: its own, or when it is blocked those beside it.
+    pub fn beside(&self, at: (i32, i32)) -> Vec<(i32, i32)> {
+        if !self.solid(at) {
+            return vec![at];
+        }
+        let around = |near: i32| self.around(at, near).filter(|t| !self.solid(*t)).collect::<Vec<_>>();
+        let next = around(1);
+        if next.is_empty() { around(2) } else { next }
+    }
+
+    /// The tiles within `near` steps where nothing starts.
+    fn around(&self, at: (i32, i32), near: i32) -> impl Iterator<Item = (i32, i32)> + '_ {
+        let all = (-near..=near).flat_map(move |x| (-near..=near).map(move |y| (x, y))).filter(move |(x, y)| x.abs() + y.abs() <= near);
+        all.map(move |(x, y)| (at.0 + x, at.1 + y)).filter(|t| !self.starts(*t))
+    }
+
+    /// Whether both are tiles of one door.
+    pub fn same_door(&self, a: (i32, i32), b: (i32, i32)) -> bool {
+        self.doors.iter().any(|d| d.contains(&a) && d.contains(&b))
     }
 
     /// Whether the stick held in direction `d` leads from `from` to the tile there.
@@ -328,8 +389,9 @@ impl Map {
     /// one that can only be neared (behind a fence) comes last.
     pub fn find(&self, name: &str) -> Option<(i32, i32)> {
         let ways = self.ways();
+        let neared = |e: &Event| !self.same_door(e.at, e.at) && ways.near(e.at, 1).is_none();
         let like = self.events.iter().filter(|e| e.name().contains(name));
-        like.filter_map(|e| Some((e.name() != name, ways.near(e.at, 1).is_none(), ways.end(e.at)?.0, e.at))).min().map(|e| e.3)
+        like.filter_map(|e| Some((e.name() != name, neared(e), ways.end(e.at)?.0, e.at))).min().map(|e| e.3)
     }
 
     /// Quickest way of the player to `to` (or, when `to` itself is blocked, e.g. an NPC, to a free
@@ -365,6 +427,41 @@ impl Map {
             }
         }
         ways
+    }
+
+    /// How many frames it takes from a tile to each other one, by row; `u32::MAX`: no way. Turns are not
+    /// counted, which makes it much quicker than `ways`.
+    pub fn frames(&self, from: (i32, i32)) -> Frames {
+        let index = |(x, y): (i32, i32)| (y * self.w + x) as usize;
+        let mut frames = Frames { w: self.w, of: vec![u32::MAX; self.ground.len()] };
+        if !(0..self.w).contains(&from.0) || !(0..self.h).contains(&from.1) {
+            return frames;
+        }
+        frames.of[index(from)] = 0;
+        let mut open = BinaryHeap::from([Reverse((0, from))]);
+        while let Some(Reverse((cost, at))) = open.pop() {
+            if cost > frames.of[index(at)] || at != from && self.starts(at) {
+                continue;
+            }
+            for d in WAYS.into_iter().filter(|d| self.step(at, *d)) {
+                let (next, cost) = ((at.0 + d.0, at.1 + d.1), cost + if d.0 == 0 || d.1 == 0 { 8 } else { 10 });
+                if cost < frames.of[index(next)] {
+                    frames.of[index(next)] = cost;
+                    open.push(Reverse((cost, next)));
+                }
+            }
+        }
+        frames
+    }
+}
+
+/// See `Map::frames`.
+pub struct Frames { w: i32, of: Vec<u32> }
+
+impl Frames {
+    pub fn to(&self, (x, y): (i32, i32)) -> Option<u32> {
+        let i = (0..self.w).contains(&x).then_some((y * self.w + x) as usize)?;
+        self.of.get(i).copied().filter(|f| *f != u32::MAX)
     }
 }
 
@@ -418,9 +515,11 @@ impl Ways<'_> {
         around.map(|(x, y)| (to.0 + x, to.1 + y)).filter(|t| *t == self.map.player || !self.map.starts(*t)).filter_map(|t| self.at(t)).min()
     }
 
-    /// Where the way to `to` ends.
+    /// Where the way to `to` ends: of a wide door, at the tile that is the nearest.
     fn end(&self, to: (i32, i32)) -> Option<(u32, usize)> {
-        if self.map.solid(to) { self.near(to, 1).or_else(|| self.near(to, 2)) } else { self.at(to) }
+        let door = self.map.doors.iter().filter(|d| d.contains(&to) && to != self.map.player).flatten();
+        let step = door.filter(|t| **t != self.map.player).filter_map(|t| self.at(*t)).min();
+        step.or_else(|| if self.map.solid(to) { self.near(to, 1).or_else(|| self.near(to, 2)) } else { self.at(to) })
     }
 
     fn path(&self, mut state: usize) -> Vec<(i32, i32)> {
@@ -449,7 +548,7 @@ mod tests {
             _ => Ground::Flat,
         };
         let ground = rows.iter().flat_map(|r| r.chars().map(ground)).collect();
-        Map { id: (1, 1), w: rows[0].len() as i32, h: rows.len() as i32, ground, player, next: None, scripted: false, events, shut: Vec::new() }
+        Map { id: (1, 1), w: rows[0].len() as i32, h: rows.len() as i32, ground, player, next: None, scripted: false, events, shut: Vec::new(), doors: Vec::new() }
     }
 
     #[test]
@@ -531,6 +630,28 @@ mod tests {
             assert!(!p.contains(&(1, 1)));
             assert_eq!(m.path((1, 1)), Some(vec![(1, 1)]), "it can be the target");
         }
+    }
+
+    #[test]
+    fn a_hidden_door_is_walked_around() {
+        let mut m = map(&["...", "..."], (0, 0), vec![]);
+        m.doors.push(vec![(1, 0)]);
+        assert_eq!(m.path((2, 0)).unwrap(), [(1, 1), (2, 0)]);
+        assert_eq!(m.path((1, 0)), Some(vec![(1, 0)]), "it can be the target");
+    }
+
+    #[test]
+    fn a_wide_exit_is_entered_from_any_side() {
+        let mut m = map(&["#.#", "#.#", "...", "..."], (0, 3), vec![("exit", 1, 0, false)]);
+        m.doors.push(vec![(1, 0), (1, 1)]);
+        assert_eq!(m.path((1, 0)).unwrap().last(), Some(&(1, 1)), "its listed tile lies behind the other one");
+        assert_eq!(m.find("exit"), Some((1, 0)));
+        let mut two = map(&["#.#.....", "#.#.....", "........", "........"], (0, 3), vec![("exit", 1, 0, false), ("exit", 7, 0, false)]);
+        two.doors.push(vec![(1, 0), (1, 1)]);
+        assert_eq!(two.find("exit"), Some((1, 0)), "the nearer one");
+        m.shut.extend([(1, 0), (1, 1)]);
+        assert_eq!(m.path((1, 0)).unwrap().last(), Some(&(1, 2)), "a blocked one is neared");
+        assert!(m.same_door((1, 0), (1, 1)) && !m.same_door((1, 0), (1, 2)));
     }
 
     #[test]

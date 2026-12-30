@@ -14,7 +14,9 @@ file tells how to use them to play well. Read it once in full, then act.
    material, in `Convert`, or for EX awakening), summon tickets, trust and ability materials.
    Never sell or convert a unit of `NV`, `NV+`, or `7*` (see `own unit`) without an order.
 3. **Never edit the save or the game's files.** `own`, `st`, and `i` only read them.
-4. One program plays at a time. Do not run two `ffbe` commands in parallel.
+4. One command plays at a time: a second one that touches the game waits, or ends with an error. Lookups (`i`,
+   `own`, `st`, `opt`, `chain`) and looks (`s`, `map`, `hits`, `tour plan`) may run beside it, many at once.
+   Lookups never start the game.
 5. Believe the screen, not your memory of it. Every call prints the settled screen; act on that.
    If a result surprises you, run `ffbe` again before the next tap.
 6. When a command fails twice in the same way, stop repeating it. See section 11.
@@ -199,8 +201,10 @@ late, and the chain is over, so it hits for x1.
    line of the chain, near its end. Alone in a later line it came too late,
    alone in an earlier line too soon.
    Compare its damage with the plan's multiplier: a chain also breaks when one unit hits twice in a
-   row, which the lines do not show. (Hits on one frame count as one here.) The numbers are the HP
-   that all foes lost together: judge a finisher on a single foe that survives it.
+   row, which the lines do not show. (Hits on one frame count as one here.) The numbers are the HP that a
+   foe lost: judge a finisher on one that survives it. Of several foes each has its own lines with its name:
+   one that covers another (`Cover`) takes its blows later, which ends the chain. `the tap for @174 came 31
+   frames late` before them means that the PC was busy: that tap missed its frame.
 6. `~` before a name means that its delay is an estimate, and 30 frames are enough to lose the
    chain. Measure it once: `ffbe x UNIT@0 hits` with its attack alone on any foe. The first number
    goes into the plan: `finish Omnibus Omega +400 @82`. A limit burst without `~` was measured before.
@@ -389,6 +393,14 @@ Collect what is ready each time you pass Home: a number before `mission`, `mail`
 that something waits.
 
 ## 8. Explorations and towns
+
+**`ffbe tour`** first: it takes all chests and harvest points and begins or ends the quests of the place, on the shortest way.
+`tour keys` also opens locked chests while the keys last. Read its `left:` lines: they say what a quest still wants.
+It also talks to people who only open a way, but not when that starts a fight, costs a thing or belongs to a quest: a
+boss that waits for such a talk is yours. The talk of a quest that it begins or ends can lead to a fight, so come with a
+party that is ready.
+In an exploration it leaves the goal to you (`go goal`) or to `play`, which takes the rest but begins
+and ends no quests and takes no way that a talk opens. The rest of this section is for what it leaves.
 
 The last line of a map screen lists the places with their tiles. `ffbe go chest`, `go harvest`,
 `go 25,13`; `ffbe map 20` draws the surroundings when a way is unclear.

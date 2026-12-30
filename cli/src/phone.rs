@@ -77,6 +77,13 @@ impl Host for Phone {
     fn steps(&self, steps: Vec<Step>) -> String {
         self.sh(&script(steps))
     }
+    fn lookup(&self, request: &str) -> String {
+        // The tables lie in the app, which only the agent in it reads.
+        if self.agent("v").trim() != AGENT_VER {
+            die("the game does not run with this agent: ffbe s starts it");
+        }
+        self.agent(request)
+    }
     fn connect(&self) {
         if !self.running() {
             self.start();
