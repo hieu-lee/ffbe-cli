@@ -808,7 +808,7 @@ fn go(finger: &mut Option<host::Finger>, to: (i32, i32)) -> String {
                 // The window of a talk that just begins covers the tile before its text shows.
                 let answers = (0..20).any(|_| {
                     std::thread::sleep(Duration::from_millis(50));
-                    map::read(false).is_none_or(|n| n.scripted) || !class(scene()).ends_with("8MapScene") || dialog(&snapshot(View::Screen))
+                    map::read(false).is_none_or(|n| n.scripted) || !on_map() || dialog(&snapshot(View::Screen))
                 });
                 // Some people do not notice a tap, only a bump.
                 return match bump {
@@ -861,7 +861,7 @@ fn go(finger: &mut Option<host::Finger>, to: (i32, i32)) -> String {
                 // Without words, like a door that opens, it goes by.
                 dialog(&snapshot(View::Screen))
             } else {
-                !stands && (now.is_some() || !class(scene()).ends_with("8MapScene"))
+                !stands && (now.is_some() || !on_map())
             };
             if done && accepts_input() || t1.0.elapsed() > Duration::from_secs(if stands && !scripted { 2 } else { 6 }) {
                 break now;
@@ -870,7 +870,7 @@ fn go(finger: &mut Option<host::Finger>, to: (i32, i32)) -> String {
         };
         match now {
             None => return String::new(),
-            Some(_) if !class(scene()).ends_with("8MapScene") => return String::new(), // a fight, or a page that opens by itself
+            Some(_) if !on_map() => return String::new(), // a fight, or a page that opens by itself
             // A talk also ends the walk, and so does an exit. Bumping into a chest or door opens it.
             Some(n) if n.scripted || dialog(&snapshot(View::Screen)) || n.id != m.id || arrived || met && !n.chest(to) || n.player == at && next_to(&n) => {
                 keep(None);
@@ -2000,6 +2000,11 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
     }
 }
 
+/// Whether the page is a map to walk on, not its menu or a fight.
+fn on_map() -> bool {
+    class(scene()).ends_with("8MapScene")
+}
+
 /// Whether a scene runs on the map without anything to answer.
 fn silent_scene(s: &str, scripted: bool) -> bool {
     scripted && s.starts_with("MapScene") && !dialog(s)
@@ -2235,6 +2240,12 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         }
         ("to", _) => route::to(finger, cmd[2..].trim()),
         ("map", n) => map::read(true).map_or("!no map\n".into(), |m| m.ascii(n.first().map_or(10, |r| (*r as i32).clamp(2, 40)))),
+        // The menu of a map keeps the map loaded below it, where a walk would press the menu's buttons.
+        // A step before this one may have closed it just now.
+        ("g" | "mv", _) if !(0..30).any(|n| {
+            std::thread::sleep(Duration::from_millis(if n > 0 { 50 } else { 0 }));
+            on_map()
+        }) => "!no map to walk on is open: close this page first\n".into(),
         ("g", [x, y]) => go(finger, (*x as i32, *y as i32)),
         ("g", _) if cmd.trim() == "g" => {
             let to = WALK.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -2385,6 +2396,13 @@ mod tests {
     #[test]
     fn no_unit_waits_while_another_one_acts() {
         assert_eq!([[2, 2, 2], [2, 11, 2], [5, 2, 7], [44, 2, 44], [17, 17, 17]].map(|s| waiting(&s)), [3, 2, 0, 0, 0]);
+    }
+
+    #[test]
+    fn nothing_is_touched_for_a_walk_without_a_map() {
+        for walk in ["g 25 13", "mv u3 r5"] {
+            assert_eq!(handle(walk, &mut None), "!no map to walk on is open: close this page first\n", "{walk}");
+        }
     }
 
     #[test]
