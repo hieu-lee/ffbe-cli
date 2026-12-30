@@ -406,6 +406,30 @@ fn bindings(mut source: impl Read) -> Vec<(String, String)> {
     v
 }
 
+/// "45,000".
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    digits.char_indices().map(|(i, c)| if i > 0 && (digits.len() - i).is_multiple_of(3) { format!(",{c}") } else { c.into() }).collect()
+}
+
+/// The enemies of the fight that a script of a map begins, with their HP: "Cerberus 45,000 HP, Bomb 900 HP".
+pub fn fight(db: &Db, scenario: &str) -> Option<String> {
+    let mut json = String::new();
+    rules(&db.root, "content/field_group_bindings.json").read_to_string(&mut json).ok()?;
+    // {"scenario_links": {mission: [{"scenario": "1110804", "group": "111080430"}, ..]}, ..}
+    let group = field(json.split_once(&format!("\"scenario\": \"{scenario}\""))?.1.split('}').next()?, "group")?;
+    let mut ids: Vec<String> = Vec::new();
+    rows(db, "F_BATTLE_GROUP_MST", |l| first(l) == group, |get| ids.push(get("xqartN26")));
+    let mut hp: HashMap<String, u64> = HashMap::new();
+    rows(db, "F_MONSTER_PARTS_MST", |l| ids.iter().any(|i| i == first(l)), |get| {
+        let part = get("fh31sk7B").parse().unwrap_or(0);
+        hp.entry(get("xqartN26")).and_modify(|hp| *hp = part.max(*hp)).or_insert(part);
+    });
+    let one = |id: &String| Some(format!("{} {} HP", clean(&db.text("MONSTER_NAME", "MST_MONSTER_NAME_", id)), thousands(*hp.get(id)?)));
+    let all: Vec<String> = ids.iter().filter_map(one).collect();
+    (!all.is_empty()).then(|| all.join(", "))
+}
+
 /// Missions with one of these monsters; those of rebuilt events are only in the event battles.
 fn missions(db: &Db, monsters: HashSet<String>) -> HashSet<String> {
     // Battle group, lottery, mission: each table gives the ids to find in the next.
@@ -618,6 +642,19 @@ mod tests {
         g.write("rules/content/field_group_bindings.json", r#"{"note": "Existing groups", "scenario_links": {"1112601": [{"scenario": "9002", "group": "9001"}]}, "missions": {"1112602": ["1", "9002"]}, "encounter_fields": {"1112505": ["9001"]}}"#);
         g.write("data/static/text_decoded/F_TEXT_MONSTER_NAME.ndjson", "{\"key\":\"MST_MONSTER_NAME_11\",\"v\":[\"Shiva\"]}\n");
         assert_eq!(esper(&Db::new(g.to_string()), "Shiva").as_deref(), Some("fought in Demon's Den, Trial"));
+    }
+
+    #[test]
+    fn the_enemies_of_a_scripted_fight_have_their_most_hp() {
+        let g = battles("fight");
+        g.write("rules/content/field_group_bindings.json", r#"{"scenario_links": {"1112601": [{"scenario": "9002", "group": "71"}, {"scenario": "9003", "group": "72"}]}}"#);
+        g.write("rules/content/battle/F_BATTLE_GROUP_MST.tsv", "{\"fields\":[\"2fY1IomW\",\"xqartN26\"]}\n71\t9\n72\t8\n72\t9\n");
+        g.write("data/static/text_decoded/F_TEXT_MONSTER_NAME.ndjson", "{\"key\":\"MST_MONSTER_NAME_8\",\"v\":[\"Shiva\"]}\n{\"key\":\"MST_MONSTER_NAME_9\",\"v\":[\"Gold Golem\"]}\n");
+        let of = |id| fight(&Db::new(g.to_string()), id);
+        assert_eq!(of("9002").as_deref(), Some("Gold Golem 1 HP"));
+        assert_eq!(of("9003").as_deref(), Some("Shiva 900 HP, Gold Golem 1 HP"));
+        assert_eq!(of("9001"), None);
+        assert_eq!([7, 900, 45_000, 1_234_567].map(thousands), ["7", "900", "45,000", "1,234,567"]);
     }
 
     #[test]

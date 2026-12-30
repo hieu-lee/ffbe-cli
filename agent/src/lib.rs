@@ -816,7 +816,7 @@ static WALK: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
 
 /// Walk to a map tile along the quickest path; at a blocked target (an NPC, an object) end next to
 /// it and tap it, or bump into it when the tap has no effect. Leaving the map (an exit) ends the walk.
-fn go(finger: &mut Option<host::Finger>, to: (i32, i32)) -> String {
+fn go(finger: &mut Option<host::Finger>, to: (i32, i32), calm: bool) -> String {
     // The CLI waits a bit longer than this.
     const LONGEST: Duration = Duration::from_secs(300);
     let t0 = Instant::now();
@@ -828,6 +828,9 @@ fn go(finger: &mut Option<host::Finger>, to: (i32, i32)) -> String {
         let Some(mut m) = map::read(true) else { return String::new() };
         let at = m.player;
         walls.iter().for_each(|w| m.block(*w));
+        if calm {
+            m.calm();
+        }
         let Some(path) = m.path(to) else {
             return if walls.is_empty() { format!("!no path from {},{} to {},{}\n", at.0, at.1, to.0, to.1) } else { format!("!stuck at {},{}\n", at.0, at.1) };
         };
@@ -2360,15 +2363,15 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
             std::thread::sleep(Duration::from_millis(if n > 0 { 50 } else { 0 }));
             on_map()
         }) => "!no map to walk on is open: close this page first\n".into(),
-        ("g", [x, y]) => go(finger, (*x as i32, *y as i32)),
+        ("g", [x, y]) => go(finger, (*x as i32, *y as i32), false),
         ("g", _) if cmd.trim() == "g" => {
             let to = WALK.lock().unwrap_or_else(|e| e.into_inner()).take();
-            to.map_or(String::new(), |to| go(finger, to))
+            to.map_or(String::new(), |to| go(finger, to, false))
         }
         ("g", _) => {
             let name = cmd[1..].trim().to_lowercase();
             match map::read(true).map(|m| m.find(&name)) {
-                Some(Some(to)) => go(finger, to),
+                Some(Some(to)) => go(finger, to, false),
                 Some(None) => format!("!no way to '{name}' on this map\n"),
                 None => "!no map\n".into(),
             }

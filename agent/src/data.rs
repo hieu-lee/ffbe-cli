@@ -1321,6 +1321,10 @@ fn info_in(root: &str, q: &str) -> String {
         return format!("!no game tables under {root}\n");
     }
     let q = q.trim();
+    // What `tour` found in the script of a map.
+    if let Some(id) = q.strip_prefix("fight ").filter(|id| id.bytes().all(|c| c.is_ascii_digit())) {
+        return monster::fight(&db, id).map_or("!no match\n".into(), |f| f + "\n");
+    }
     // The filter starts at the last " /": a few names have one.
     let (name, filter) = q.rsplit_once(" /").map_or((q, ""), |(n, f)| (n.trim(), f.trim()));
     let roster = owned_units(root);

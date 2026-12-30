@@ -1128,12 +1128,12 @@ impl Session {
                 }
                 "Map" if at("townmenu").is_some() => die("play: this is a town"),
                 "Map" if at("Yes").or_else(|| at("Continue")).is_some() => {
-                    let asked = items.iter().find(|i| i.3.starts_with('»')).map_or("", |i| i.3.as_str()).to_lowercase();
+                    let asked = items.iter().find(|i| i.3.starts_with('»')).map_or("", |i| i.3.as_str()).to_lowercase().replace("<br>", " ");
                     let q = quest.get_or_insert_with(Quest::begun);
                     // The boss waits behind the hostile presence. After it the map stays open for the rest.
                     q.walk.won |= asked.contains("continue exploring");
                     let answer = match asked.as_str() {
-                        a if a.contains("hostile presence") || a.contains("key") => "Yes",
+                        a if ["hostile presence", "sense enemies", "key"].iter().any(|w| a.contains(w)) => "Yes",
                         a if a.contains("continue exploring") => "Continue",
                         a if a.contains("return to the map") && q.walk.won => "Yes",
                         _ => die("play: a question that I do not know"),
@@ -1163,6 +1163,13 @@ impl Session {
     /// which knows what was done; what they forbid counts here too.
     pub fn fight(&mut self) {
         self.one(&Order::default(), &[], Some(Quest { fight: true, wants: Vec::new(), ..Quest::begun() }));
+    }
+
+    /// The goal of an exploration has asked whether to leave it, and its boss is beaten: yes, and on to the list of quests.
+    pub fn leave(&mut self) {
+        let mut quest = Quest::new("the exploration", Vec::new());
+        quest.walk.won = true;
+        self.one(&Order::default(), &[], Some(quest));
     }
 
     /// A step that may fail without an end to `play`; says whether it did what it should.
@@ -3018,6 +3025,21 @@ mod tests {
         s.keep(map);
         assert!(s.explore(&mut walk) && results(&s.screen));
         assert_eq!(asked.borrow()[2..], ["tour keys goal", "visit ask ask 6,1;d 250 6000 1500", "tour keys goal c1", "visit ask ask 8,8;d 250 6000 1500", "tour keys goal c1", "visit ask ask 8,8;d 250 6000 1500"], "the chest again after the fight, the goal after its boss");
+    }
+
+    #[test]
+    fn play_presses_onward_to_the_enemies_that_it_senses() {
+        let map = |text: &str| format!("MapScene 900 1600\n0 450 1200 »{text}\n1 300 1400 Yes\n2 600 1400 No\n");
+        let list = "DungeonScene 900 1600\n0 450 500 ★0/3 Earth Shrine - Exit energy 5 battles 3 difficulty 10\n1 90 270 return\n";
+        for (text, leaves) in [("You sense enemies ahead. Press onward?", false), ("Abandon exploration and return to the<br>map?", true)] {
+            let (mut s, asked) = crate::fake::script(&map(text), &[list]);
+            if leaves {
+                s.leave();
+            } else {
+                s.one(&Order::default(), &[], Some(Quest::new("", Vec::new())));
+            }
+            assert!(asked.borrow()[0].contains("t 300 1400"), "{text}");
+        }
     }
 
     #[test]

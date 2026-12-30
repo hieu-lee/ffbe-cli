@@ -65,12 +65,15 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               (or the one with finish) lands on the top. Prints the taps, the `hits`, and the screen: that
               of the next turn when all who can act were named. Other commands may follow, also the next
               turn
- tour [plan] [keys] [skip X,Y ..]   take everything on the open town or exploration on the
+ tour [plan] [keys] [boss] [skip X,Y ..]   take everything on the open town or exploration on the
               shortest way, which is known before the first step: chests, harvest points, and people with a quest that
               begins or can be finished, or who open a way in a talk (says Yes to them, never for
               lapis; gives no rare things or gear). Fights on the way as `play` does; does not
-              touch the goal. Prints what each thing gave, then what is left and why. keys = locked
-              chests too; plan = only print the way; skip = leave out what is on these tiles
+              touch the goal, walks around the bosses, and names them (but fights one that a begun quest wants). Prints what each thing gave, then
+              what is left and why. keys = locked chests too; boss = then fight the bosses, take what lies
+              behind them, and leave the exploration by its goal (it does not look after objectives, also
+              not what they forbid: `play` does, or fight by hand before); plan = only print the way; skip = leave
+              out what is on these tiles
  mon          the account and what is due, the greatest waste first, at most 12 lines (last): rank, energy,
               money, orbs with the time they are full, mail, daily tasks, dates. Only looks: reads Home when
               it is open, else tells the last reading, with the orbs that came since (to home mon = read
@@ -949,7 +952,7 @@ enum Use {
 
 /// A word that belongs to `tour`; "40,23" after `skip` is a tile.
 fn of_tour(word: &str) -> bool {
-    ["plan", "keys", "skip"].contains(&word) || word.split_once(',').is_some_and(|(x, y)| [x, y].iter().all(|n| n.parse::<u16>().is_ok()))
+    ["plan", "keys", "boss", "skip"].contains(&word) || word.split_once(',').is_some_and(|(x, y)| [x, y].iter().all(|n| n.parse::<u16>().is_ok()))
 }
 
 fn use_of(args: &[String]) -> Use {
@@ -1489,8 +1492,8 @@ mod tests {
     fn calls_that_touch_the_game_go_one_after_the_other() {
         let of = |s: &str| use_of(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
         assert_eq!(["mon", "mon done dailies", "to home mon"].map(of), [Use::Data, Use::Data, Use::Act]);
-        assert_eq!(["i rain", "chain a / b", "", "s", "hits", "tour plan", "tour keys plan", "tour plan skip 40,23"].map(of), [Use::Data, Use::Data, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look]);
-        assert_eq!(["tour skip 40,23", "t 4", "s t 4", "tour", "tour plan t 4", "play", "n"].map(of), [Use::Act, Use::Act, Use::Act, Use::Act, Use::Act, Use::Act, Use::Act]);
+        assert_eq!(["i rain", "chain a / b", "", "s", "hits", "tour plan", "tour keys plan", "tour plan boss skip 40,23"].map(of), [Use::Data, Use::Data, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look]);
+        assert_eq!(["tour skip 40,23", "t 4", "s t 4", "tour boss", "tour plan t 4", "play", "n"].map(of), [Use::Act, Use::Act, Use::Act, Use::Act, Use::Act, Use::Act, Use::Act]);
         let _game = fake::script("", &[]); // its own folder for files
         let first = alone("play all", Duration::ZERO).unwrap();
         let error = alone("t 4", Duration::from_millis(50)).unwrap_err();

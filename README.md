@@ -74,12 +74,15 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               (or the one with finish) lands on the top. Prints the taps, the `hits`, and the screen: that
               of the next turn when all who can act were named. Other commands may follow, also the next
               turn
- tour [plan] [keys] [skip X,Y ..]   take everything on the open town or exploration on the
+ tour [plan] [keys] [boss] [skip X,Y ..]   take everything on the open town or exploration on the
               shortest way, which is known before the first step: chests, harvest points, and people with a quest that
               begins or can be finished, or who open a way in a talk (says Yes to them, never for
               lapis; gives no rare things or gear). Fights on the way as `play` does; does not
-              touch the goal. Prints what each thing gave, then what is left and why. keys = locked
-              chests too; plan = only print the way; skip = leave out what is on these tiles
+              touch the goal, walks around the bosses, and names them (but fights one that a begun quest wants). Prints what each thing gave, then
+              what is left and why. keys = locked chests too; boss = then fight the bosses, take what lies
+              behind them, and leave the exploration by its goal (it does not look after objectives, also
+              not what they forbid: `play` does, or fight by hand before); plan = only print the way; skip = leave
+              out what is on these tiles
  mon          the account and what is due, the greatest waste first, at most 12 lines (last): rank, energy,
               money, orbs with the time they are full, mail, daily tasks, dates. Only looks: reads Home when
               it is open, else tells the last reading, with the orbs that came since (to home mon = read
@@ -370,6 +373,17 @@ at the end. `ffbe tour skip 40,23` leaves out what is on this tile, for example 
 The time is an estimate. Each line of the walk says what the thing gave, or else its first words, `taken` or `nothing
 happened`; a line `also ..` belongs to the thing before, whose page opened late. A thing before which a fight comes gets
 its line after the fight.
+
+A tile where a boss asks for a fight is walked around, and what lies behind it is left. Only a fight that a begun quest
+waits for is a part of that quest, and `tour` fights it: heal before. The boss stands under `left`,
+or in `tour plan`, with its name and HP: `boss Frost Dragon 34,000 HP at 36,78: tour boss fights it`. For FFBE ReVision,
+which keeps them on its server, the tables of Exvius Offline tell them, where they know the fight. Heal and choose, then
+`ffbe tour boss` takes what is left, says yes to the boss, fights it as `play` fights, goes on exploring for what the
+boss kept, and when nothing more can be taken it goes to the goal and says yes to leaving. It does not leave while a
+boss is still there. It does not look after the objectives of the quest: it does nothing for "use a limit burst", and may
+do what "no magic" forbids, as it knows them only when `play` began the quest within the last hour. Play such a quest with
+`play`, or fight the boss by hand and let `tour boss` do the rest.
+
 `play` walks explorations by the same plan, but begins and ends no quests and takes no way that a talk opens. Then it goes
 to the goal.
 

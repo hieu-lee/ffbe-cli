@@ -406,8 +406,11 @@ due next (`NEXT:`), like orbs that will be full: then no more come. It does not 
 It also talks to people who only open a way, but not when that starts a fight, costs a thing or belongs to a quest: a
 boss that waits for such a talk is yours. The talk of a quest that it begins or ends can lead to a fight, so come with a
 party that is ready.
-In an exploration it leaves the goal to you (`go goal`) or to `play`, which takes the rest but begins
-and ends no quests and takes no way that a talk opens. The rest of this section is for what it leaves.
+In an exploration it walks around the boss, says its name and HP under `left:`, and leaves it and the goal to you (but it fights one that a begun quest waits for). Look the boss
+up, heal, then `tour boss`: it fights the boss, takes what lies behind it, and leaves by the goal, which gives the stars that are met. It does
+not look after objectives, neither "use a limit burst" nor "no magic": then play the quest with `play`, or fight the boss by hand
+(`turn`) before. `play` does
+the whole exploration, but begins and ends no quests and takes no way that a talk opens. The rest of this section is for what it leaves.
 Both fight what comes on the way and stop when an ally stays down. Bring a unit with a heal for all allies, one that
 revives and one that cures petrify: they use it.
 

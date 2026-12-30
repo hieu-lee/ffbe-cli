@@ -29,6 +29,8 @@ pub struct Map {
     shut: Vec<(i32, i32)>,
     /// The tiles of each door to step on, also of hidden ones; a wide exit has several.
     doors: Vec<Vec<(i32, i32)>>,
+    /// The tiles where a boss asks for a fight.
+    bosses: Vec<Vec<(i32, i32)>>,
 }
 
 /// Something on the map: a person, a door, a shop ..
@@ -125,7 +127,7 @@ pub fn read(grid: bool) -> Option<Map> {
     };
     let ground = if grid { (0..w * h).map(ground).collect() } else { Vec::new() };
     let (player, next) = player(pl)?;
-    let (mut events, mut signs, mut shut, mut doors) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut events, mut signs, mut shut, mut doors, mut bosses) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let list = p(p(data + 0x48) + 0x30);
     let (n, arr) = (p(list).min(2000), p(list + 0x10));
     for i in 0..n {
@@ -145,6 +147,11 @@ pub fn read(grid: bool) -> Option<Map> {
         let at = under([x, y], hits);
         if grid && carries(e, t) {
             doors.push(covered([x, y], rd(e + 0xd8).unwrap_or([0; 2])).collect());
+        } else if grid && crate::tour::bytes(p(p(e + 0x140) + 0x80)).is_some_and(|script| crate::tour::boss(&script).is_some()) {
+            // One that is stepped on takes the whole event, one that is walked against its box.
+            let stepped = matches!(rd::<i32>(p(e + 0x140) + 0x74), Some(1 | 2));
+            let (corner, size) = if stepped { ([x, y], rd(e + 0xd8).unwrap_or([0; 2])) } else { ([x + ox as f32, y + oy as f32], [cw, ch]) };
+            bosses.push(covered(corner, size).collect());
         }
         let solid = rd::<u8>(e + 0x7c) == Some(1);
         if solid && (kind(t).is_none() || cw.max(ch) > TILE as i32) {
@@ -165,7 +172,7 @@ pub fn read(grid: bool) -> Option<Map> {
     }
     name(&mut events, &signs);
     harvest(&mut USED.lock().unwrap_or_else(|e| e.into_inner()), number, player, &mut events);
-    Some(Map { id: (data, number), w, h, ground, player, next, scripted: scripted(), events, shut, doors })
+    Some(Map { id: (data, number), w, h, ground, player, next, scripted: scripted(), events, shut, doors, bosses })
 }
 
 /// The tile under the middle of a collision box, given by its offset from a point and its size.
@@ -268,7 +275,7 @@ impl Map {
         for (x, y) in shut.iter().filter(|(x, y)| (0..w).contains(x) && (0..h).contains(y)) {
             ground[(y * w + x) as usize] = Ground::Wall;
         }
-        Map { id: (0, 0), w, h, ground, player: (0, 0), next: None, scripted: false, events: Vec::new(), shut: Vec::new(), doors }
+        Map { id: (0, 0), w, h, ground, player: (0, 0), next: None, scripted: false, events: Vec::new(), shut: Vec::new(), doors, bosses: Vec::new() }
     }
 
     fn ground(&self, (x, y): (i32, i32)) -> Ground {
@@ -324,6 +331,17 @@ impl Map {
         // Between two corners there is no way, past one there is.
         let slips = || self.ground(to) != Ground::Ladder && !(self.solid(next((d.0, 0))) && self.solid(next((0, d.1))));
         !self.solid(to) && (d.0 == 0 || d.1 == 0 || slips())
+    }
+
+    /// A tile next to the player to step to, where nothing starts.
+    pub fn aside(&self) -> Option<(i32, i32)> {
+        let (x, y) = self.player;
+        WAYS.into_iter().filter(|d| self.step(self.player, *d)).map(|d| (x + d.0, y + d.1)).find(|to| !self.starts(*to))
+    }
+
+    /// Lead around the tiles where a boss asks for a fight, as around doors.
+    pub fn calm(&mut self) {
+        self.doors.append(&mut self.bosses);
     }
 
     /// Take a tile for a wall that turned out to be one.
@@ -548,7 +566,7 @@ mod tests {
             _ => Ground::Flat,
         };
         let ground = rows.iter().flat_map(|r| r.chars().map(ground)).collect();
-        Map { id: (1, 1), w: rows[0].len() as i32, h: rows.len() as i32, ground, player, next: None, scripted: false, events, shut: Vec::new(), doors: Vec::new() }
+        Map { id: (1, 1), w: rows[0].len() as i32, h: rows.len() as i32, ground, player, next: None, scripted: false, events, shut: Vec::new(), doors: Vec::new(), bosses: Vec::new() }
     }
 
     #[test]
@@ -630,6 +648,18 @@ mod tests {
             assert!(!p.contains(&(1, 1)));
             assert_eq!(m.path((1, 1)), Some(vec![(1, 1)]), "it can be the target");
         }
+    }
+
+    #[test]
+    fn a_calm_way_leads_around_a_boss() {
+        let mut m = map(&["...", "..."], (0, 0), vec![]);
+        m.bosses.push(vec![(1, 0)]);
+        assert_eq!(m.path((2, 0)).unwrap(), [(1, 0), (2, 0)]);
+        m.calm();
+        assert_eq!(m.path((2, 0)).unwrap(), [(1, 1), (2, 0)]);
+        assert_eq!(m.path((1, 0)).unwrap(), [(1, 0)], "it can be the target");
+        assert_eq!(m.aside(), Some((0, 1)));
+        assert_eq!(map(&[".#"], (0, 0), vec![]).aside(), None);
     }
 
     #[test]

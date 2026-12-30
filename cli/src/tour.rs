@@ -121,9 +121,10 @@ impl Tries {
         *n += 1;
         *n <= 3
     }
-    /// How many of the things that were tried do not stay. A talk that opened a way ("o..") is none.
+    /// How many of the things that were tried do not stay. A talk that opened a way ("o.."), a boss and the
+    /// goal are none.
     fn taken(&self, left: &[Left]) -> usize {
-        self.of.keys().filter(|id| !id.starts_with('o') && !left.iter().any(|l| l.id == **id)).count()
+        self.of.keys().filter(|id| !id.starts_with(['o', 'b', 'g']) && !left.iter().any(|l| l.id == **id)).count()
     }
     /// The words of `tour` that leave out what was tried.
     pub fn skip(&self) -> String {
@@ -145,13 +146,19 @@ fn say(line: String) {
     tests::SAID.with_borrow_mut(|s| s.push(line));
 }
 
+const STILL: &str = "still there after several tries";
+/// The word for the agent.
+const BOSS: &str = " boss";
+
 impl Session {
     /// `flags`: words for the `tour` of the agent, each after a space.
     pub fn tour(&mut self, flags: &str, only_plan: bool) {
         if only_plan {
             self.settle_pending();
             let r = read(&self.dev.agent(&format!("tour{flags}")));
-            let Some(plan) = r.plan else { die(&format!("tour: {}", r.error.unwrap_or("no reply from agent".into()))) };
+            let Some(mut plan) = r.plan else { die(&format!("tour: {}", r.error.unwrap_or("no reply from agent".into()))) };
+            plan.0.iter_mut().for_each(|s| s.what = self.named(&s.id, &s.what));
+            plan.1.iter_mut().for_each(|l| l.why = self.named(&l.id, &l.why));
             shown(&plan).into_iter().for_each(say);
             return;
         }
@@ -160,6 +167,11 @@ impl Session {
         // Where the walk goes, and the thing before when it said nothing: whether its try was taken back, and
         // whether it was reached.
         let (mut now, mut silent): (Option<Stop>, Option<(Stop, bool, bool)>) = (None, None);
+        // What was tried, by its id, and what stays when the player leaves by the goal.
+        let (mut names, mut stays): (HashMap<String, String>, Vec<Left>) = (HashMap::new(), Vec::new());
+        // The bosses come after a round without them, and then the goal.
+        let mut boss = flags.contains(BOSS);
+        let mut flags = flags.replace(BOSS, "");
         // What is open now may be a talk. A question in it was not raised by `tour`: it stays open.
         let mut reply = read(&self.dev.agent(&format!("visit ask ask;tour{flags}")));
         self.ran = true;
@@ -168,6 +180,17 @@ impl Session {
             let mut fought = false;
             // A page of the last thing opened before the first step.
             let late = stop.is_some() && reply.error.as_ref().is_some_and(|e| e.ends_with("nothing was done"));
+            // The goal has asked whether to leave, or it leads away at once.
+            let asks = |said: &[String]| said.last().is_some_and(|l| l.to_lowercase().replace("<br>", " ").contains("return to the map"));
+            let over = asks(&reply.said) || results(&reply.screen) && !fight_over(&reply.screen);
+            if over && stop.as_ref().is_some_and(|s| s.id.starts_with('g')) {
+                gives(&reply.before).iter().for_each(|g| say(format!("  also {g}")));
+                gives(&reply.said).into_iter().for_each(say);
+                self.accept(reply.screen);
+                self.leave();
+                say(format!("tour: {} taken, {} s, the exploration is over", tries.taken(&stays), start.elapsed().as_secs()));
+                return;
+            }
             if reply.plan.is_some() {
                 others = 0;
             } else {
@@ -179,14 +202,16 @@ impl Session {
             }
             gives(&reply.before).iter().for_each(|g| say(format!("  also {g}")));
             if let Some(stop) = stop {
-                // A fight on the way is no try, nor is a page that opened before it.
-                let off = fought || late;
+                // A fight on the way is no try, nor is a page that opened before it. But when a boss has asked, the
+                // fight was with it.
+                let asked = stop.id.starts_with('b') && reply.said.iter().any(|l| l.ends_with('?'));
+                let off = fought && !asked || late;
                 if off {
                     tries.undo(&stop.id);
                 }
-                match line(&reply.said, off) {
+                match line(&reply.said, off || asked) {
                     Some(line) => say(format!("{}: {line}", stop.what)),
-                    None => silent = Some((stop, off, reply.there)),
+                    None => silent = Some((stop, off, reply.there || asked)),
                 }
             } else {
                 gives(&reply.said).into_iter().for_each(say); // after a fight or a page
@@ -194,7 +219,7 @@ impl Session {
             // Only a plan tells whether a thing that said nothing is still there.
             if let Some((thing, off, there)) = silent.take_if(|_| reply.plan.is_some()) {
                 if !reply.has(&thing.id) {
-                    say(format!("{}: taken", thing.what));
+                    say(format!("{}: {}", thing.what, if thing.id.starts_with('b') { "beaten" } else { "taken" }));
                 } else if !off && !there && tries.vain(&thing.id) {
                     tries.undo(&thing.id);
                     reply.plan = None; // it was made without this thing
@@ -205,11 +230,36 @@ impl Session {
             let next = match reply.plan.take() {
                 None => "visit no no;".to_string(),
                 Some((stops, left)) => match stops.into_iter().next() {
+                    // Nothing can be taken behind the goal: what is still there gets its second try before it.
+                    Some(stop) if stop.id.starts_with('g') && !tries.again && !reply.still.is_empty() => {
+                        tries.again = true;
+                        String::new()
+                    }
                     Some(stop) => {
                         tries.count(&stop.id);
-                        let go = format!("visit no {} {};", if stop.yes { "yes" } else { "no" }, stop.way);
+                        let there = match &stop.id[..1] {
+                            "g" => "ask",
+                            _ if stop.yes => "yes",
+                            _ => "no",
+                        };
+                        let go = format!("visit no {there} {};", stop.way);
+                        // A walk that a fight broke off begins again without these lines.
+                        let new = names.insert(stop.id.clone(), stop.what.clone()).is_none();
+                        if new && stop.id.starts_with(['b', 'g']) {
+                            say(format!("next: {}", self.named(&stop.id, &stop.what)));
+                        }
+                        if stop.id.starts_with('g') {
+                            let still = reply.still.iter().filter_map(|id| Some(Left { id: id.clone(), why: format!("{}: {STILL}", names.get(id)?) }));
+                            stays = left.into_iter().chain(still).collect();
+                            stays.iter().filter(|_| new).for_each(|l| say(format!("left: {}", l.why)));
+                        }
                         now = Some(stop);
                         go
+                    }
+                    None if (tries.again || tries.of.is_empty()) && boss => {
+                        boss = false;
+                        flags += BOSS;
+                        String::new()
                     }
                     None if tries.again || tries.of.is_empty() => break left,
                     None => {
@@ -223,11 +273,24 @@ impl Session {
         };
         // Now with what was tried: it may still be there, or its way may be shut.
         let (still, mut left) = read(&self.dev.agent(&format!("tour{flags}"))).plan.unwrap_or((Vec::new(), last));
-        left.extend(still.into_iter().map(|s| Left { why: format!("{}: still there after several tries", s.what), id: s.id }));
+        left.extend(still.into_iter().map(|s| Left { why: format!("{}: {STILL}", s.what), id: s.id }));
         let taken = tries.taken(&left);
         say(format!("tour: {taken} taken, {} s{}", start.elapsed().as_secs(), if left.is_empty() { ", nothing left" } else { "" }));
-        left.iter().for_each(|l| say(format!("left: {}", l.why)));
+        left.iter().for_each(|l| say(format!("left: {}", self.named(&l.id, &l.why))));
         self.live = false;
+    }
+
+    /// The line about a boss with its name and HP: "boss at 3,4" becomes "boss Cerberus 45,000 HP at 3,4". FFBE ReVision
+    /// keeps them on its server, but those of Exvius Offline are most often the same.
+    fn named(&self, id: &str, line: &str) -> String {
+        let Some(fight) = id.strip_prefix('b') else { return line.into() };
+        let (request, other) = (format!("i fight {fight}"), self.dev.other());
+        let of = if other.is_some() { " in Exvius Offline," } else { "" };
+        let r = other.map_or_else(|| self.dev.lookup(&request), |o| o.lookup(&request));
+        match r.lines().next().filter(|l| l.ends_with(" HP")) {
+            Some(who) => line.replacen("boss", &format!("boss {who}{of}"), 1),
+            None => line.into(),
+        }
     }
 
     /// Walk to a thing and read what it says; false when a question that `play` has to answer or a fight
@@ -373,6 +436,88 @@ mod tests {
         assert!(asked[3].contains("t 450 1280"), "the result is tapped on: {asked:?}");
         assert_eq!(said(), ["chest at 61,41: Potion obtained."], "only after the fight");
         assert_eq!(asked[5..], ["visit no no;tour", "visit no no 61,41;tour c1", "tour", "tour"], "no try was used up");
+    }
+
+    #[test]
+    fn the_boss_comes_after_the_rest_and_then_the_goal() {
+        let (fight, map) = ("EncountBattleScene 900 1600\n0 450 200 battle_result\n", "MapScene 900 1600\n0 98 1510 menu\nmap 9x9 at 1,1\n");
+        let boss = "stop b1110804 yes 3 6,4 | boss at 6,4\nleft c2 locked chest at 1,1: 0 keys\n";
+        let goal = "stop g1:8,8 no 5 8,8 | goal at 8,8\nleft c2 locked chest at 1,1: 0 keys\n";
+        let asks = "MapScene 900 1600\n0 450 1200 »Abandon exploration and return to the map?\n1 300 1400 Yes\n2 600 1400 No\n";
+        let (mut s, asked) = script("", &[
+            "stop c1 no 5 6,1 | chest at 6,1\nleft b1110804 boss at 6,4: tour boss fights it\n",
+            "> Potion obtained.\nleft b1110804 boss at 6,4: tour boss fights it\n",
+            "left b1110804 boss at 6,4: tour boss fights it\n",
+            boss,
+            "Cerberus 45,000 HP\n",
+            format!("> You sense enemies ahead. Press onward?\n!no map to walk on is open\n{fight}").leak(),
+            fight,
+            map,
+            map,
+            goal,
+            format!("!asks\n> Abandon exploration and return to the map?\n{asks}").leak(),
+            "DungeonScene 900 1600\n0 450 500 ★3/3 Earth Shrine - Exit energy 5 battles 3 difficulty 10\n1 90 270 return\n",
+        ]);
+        s.tour(" boss", false);
+        assert_eq!(SAID.take().iter().map(|l| l.split(" taken, ").next().unwrap().to_string()).collect::<Vec<_>>(), [
+            "chest at 6,1: Potion obtained.",
+            "next: boss Cerberus 45,000 HP at 6,4",
+            "boss at 6,4: beaten",
+            "next: goal at 8,8",
+            "left: locked chest at 1,1: 0 keys",
+            "tour: 1",
+        ]);
+        let asked = asked.borrow();
+        assert_eq!(asked[..6], ["visit ask ask;tour", "visit no no 6,1;tour c1", "tour", "tour boss", "lookup: i fight 1110804", "visit no yes 6,4;tour boss"]);
+        assert_eq!(asked[9..11], ["visit no no;tour boss", "visit no ask 8,8;tour boss"]);
+        assert!(asked[11].contains("t 300 1400"), "yes, back to the map: {asked:?}");
+    }
+
+    #[test]
+    fn what_stays_is_told_before_the_goal() {
+        let (one, two) = ("stop c1 no 5 6,1 | chest at 6,1\n", "stop g1:8,8 no 5 8,8 | goal at 8,8\n");
+        let still: &str = format!("still c1\n{two}").leak();
+        let end = "DungeonScene 900 1600\n0 450 500 ★3/3 Earth Shrine - Exit energy 5 battles 3 difficulty 10\n1 90 270 return\n";
+        let page = "EquipItemDetailScene 900 1600\n0 450 90 Murasame\n1 450 1400 ok\n";
+        let (mut s, asked) = script("", &[
+            "nothing\n", // a round without the boss was made before
+            one,
+            format!("there\n{still}").leak(),
+            one,
+            format!("there\n{still}").leak(),
+            format!("!no map to walk on is open\n{page}").leak(), // on the way to the goal
+            page,
+            "MapScene 900 1600\nmap 9x9 at 1,1\n",
+            still,
+            format!(">> got: Elixir\n> The end.\n!no map to walk on is open\n{end}").replace("DungeonScene", "MissionResultScene").leak(),
+            end,
+        ]);
+        s.tour(" boss", false);
+        let said = SAID.take();
+        assert_eq!(said[said.len() - 4..].iter().map(|l| l.split(" taken, ").next().unwrap()).collect::<Vec<_>>(), ["left: chest at 6,1: still there after several tries", "goal at 8,8: got: Murasame", "  also got: Elixir", "tour: 0"]);
+        assert_eq!(said.iter().filter(|l| l.starts_with("next:")).count(), 1, "once, though the walk began twice");
+        let asked = asked.borrow();
+        assert_eq!(asked[2..6], ["visit no no 6,1;tour boss c1", "tour boss", "visit no no 6,1;tour boss c1", "visit no ask 8,8;tour boss c1"], "its second try comes before the goal");
+        assert!(asked.iter().all(|a| !a.contains("keys")), "{asked:?}");
+    }
+
+    #[test]
+    fn a_walk_to_the_boss_that_fails_is_told() {
+        let boss = "stop b7 yes 3 6,4 | boss at 6,4\n";
+        let (mut s, _) = script("", &["nothing\n", boss, "!no match\n", "> stuck at 5,4\nstill b7\n", boss, "> stuck at 5,4\nstill b7\n", "nothing\n"]);
+        s.tour(" boss", false);
+        assert_eq!(said()[..2], ["next: boss at 6,4", "boss at 6,4: stuck at 5,4"]);
+    }
+
+    #[test]
+    fn a_boss_that_nobody_knows_has_no_name() {
+        let (s, _) = script("", &["!no match\n"]);
+        assert_eq!(s.named("b7", "boss at 6,4: tour boss fights it"), "boss at 6,4: tour boss fights it");
+        assert_eq!(s.named("c7", "chest at 6,4"), "chest at 6,4");
+        // FFBE ReVision keeps its battles on its server.
+        let mut s = s;
+        s.dev = crate::fake::beside(|_| panic!("it does not know"), crate::fake::game("", |_| "Cerberus 45,000 HP\n".into()).0.dev);
+        assert_eq!(s.named("b7", "boss at 6,4: tour boss fights it"), "boss Cerberus 45,000 HP in Exvius Offline, at 6,4: tour boss fights it");
     }
 
     #[test]

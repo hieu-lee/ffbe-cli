@@ -232,6 +232,7 @@ pub fn visit(finger: &mut Option<host::Finger>, words: &str) -> String {
     let mut end = End::Over;
     let mut arrived = None;
     let room = || map::read(false).map(|m| m.id.1);
+    let here_is = |tile: Tile| map::read(false).is_some_and(|m| m.player == tile);
     'way: for Leg { tile, door, talk } in way {
         let Some(from) = room() else { break };
         // A scene on the way, or a story behind a door, breaks off a walk.
@@ -254,7 +255,17 @@ pub fn visit(finger: &mut Option<host::Finger>, words: &str) -> String {
                 }
                 break 'way;
             }
-            let failed = go(finger, tile);
+            let calm = passing != Answer::Ask;
+            // What starts with a step onto it does not start under the feet: a boss that got a no.
+            if door.is_none() && here_is(tile) {
+                if let Some(aside) = map::read(true).and_then(|mut m| {
+                    m.calm();
+                    m.aside()
+                }) {
+                    go(finger, aside, calm);
+                }
+            }
+            let failed = go(finger, tile, calm);
             if failed.starts_with('!') {
                 said.push(failed.lines().next().unwrap_or_default()[1..].into());
                 break 'way;
