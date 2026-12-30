@@ -1918,6 +1918,13 @@ fn waiting(states: &[i32]) -> usize {
 /// that at once, a long list only at its end), and a battle in which not every one of the
 /// `waiting` units shows its command yet.
 fn loading(s: &str, waiting: usize) -> bool {
+    let shows = |text| s.lines().skip(1).any(|l| l.splitn(4, ' ').nth(3) == Some(text));
+    if s.starts_with("RbResultScene ") && shows("[rankingbattlebg_animation]") {
+        return false; // the Arena result animation waits for a tap
+    }
+    if s.starts_with("RbResultRankingScene ") && shows("~ok") && !shows("ok") {
+        return true;
+    }
     s.matches(" cmd=").count() < waiting || (s.starts_with("SupportSelect") && ![" friend ", " Depart without companion", " spr "].iter().any(|t| s.contains(t))) || s.lines().skip(1).all(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with('[')))
 }
 
@@ -2580,6 +2587,13 @@ mod tests {
         assert!(!loading("SupportSelectScene 1800 1013\n0 119 56 return\n1 900 700 Depart without companion\n", 0));
         assert!(loading("WaveBattleScene 900 1600\n0 9 900 Rain LB5% 9/9 20 cmd=attack\n1 9 990 Lan LB5% 9/9 20\n", 2));
         assert!(!loading("WaveBattleScene 900 1600\n0 9 900 Rain LB5% 9/9 20\n1 9 990 Lan LB5% 9/9 20 cmd=attack\n", 1));
+    }
+
+    #[test]
+    fn arena_results_wait_for_the_ranking_button_but_let_the_player_skip_the_animation() {
+        assert!(!loading("RbResultScene 900 1600\n0 450 305 [rankingbattlebg_animation]\n", 0));
+        assert!(loading("RbResultRankingScene 900 1600\n0 450 1400 ~ok\n", 0));
+        assert!(!loading("RbResultRankingScene 900 1600\n0 450 1400 ok\n", 0));
     }
 
     #[test]

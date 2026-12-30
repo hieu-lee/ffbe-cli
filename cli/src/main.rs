@@ -27,7 +27,7 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
               summon up to the list of its results; from that list, closes it; from the results
-              of a quest, a lost battle, or a fight on a map, taps through all their pages (never
+              of a quest, Arena, a lost battle, or a fight on a map, taps through their pages (never
               answers a question);
               ends the show of an awakening; closes picture hints
  start        launch the game; wake it when it sleeps, relaunch it when it hangs
@@ -371,6 +371,10 @@ fn results(screen: &str) -> bool {
     ["Result", "WaveResult", "MissionResult", "RaidResult", "BattleGameOver"].iter().any(|s| screen.starts_with(s)) || fight_over(screen)
 }
 
+fn arena_results(screen: &str) -> bool {
+    ["RbResultScene ", "RbResultPointScene ", "RbResultRankingScene "].iter().any(|s| screen.starts_with(s))
+}
+
 /// Whether the result of a fight on a map shows; the map comes back after a tap.
 fn fight_over(screen: &str) -> bool {
     screen.starts_with("EncountBattle") && parse_screen(screen).iter().any(|i| i.3 == "battle_result")
@@ -386,7 +390,17 @@ fn on_map(screen: &str) -> bool {
 fn past_results(screen: &str) -> Option<(f32, f32)> {
     let items = parse_screen(screen);
     let at = |what: &[&str]| items.iter().find(|i| what.contains(&i.3.to_lowercase().as_str())).map(|i| (i.1, i.2));
-    if !results(screen) || at(&["yes", "no", "ok", "cancel"]).is_some() {
+    if at(&["yes", "no", "cancel"]).is_some() {
+        return None;
+    }
+    let ok = at(&["ok"]);
+    if screen.starts_with("RbResultRankingScene ") {
+        return ok;
+    }
+    if arena_results(screen) {
+        return ok.or_else(|| frame(screen).map(|(w, h)| (0.5 * w, 0.5 * h)));
+    }
+    if !results(screen) || ok.is_some() {
         return None;
     }
     at(&["next", "close"]).or_else(|| frame(screen).map(|(w, h)| (0.5 * w, 0.8 * h)))
@@ -684,11 +698,15 @@ impl Session {
     /// `n`: skip or read on through talk, films, results and summons.
     fn go_on(&mut self) {
         self.refresh();
+        if self.screen.starts_with("RbResultRankingScene ") && past_results(&self.screen).is_none() {
+            let out = self.dev.agent("d 250 6000 1500");
+            self.accept(out);
+        }
         // Skip a cutscene when offered, else tap the dialog; a short gap between lines
         // gets one more settle before giving up. A summon plays on at each tap, up to the
         // whole list of its results.
         let (mut waited, mut silent) = (false, 0);
-        let (results, mut same) = (results(&self.screen), 0);
+        let (results, mut same) = (results(&self.screen) || arena_results(&self.screen), 0);
         for step in 0..200 {
             let items = parse_screen(&self.screen);
             let at = |what: &str| items.iter().find(|i| i.3 == what).map(|i| (i.1, i.2));
@@ -1056,6 +1074,19 @@ mod tests {
         assert_eq!(at("GateMissionScene 900 1600\n0 90 270 return\n"), None);
         assert_eq!(at("EncountBattleScene 900 1600\n0 450 200 battle_result\n1 450 500 Potion x 1\n"), Some((450.0, 1280.0)));
         assert_eq!(at("EncountBattleScene 900 1600\n0 700 1540 menu\n"), None, "the fight goes on");
+    }
+
+    #[test]
+    fn arena_results_advance_the_animating_score_and_leave_the_rankings_with_ok() {
+        let animation = "RbResultScene 900 1600\n0 450 305 [rankingbattlebg_animation]\n";
+        let points = "RbResultPointScene 900 1600\n0 450 605 rb_rankingpt_total 3760 rb_pt\n";
+        let rankings = "RbResultRankingScene 900 1600\n0 450 605 No. 970 Player\n";
+        assert_eq!(past_results(animation), Some((450.0, 800.0)));
+        assert_eq!(past_results(&format!("{points}1 450 1400 ~ok\n")), Some((450.0, 800.0)));
+        assert_eq!(past_results(&format!("{points}1 450 1400 ok\n")), Some((450.0, 1400.0)));
+        assert_eq!(past_results(&format!("{rankings}1 450 1400 ~ok\n")), None);
+        assert_eq!(past_results(&format!("{rankings}1 450 1400 ok\n")), Some((450.0, 1400.0)));
+        assert_eq!(past_results("RbRankingScene 900 1600\n0 450 1400 rb_start\n"), None);
     }
 
     #[test]

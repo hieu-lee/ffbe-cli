@@ -41,7 +41,7 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
               summon up to the list of its results; from that list, closes it; from the results
-              of a quest, a lost battle, or a fight on a map, taps through all their pages (never
+              of a quest, Arena, a lost battle, or a fight on a map, taps through their pages (never
               answers a question);
               ends the show of an awakening; closes picture hints
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
