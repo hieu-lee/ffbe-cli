@@ -136,9 +136,9 @@ fn party_fits(items: &Items, line: &str, alone: bool) -> bool {
 }
 
 /// A unit in its panel: "Rain LB88% 433/474 sleep 2t 17 cmd=attack". Its name has the most HP behind
-/// it, as a companion may have the name of a unit.
+/// it, as a companion may have the name of a unit. `strikes`: its command is the ordinary attack.
 #[derive(Debug, PartialEq)]
-struct Fighter { at: (f32, f32), name: String, lb: u32, hp: u32, most: u32, mp: u32, ready: bool }
+struct Fighter { at: (f32, f32), name: String, lb: u32, hp: u32, most: u32, mp: u32, ready: bool, strikes: bool }
 
 fn fighters(items: &Items) -> Vec<Fighter> {
     let one = |i: &(usize, f32, f32, String)| {
@@ -147,7 +147,7 @@ fn fighters(items: &Items) -> Vec<Fighter> {
         let mut w = rest.split_whitespace();
         let (hp, most) = w.next()?.split_once('/')?;
         let mp = w.filter_map(|m| m.parse().ok()).last().unwrap_or(0);
-        Some(Fighter { at: (i.1, i.2), name: format!("{name} {most}"), lb: lb.parse().ok()?, hp: hp.parse().ok()?, most: most.parse().ok()?, mp, ready: i.3.contains(" cmd=") })
+        Some(Fighter { at: (i.1, i.2), name: format!("{name} {most}"), lb: lb.parse().ok()?, hp: hp.parse().ok()?, most: most.parse().ok()?, mp, ready: i.3.contains(" cmd="), strikes: i.3.ends_with(" cmd=attack") })
     };
     items.iter().filter_map(one).collect()
 }
@@ -400,6 +400,65 @@ fn companion<'a>(items: &'a Items, esper: Option<&str>) -> Option<&'a (usize, f3
     let attack = |l: &str| l.split_once(" atk ")?.1.split_whitespace().next()?.parse::<u32>().ok();
     let carries = |at: usize| esper.is_some_and(|e| items.get(at + 1).is_some_and(|i| i.3.ends_with(" lv") && plain(&i.3).starts_with(e)));
     items.iter().enumerate().filter(|(_, i)| i.3.contains(" spr ")).filter_map(|(at, i)| Some(((carries(at), attack(&i.3)?), i))).max_by_key(|x| x.0).map(|(_, i)| i)
+}
+
+/// The player and the unit of a companion, whose name stands over the row: "Miyuki lv 80", then
+/// "Mams 116 hp 2282 mp .." or "friend Lan 200 friendpoint +10 hp ..". In battle it has the name of
+/// the player.
+fn helper(items: &Items, row: &str) -> Option<(String, String)> {
+    let above = items.windows(2).find(|w| w[1].3 == row)?[0].3.split(' ');
+    let unit = above.filter(|w| *w != "lv" && w.parse::<u32>().is_err()).collect::<Vec<_>>().join(" ");
+    let player = row.split(" hp ").next()?.split(" friendpoint ").next()?.rsplit_once(' ')?.0;
+    Some((player.strip_prefix("friend ").unwrap_or(player).to_string(), unit))
+}
+
+/// The units that these fighters are. `companion`: its player and its unit; an own unit that has the
+/// name of the player stands before it.
+fn units(team: &[&Fighter], companion: &str) -> Vec<String> {
+    let mut names: Vec<String> = team.iter().map(|f| spelled(f.name.rsplit_once(' ').map_or("", |n| n.0))).collect();
+    if let Some((player, unit)) = companion.split_once('\n') {
+        if let Some(name) = names.iter_mut().rfind(|n| **n == spelled(player)) {
+            *name = spelled(unit);
+        }
+    }
+    names
+}
+
+/// The name of a unit without what separates attacks and commands: "Alice/Half-Nightmare".
+fn spelled(unit: &str) -> String {
+    unit.replace(['/', ';'], " ")
+}
+
+/// When each of these units attacks so that their hits chain best: the frames for `x`, of which
+/// `solve` (the `chain` of the agent) gives the line "x @62 @0: ..". A name that is no unit attacks at
+/// once, like that of a companion who was chosen by hand. None when there is no answer.
+fn chained(names: &[String], solve: impl Fn(&str) -> String) -> Option<Vec<u32>> {
+    let mut known: Vec<usize> = (0..names.len()).collect();
+    while known.len() > 1 {
+        let reply = solve(&known.iter().map(|i| format!("unit {}", names[*i])).collect::<Vec<_>>().join(" / "));
+        let (found, taps) = reply.split_once('\n')?;
+        // "100003806 unit Miyuki / 206001706 unit Kefka", or one that has only a part of the name.
+        let mut units = found.split(" / ").map(|f| f.split_once(" unit ").map_or("", |u| u.1));
+        let before = known.len();
+        match found.strip_prefix("!no attack named 'unit ").and_then(|n| n.strip_suffix('\'')) {
+            Some(no) => known.retain(|i| names[*i] != no),
+            None if found.starts_with('!') => return None,
+            None => known.retain(|i| units.next().is_some_and(|u| plain(&spelled(u)) == plain(&names[*i]))),
+        }
+        if known.len() < before {
+            continue;
+        }
+        let frames: Vec<u32> = taps.strip_prefix("x @")?.split(':').next()?.split(" @").map_while(|t| t.parse().ok()).collect();
+        let mut all = vec![0; names.len()];
+        known.iter().zip(frames).for_each(|(i, f)| all[*i] = f);
+        return Some(all);
+    }
+    Some(at_once(names.len()))
+}
+
+/// Without a chain: one after the other, as fast as the taps are told apart.
+fn at_once(count: usize) -> Vec<u32> {
+    (0..count as u32).map(|n| 2 * n).collect()
 }
 
 /// A thing on a map of an exploration: what it is, and its tile.
@@ -693,8 +752,12 @@ impl Session {
     /// The best companion of the whole list, brought into view.
     fn companion(&mut self, quest: Option<&Quest>) -> Option<(f32, f32)> {
         let esper = quest.and_then(|q| q.wants.iter().find_map(|w| if let Need::Evoke(who) = &w.need { Some(who.as_str()) } else { None }));
-        let label = companion(&self.all_rows(), esper)?.3.clone();
-        self.show(&label)
+        let rows = self.all_rows();
+        let label = &companion(&rows, esper)?.3;
+        if let Some((player, unit)) = helper(&rows, label) {
+            let _ = std::fs::write(cached("companion"), format!("{player}\n{unit}"));
+        }
+        self.show(label)
     }
 
     /// Everything on the page, also what a list has beyond its edge.
@@ -809,11 +872,35 @@ impl Session {
             }
         }
         // The first ones may have ended the wave, and there is talk between waves.
-        let taps: String = team.iter().filter(|f| f.ready).enumerate().map(|(n, f)| format!(" {} {} {}", f.at.0, f.at.1, 2 * n)).collect();
-        if !taps.is_empty() && self.calm() {
-            self.push(Step::Agent(format!("x{taps}")));
-            self.flush();
+        if !self.calm() || team.iter().all(|f| !f.ready) {
+            return;
         }
+        // Who got a skill or guards has another command now.
+        let now = fighters(&parse_screen(&self.screen));
+        let (strike, other): (Vec<&Fighter>, Vec<&Fighter>) = team.iter().filter(|f| f.ready).partition(|f| now.iter().any(|n| n.name == f.name && n.strikes));
+        let frames = [self.chain(&strike), at_once(other.len())].concat();
+        let taps: String = strike.iter().chain(&other).zip(frames).map(|(f, t)| format!(" {} {} {t}", f.at.0, f.at.1)).collect();
+        self.push(Step::Agent(format!("x{taps}")));
+        self.flush();
+    }
+
+    /// The frames at which the ordinary attacks of these units chain best. They are kept for each
+    /// party, as the search takes a second; at another battle speed they are at most two frames off.
+    fn chain(&self, team: &[&Fighter]) -> Vec<u32> {
+        if team.len() < 2 {
+            return at_once(team.len());
+        }
+        let companion = std::fs::read_to_string(cached("companion")).unwrap_or_default();
+        let names = units(team, &companion);
+        let key = format!("{}: ", names.join(" / "));
+        let kept = std::fs::read_to_string(cached("chains")).unwrap_or_default();
+        let old = kept.lines().find_map(|l| l.strip_prefix(&key)).map(|l| l.split(' ').filter_map(|f| f.parse().ok()).collect::<Vec<u32>>());
+        old.filter(|f| f.len() == team.len()).unwrap_or_else(|| {
+            let Some(new) = chained(&names, |q| self.dev.agent(&format!("chain {q}"))) else { return at_once(team.len()) };
+            let line = new.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+            let _ = std::fs::write(cached("chains"), format!("{kept}{key}{line}\n"));
+            new
+        })
     }
 
     /// A turn to fill the gauge of the espers: one heals when somebody needs it, who can fill the gauge
@@ -1110,6 +1197,30 @@ mod tests {
         let hard = |foe: &str, turn: u32| tough(&enemies(&items(&[foe])), &fighters(&items(&[well, "Xiao LB0% 2286/2286 87"])), turn);
         assert!(sturdy(9300, &fighters(&items(&[well]))) && !sturdy(2000, &fighters(&items(&[well]))));
         assert!(!hard("Shark 3200/3200", 1) && !hard("Shark 3200/3200", 2) && hard("Shark 3200/3200", 3) && hard("Ghoul 9300/9300", 1));
+    }
+
+    #[test]
+    fn attacks_chain_by_the_frames_of_the_solver() {
+        let names = |l: &[&str]| l.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let solve = |q: &str| match q {
+            "unit Miyuki / unit Kefka" => "100003806 unit Miyuki / 206001706 unit Kefka\nx @62 @0: 5 hits chain 4 spark 1 x1.45 x2.75 peak x2.90\n",
+            "unit Alice Half-Nightmare / unit Kefka" => "7 unit Alice/Half-Nightmare / 206001706 unit Kefka\nx @0 @9: 5 hits\n",
+            "unit Miyuki / unit Dark / unit Kefka" => "100003806 unit Miyuki / 8 unit Dark Fina / 206001706 unit Kefka\nx @1 @2 @3: 9 hits\n",
+            "unit Mams / unit Miyuki / unit Kefka" | "unit Mams / unit Kefka" => "!no attack named 'unit Mams'\n",
+            _ => "!agent error: timeout\n",
+        }.to_string();
+        assert_eq!(chained(&names(&["Miyuki", "Kefka"]), solve), Some(vec![62, 0]));
+        assert_eq!(chained(&names(&["Alice Half-Nightmare", "Kefka"]), solve), Some(vec![0, 9]));
+        assert_eq!(chained(&names(&["Miyuki", "Dark", "Kefka"]), solve), Some(vec![62, 0, 0]), "another unit");
+        assert_eq!(chained(&names(&["Mams", "Miyuki", "Kefka"]), solve), Some(vec![0, 62, 0]), "an unknown name");
+        assert_eq!(chained(&names(&["Mams", "Kefka"]), solve), Some(vec![0, 2]), "one alone has no chain");
+        assert_eq!(chained(&names(&["Rain", "Fina"]), solve), None, "no answer");
+        let list = items(&["Ifrit 21 lv", "Miyuki lv 80", "Mams 116 hp 2282 mp 98 atk 900 def 200 mag 90 spr 150", "lv Dark Fina 12", "Big Joe 9 hp 900 mp 9 atk 9 def 9 mag 9 spr 9", "Paladin Sylvie lv 120", "friend Lan 200 friendpoint +10 hp 24552 mp 1680 atk 1150 def 9 mag 9 spr 9"]);
+        let of = |row: usize| helper(&list, &list[row].3);
+        assert_eq!([of(2), of(4), of(6)], [("Mams", "Miyuki"), ("Big Joe", "Dark Fina"), ("Lan", "Paladin Sylvie")].map(|(p, u)| Some((p.into(), u.into()))));
+        let team = fighters(&items(&["Rain LB9% 9/9 9 cmd=attack", "Alice/Half-Nightmare LB9% 9/9 9 cmd=attack", "Rain LB9% 8/8 9 cmd=attack"]));
+        assert_eq!(units(&team.iter().collect::<Vec<_>>(), "Rain\nKefka"), ["Rain", "Alice Half-Nightmare", "Kefka"], "a player with the name of a unit");
+        assert_eq!(fighters(&items(&["Rain LB9% 9/9 9 cmd=attack", "Fina LB9% 9/9 9 cmd=guard"])).iter().map(|f| f.strikes).collect::<Vec<_>>(), [true, false]);
     }
 
     #[test]

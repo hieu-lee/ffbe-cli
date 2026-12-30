@@ -60,15 +60,18 @@ impl Finger {
         })
     }
 
-    /// Tap several points, each after `wait(i)` returns. A tap is a press and a release back
-    /// to back, so that taps without a wait between them reach the game in one frame.
-    pub fn taps(&self, taps: &[(f32, f32)], mut wait: impl FnMut(usize) -> Result<(), String>) -> Result<(), String> {
+    /// Tap several points, each after `wait(i)` returns; false leaves out the rest. A tap is a press and
+    /// a release back to back, so that taps without a wait between them reach the game in one frame.
+    pub fn taps(&self, taps: &[(f32, f32)], mut wait: impl FnMut(usize) -> Result<bool, String>) -> Result<(), String> {
         self.touch(|send| {
-            taps.iter().enumerate().try_for_each(|(i, &at)| {
-                wait(i)?;
+            for (i, &at) in taps.iter().enumerate() {
+                if !wait(i)? {
+                    break;
+                }
                 send(Act::Down, at)?;
-                send(Act::Up, at)
-            })
+                send(Act::Up, at)?;
+            }
+            Ok(())
         })
     }
 }

@@ -21,7 +21,7 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  s            screen (default)        t T          tap
  h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms; D = u|d|l|r[N] (400) or T
  x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22;
-              in battle it waits until the attacks are over
+              in battle it waits until the attacks are over, and leaves out taps once all foes are down
  hits         when the last `x` hit and for how much; a gap that ends a chain starts a new line (last)
  k KEY        key (back|home|menu|enter|N; on the PC back|enter)   w ms   wait
  num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
@@ -39,7 +39,7 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               other commands may follow; quote a name that holds a command word (map)
  play [QUEST] [all] [anyway]   play a quest from the open list (the lowest without all its
               stars) or a named one up to its reward, with its objectives: picks the strongest
-              companion, casts and evokes what they ask for, attacks; tough enemies meet the best skills and healing;
+              companion, casts and evokes what they ask for, attacks in chains; tough enemies meet the best skills and healing;
               walks an exploration and takes what lies there, also with keys. all = one after the
               other; anyway = although an objective or the HP speaks against it. No lapis or
               continues, an item only for an objective; stops at any question that it does not know.
@@ -64,7 +64,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  st UNIT +STAT   owned gear, materia, cards, espers that raise STAT (atk, evade, provoke,
               dragon, fire ..; a wrong STAT lists all), best first
  chain A / B x2 ..   best tap frames for `x` to chain 2-6 attacks (ability, LB, magic, or a
-              unit's normal attack; x2 = cast twice), with hits and damage multipliers;
+              unit's normal attack, `unit A` if an ability has its name; x2 = cast twice), with hits and
+              damage multipliers;
               `finish C +200` = C has to land on the top of the chain, its chaincap is 200;
               `C @566` = its first hit comes 566 frames after the tap (from `hits`), for a `~`
  map [R]      exploration map around you, radius R tiles (default 10; no screen, last)

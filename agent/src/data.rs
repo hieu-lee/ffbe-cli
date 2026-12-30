@@ -1459,13 +1459,15 @@ fn unearned(db: &Db, num: &str, ids: &[String], all: bool) -> Vec<String> {
 
 /// The attack that a name or id stands for, as `decode` reads it from its row: an ability,
 /// limit burst, magic, or the normal attack of a unit, an owned form first; with "id name".
+/// "unit Lightning" is only the unit, as there is an ability of that name.
 pub fn attack<T>(q: &str, decode: impl Fn(&str) -> Option<T>) -> Option<(String, T)> {
     attack_in(&package_dir(), q, decode)
 }
 
 fn attack_in<T>(root: &str, q: &str, decode: impl Fn(&str) -> Option<T>) -> Option<(String, T)> {
     let (db, roster) = (Db::new(root.into()), owned_units(root));
-    let mut found: Vec<Match> = ["abi", "lb", "magic", "unit"].iter().flat_map(|tag| search(&db, q, kind(tag), &|id| roster.contains(id), fit)).collect();
+    let (tags, q): (&[&str], &str) = q.strip_prefix("unit ").map_or((&["abi", "lb", "magic", "unit"], q), |q| (&["unit"], q));
+    let mut found: Vec<Match> = tags.iter().flat_map(|tag| search(&db, q, kind(tag), &|id| roster.contains(id), fit)).collect();
     found.sort_by_key(|m| m.rank.0); // stable: the better match first, then the kinds in this order
     found.iter().find_map(|m| Some((format!("{} {} {}", m.id, m.kind.tag, m.name), decode(&db.mst(m.kind.mst.0, m.kind.mst.1).get(&m.id))?)))
 }
@@ -2144,6 +2146,9 @@ pub mod tests {
     fn attacks_of_a_unit_are_those_of_its_owned_form() {
         let g = game("attack");
         assert_eq!(attack_in(&g, "lasswell", |row| field(row, "9fW0TePj")), Some(("100000202 unit Lasswell".into(), "2".into())));
+        g.write("data/static/text_decoded/F_TEXT_ABILITY_NAME.ndjson", "{\"key\":\"MST_ABILITY_NAME_13\",\"v\":[\"Lasswell\"]}\n");
+        let name = |q: &str| attack_in(&g, q, |row| Some(row.len())).map(|a| a.0);
+        assert_eq!([name("lasswell"), name("unit lasswell")], [Some("13 abi Lasswell".into()), Some("100000202 unit Lasswell".into())]);
     }
 
     #[test]

@@ -919,11 +919,15 @@ fn timed_taps(finger: &mut Option<host::Finger>, taps: &[(f32, f32, u32)]) -> Re
                 std::thread::sleep(Duration::from_millis(2));
                 let now = frame();
                 watch.look(now);
+                // The wave is over: the next one, or its result, is not what these taps are for.
+                if unit != 0 && watch.foes <= 0 {
+                    return Ok(false);
+                }
                 if now != last {
                     (last, moved) = (now, Instant::now());
                 }
             }
-            Ok(())
+            Ok(true)
         })
     });
     // Until the attacks are over: a limit burst may hit seconds after all others.
