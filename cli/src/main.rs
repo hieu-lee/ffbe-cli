@@ -687,7 +687,7 @@ impl Session {
         // Skip a cutscene when offered, else tap the dialog; a short gap between lines
         // gets one more settle before giving up. A summon plays on at each tap, up to the
         // whole list of its results.
-        let mut waited = false;
+        let (mut waited, mut silent) = (false, 0);
         let (results, mut same) = (results(&self.screen), 0);
         for step in 0..200 {
             let items = parse_screen(&self.screen);
@@ -725,12 +725,16 @@ impl Session {
                 if waited {
                     break;
                 }
-                waited = true;
-                let out = self.dev.agent("d 500 3000");
+                // The agent takes 4 s or more for a scene that runs without words, which goes on, or for
+                // a slow load.
+                let start = std::time::Instant::now();
+                let out = self.dev.agent("scene;d 100 2000");
                 self.accept(out);
+                silent += 1;
+                waited = start.elapsed() < Duration::from_millis(4000) || silent > 5;
                 continue;
             };
-            waited = false;
+            (waited, silent) = (false, 0);
             let before = self.screen.clone();
             if i.3.starts_with('»') {
                 // One tap brings the next line, another one shows it whole; the words change, so
@@ -776,7 +780,8 @@ fn main() {
     if coords {
         args.remove(0);
     }
-    if args.first().is_some_and(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
+    // Also `play -h`: some commands take all that follows as a name.
+    if args.first().is_some_and(|a| a == "help") || args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{HELP}");
         return;
     }

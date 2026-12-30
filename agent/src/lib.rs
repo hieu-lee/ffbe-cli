@@ -2286,6 +2286,15 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
             mark();
             String::new()
         }
+        // Wait for the screen to rest, then up to 4 s for the next words of a scene on a map.
+        ("scene", _) => {
+            stable(500, 3000, 0);
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(4) && !frozen() && silent_scene(&snapshot(View::Screen), map::scripted()) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            String::new()
+        }
         ("d", n) => {
             let ms = |i: usize| n.get(i).map_or(0, |v| *v as u64);
             let s = with_info(stable(ms(0), ms(1), ms(2)));
