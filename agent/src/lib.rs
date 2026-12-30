@@ -1904,7 +1904,13 @@ fn my_move(s: &str) -> bool {
         return !loading(s, 0);
     }
     let units = waiting(&unit_states());
-    s.contains(" »") || (rd::<u8>(battle_manager() + 0x3ac) == Some(1) && units > 0 && !loading(s, units))
+    s.contains(" »") || (rd::<u8>(battle_manager() + 0x3ac) == Some(1) && commands_due(s, units))
+}
+
+/// Whether the units that wait for a command show it. One that an ailment keeps from acting waits too, but the
+/// turn goes on without it.
+fn commands_due(s: &str, waiting: usize) -> bool {
+    waiting > 0 && s.contains(" cmd=") && !loading(s, waiting)
 }
 
 fn unit_states() -> Vec<i32> {
@@ -1929,7 +1935,15 @@ fn loading(s: &str, waiting: usize) -> bool {
     if s.starts_with("RbResultRankingScene ") && shows("~ok") && !shows("ok") {
         return true;
     }
-    s.matches(" cmd=").count() < waiting || (s.starts_with("SupportSelect") && ![" friend ", " Depart without companion", " spr "].iter().any(|t| s.contains(t))) || s.lines().skip(1).all(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with('[')))
+    s.matches(" cmd=").count() + helpless(s) < waiting || (s.starts_with("SupportSelect") && ![" friend ", " Depart without companion", " spr "].iter().any(|t| s.contains(t))) || s.lines().skip(1).all(|l| l.splitn(4, ' ').nth(3).is_some_and(|t| t.starts_with('[')))
+}
+
+/// How many units get no command because of an ailment, though they wait like the others:
+/// "Kefka LB0% 642/2131 paralysis 10t 169".
+fn helpless(s: &str) -> usize {
+    const AILMENTS: [&str; 7] = ["paralysis", "sleep", "petrify", "stop", "confusion", "charm", "berserk"];
+    let behind_hp = |l: &str| Some(l.split_once(" LB")?.1.split_once('/')?.1.to_string());
+    s.lines().filter(|l| !l.contains(" cmd=")).filter_map(behind_hp).filter(|l| l.split(' ').any(|w| AILMENTS.contains(&w))).count()
 }
 
 /// Whether two screens list the same items at the same places, but for the few pixels that a
@@ -2609,6 +2623,21 @@ mod tests {
         assert!(!loading("SupportSelectScene 1800 1013\n0 119 56 return\n1 900 700 Depart without companion\n", 0));
         assert!(loading("WaveBattleScene 900 1600\n0 9 900 Rain LB5% 9/9 20 cmd=attack\n1 9 990 Lan LB5% 9/9 20\n", 2));
         assert!(!loading("WaveBattleScene 900 1600\n0 9 900 Rain LB5% 9/9 20\n1 9 990 Lan LB5% 9/9 20 cmd=attack\n", 1));
+    }
+
+    #[test]
+    fn units_that_cannot_act_are_not_waited_for() {
+        let row = |ailment: &str, end: &str| format!("8 450 970 Kefka LB0% 642/2131{ailment} 169{end}\n");
+        let others = "7 150 970 Edgar LB0% 1547/1547 70 cmd=attack\n9 750 970 Xiao LB0% 3259/3578 paralysis 10t 136\n10 150 1130 Terra LB0% 2040/2240 115 cmd=magic\n11 450 1130 Edgar LB0% 1996/1996 90 cmd=attack\n";
+        let screen = |ailment, end| format!("RbBattleScene 900 1600\n{others}{}", row(ailment, end));
+        assert!(commands_due(&screen(" paralysis 10t", ""), 5));
+        for ailment in [" sleep 2t", " petrify", " blind 3t stop 1t", " confusion 1t", " charm 1t", " berserk 1t"] {
+            assert!(commands_due(&screen(ailment, ""), 5), "{ailment}");
+        }
+        assert!(!commands_due(&screen(" poison 2t", ""), 5) && !commands_due(&screen("", ""), 5), "its command still comes");
+        assert!(commands_due(&screen(" poison 2t", " cmd=attack"), 5));
+        let acted = screen(" paralysis 10t", "").replace(" cmd=attack", "").replace(" cmd=magic", "");
+        assert!(!commands_due(&acted, 2), "all others have acted: now the foes do");
     }
 
     #[test]
