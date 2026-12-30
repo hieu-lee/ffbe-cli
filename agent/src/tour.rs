@@ -696,12 +696,14 @@ fn openers(rooms: &Rooms, world: &World, now: &BTreeMap<i32, Open>, stops: &[Sto
 /// "still ID" for each thing that is to be left out and is still there.
 fn text(rooms: &Rooms, start: Spot, world: &World, order: &Order, db: &Db) -> String {
     let (stops, mut left) = stops(rooms, world, order, db);
+    let (away, stops): (Vec<Stop>, Vec<Stop>) = stops.into_iter().partition(|s| order.skip.contains(&format!("{},{}", s.at.0, s.at.1)));
+    left.extend(away.into_iter().map(|s| Left { id: s.id, what: s.what, room: s.room, at: s.at, why: "left out, as you said".into() }));
     let (mut skipped, mut stops): (Vec<Stop>, Vec<Stop>) = stops.into_iter().partition(|s| order.skip.contains(&s.id));
     // `play` leaves talks to the player.
     let open = open(rooms, world, !order.goal);
     if !order.goal {
         let mut openers = openers(rooms, world, &open, &stops, start);
-        openers.retain(|o| !stops.iter().any(|s| (s.room, s.at) == (o.room, o.at)));
+        openers.retain(|o| !order.skip.contains(&format!("{},{}", o.at.0, o.at.1)) && !stops.iter().any(|s| (s.room, s.at) == (o.room, o.at)));
         let (tried, new): (Vec<Stop>, Vec<Stop>) = openers.into_iter().partition(|o| order.skip.contains(&o.id));
         skipped.extend(tried);
         stops.extend(new);
@@ -725,7 +727,7 @@ fn text(rooms: &Rooms, start: Spot, world: &World, order: &Order, db: &Db) -> St
     out
 }
 
-/// `tour [keys] [goal] [ID ..]`: the plan for the open place, without the things of these ids.
+/// `tour [keys] [goal] [ID|X,Y ..]`: the plan for the open place, without the things of these ids or on these tiles.
 pub fn tour(words: &str) -> String {
     let Some(at) = map::read(false) else { return "!no map to walk on is open\n".into() }; // a page opens over it
     let words: HashSet<String> = words.split_whitespace().map(String::from).collect();
@@ -924,6 +926,9 @@ mod tests {
         let skip = Order { skip: ["c3".to_string(), "c4".to_string()].into(), ..Order::default() };
         let left = planned(&script, (1, (3, 0)), &world, &skip, &Db::new(g.to_string()));
         assert_eq!(left, ["still c3", "left c5 locked chest at 5,0: 2 keys, opened by tour keys"], "c4 is taken");
+        let away = Order { skip: ["0,0".to_string()].into(), ..Order::default() };
+        let left = planned(&script, (1, (3, 0)), &world, &away, &Db::new(g.to_string()));
+        assert_eq!(left, ["left c5 locked chest at 5,0: 2 keys, opened by tour keys", "left c3 chest at 0,0: left out, as you said"]);
     }
 
     #[test]
@@ -1043,7 +1048,9 @@ mod tests {
         let wall = (0, (3, 0), true, 9, vec![], vec![]);
         assert_eq!(plan(vec![alone, wall, person(&[&say, &turn(1)]), gate.clone()], &Order::default()), [opener, shut], "who can be reached counts");
         let skip = Order { skip: ["o1:1,0".to_string()].into(), ..Order::default() };
-        assert_eq!(plan(vec![person(&[&say, &turn(1)]), gate], &skip), ["still o1:1,0", shut]);
+        assert_eq!(plan(vec![person(&[&say, &turn(1)]), gate.clone()], &skip), ["still o1:1,0", shut]);
+        let away = Order { skip: ["1,0".to_string()].into(), ..Order::default() };
+        assert_eq!(plan(vec![person(&[&say, &turn(1)]), gate], &away), [shut]);
     }
 
     #[test]

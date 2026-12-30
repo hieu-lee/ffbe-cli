@@ -60,12 +60,12 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               other; anyway = although an objective or the HP speaks against it. No lapis or
               continues, an item only for an objective; stops at any question that it does not know.
               `play` alone goes on with what has begun. Takes the rest of the line
- tour [plan] [keys]   take everything on the open town or exploration on the shortest way, which is
-              known before the first step: chests, harvest points, and people with a quest that
+ tour [plan] [keys] [skip X,Y ..]   take everything on the open town or exploration on the
+              shortest way, which is known before the first step: chests, harvest points, and people with a quest that
               begins or can be finished, or who open a way in a talk (says Yes to them, never for
               lapis; gives no rare things or gear). Fights on the way as `play` does; does not
               touch the goal. Prints what each thing gave, then what is left and why. keys = locked
-              chests too; plan = only print the way
+              chests too; plan = only print the way; skip = leave out what is on these tiles
  mon          the account and what is due, the greatest waste first, at most 12 lines (last): rank, energy,
               money, orbs with the time they are full, mail, daily tasks, dates. Only looks: reads Home when
               it is open, else tells the last reading, with the orbs that came since (to home mon = read
@@ -318,10 +318,11 @@ left: locked chest at 41,30: 0 keys
 `in 72x59` is the size of the room behind the door. Under `left` stands what a quest still wants, what needs a key, and
 what no open way leads to. Somebody who brings you to a room after a talk is a door too (`talk at 21,9, chest at ..`),
 and a talk that opens the way to something is on the plan, unless it starts a fight, costs a thing or belongs to a
-quest. A walk that comes to nothing is repeated up to three times, and a thing that is still there comes again once at
-the end. The time is an estimate. Each line of the walk says what the thing gave, or else its first words, `taken` or
-`nothing happened`; a line `also ..` belongs to the thing before, whose page opened late. A thing before which a fight
-comes gets its line after the fight.
+quest. A walk that something breaks off is repeated up to three times, and a thing that is still there comes again once
+at the end. `ffbe tour skip 40,23` leaves out what is on this tile, for example a chest that does not open from this side.
+The time is an estimate. Each line of the walk says what the thing gave, or else its first words, `taken` or `nothing
+happened`; a line `also ..` belongs to the thing before, whose page opened late. A thing before which a fight comes gets
+its line after the fight.
 `play` walks explorations by the same plan, but begins and ends no quests and takes no way that a talk opens. Then it goes
 to the goal.
 

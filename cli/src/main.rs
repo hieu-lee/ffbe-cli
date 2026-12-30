@@ -51,12 +51,12 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               other; anyway = although an objective or the HP speaks against it. No lapis or
               continues, an item only for an objective; stops at any question that it does not know.
               `play` alone goes on with what has begun. Takes the rest of the line
- tour [plan] [keys]   take everything on the open town or exploration on the shortest way, which is
-              known before the first step: chests, harvest points, and people with a quest that
+ tour [plan] [keys] [skip X,Y ..]   take everything on the open town or exploration on the
+              shortest way, which is known before the first step: chests, harvest points, and people with a quest that
               begins or can be finished, or who open a way in a talk (says Yes to them, never for
               lapis; gives no rare things or gear). Fights on the way as `play` does; does not
               touch the goal. Prints what each thing gave, then what is left and why. keys = locked
-              chests too; plan = only print the way
+              chests too; plan = only print the way; skip = leave out what is on these tiles
  mon          the account and what is due, the greatest waste first, at most 12 lines (last): rank, energy,
               money, orbs with the time they are full, mail, daily tasks, dates. Only looks: reads Home when
               it is open, else tells the last reading, with the orbs that came since (to home mon = read
@@ -909,10 +909,16 @@ enum Use {
     Act,
 }
 
+/// A word that belongs to `tour`; "40,23" after `skip` is a tile.
+fn of_tour(word: &str) -> bool {
+    ["plan", "keys", "skip"].contains(&word) || word.split_once(',').is_some_and(|(x, y)| [x, y].iter().all(|n| n.parse::<u16>().is_ok()))
+}
+
 fn use_of(args: &[String]) -> Use {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["i" | "own" | "st" | "opt" | "chain" | "mon", ..] => Use::Data,
-        [] | ["s"] | ["hits" | "map" | "raw", ..] | ["tour", "plan"] | ["tour", "plan", "keys"] | ["tour", "keys", "plan"] => Use::Look,
+        [] | ["s"] | ["hits" | "map" | "raw", ..] => Use::Look,
+        ["tour", ref words @ ..] if words.contains(&"plan") && words.iter().all(|w| of_tour(w)) => Use::Look,
         _ => Use::Act,
     }
 }
@@ -1113,8 +1119,8 @@ fn main() {
                 s.play(&play::Order { name: words.join(" ").replace(';', " "), all, anyway });
             }
             "tour" => {
-                let words: Vec<&str> = std::iter::from_fn(|| a.next_if(|w| ["plan", "keys"].contains(w))).collect();
-                s.tour(words.contains(&"keys"), words.contains(&"plan"));
+                let words: Vec<&str> = std::iter::from_fn(|| a.next_if(|w| of_tour(w))).collect();
+                s.tour(&words.iter().filter(|w| !["plan", "skip"].contains(w)).map(|w| format!(" {w}")).collect::<String>(), words.contains(&"plan"));
                 if words.contains(&"plan") && a.peek().is_none() {
                     return;
                 }
@@ -1426,8 +1432,8 @@ mod tests {
     fn calls_that_touch_the_game_go_one_after_the_other() {
         let of = |s: &str| use_of(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
         assert_eq!(["mon", "mon done dailies", "to home mon"].map(of), [Use::Data, Use::Data, Use::Act]);
-        assert_eq!(["i rain", "chain a / b", "", "s", "hits", "tour plan", "tour keys plan"].map(of), [Use::Data, Use::Data, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look]);
-        assert_eq!(["t 4", "s t 4", "tour", "tour plan t 4", "play", "n"].map(of), [Use::Act, Use::Act, Use::Act, Use::Act, Use::Act, Use::Act]);
+        assert_eq!(["i rain", "chain a / b", "", "s", "hits", "tour plan", "tour keys plan", "tour plan skip 40,23"].map(of), [Use::Data, Use::Data, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look]);
+        assert_eq!(["tour skip 40,23", "t 4", "s t 4", "tour", "tour plan t 4", "play", "n"].map(of), [Use::Act, Use::Act, Use::Act, Use::Act, Use::Act, Use::Act, Use::Act]);
         let _game = fake::script("", &[]); // its own folder for files
         let first = alone("play all", Duration::ZERO).unwrap();
         let error = alone("t 4", Duration::from_millis(50)).unwrap_err();

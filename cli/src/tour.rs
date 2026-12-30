@@ -22,6 +22,8 @@ pub struct Reply {
     /// What is left to take, in the order of the plan, and what stays and why. None: something else
     /// than the map is open.
     pub plan: Option<(Vec<Stop>, Vec<Left>)>,
+    /// The thing was reached and said nothing.
+    there: bool,
     /// What `tour` was told to leave out and is still there.
     still: Vec<String>,
     pub screen: String,
@@ -51,6 +53,8 @@ pub fn read(reply: &str) -> Reply {
         } else if let Some(id) = line.strip_prefix("still ") {
             r.plan.get_or_insert_default();
             r.still.push(id.into());
+        } else if line == "there" {
+            r.there = true;
         } else if line == "nothing" {
             r.plan.get_or_insert_default();
         } else {
@@ -142,8 +146,8 @@ fn say(line: String) {
 }
 
 impl Session {
-    pub fn tour(&mut self, keys: bool, only_plan: bool) {
-        let flags = if keys { " keys" } else { "" };
+    /// `flags`: words for the `tour` of the agent, each after a space.
+    pub fn tour(&mut self, flags: &str, only_plan: bool) {
         if only_plan {
             self.settle_pending();
             let r = read(&self.dev.agent(&format!("tour{flags}")));
@@ -153,8 +157,9 @@ impl Session {
         }
         self.flush();
         let (start, mut tries, mut others) = (Instant::now(), Tries::default(), 0);
-        // Where the walk goes, and the thing before when it said nothing: whether its try was taken back.
-        let (mut now, mut silent): (Option<Stop>, Option<(Stop, bool)>) = (None, None);
+        // Where the walk goes, and the thing before when it said nothing: whether its try was taken back, and
+        // whether it was reached.
+        let (mut now, mut silent): (Option<Stop>, Option<(Stop, bool, bool)>) = (None, None);
         // What is open now may be a talk. A question in it was not raised by `tour`: it stays open.
         let mut reply = read(&self.dev.agent(&format!("visit ask ask;tour{flags}")));
         self.ran = true;
@@ -181,16 +186,16 @@ impl Session {
                 }
                 match line(&reply.said, off) {
                     Some(line) => say(format!("{}: {line}", stop.what)),
-                    None => silent = Some((stop, off)),
+                    None => silent = Some((stop, off, reply.there)),
                 }
             } else {
                 gives(&reply.said).into_iter().for_each(say); // after a fight or a page
             }
             // Only a plan tells whether a thing that said nothing is still there.
-            if let Some((thing, off)) = silent.take_if(|_| reply.plan.is_some()) {
+            if let Some((thing, off, there)) = silent.take_if(|_| reply.plan.is_some()) {
                 if !reply.has(&thing.id) {
                     say(format!("{}: taken", thing.what));
-                } else if !off && tries.vain(&thing.id) {
+                } else if !off && !there && tries.vain(&thing.id) {
                     tries.undo(&thing.id);
                     reply.plan = None; // it was made without this thing
                 } else if !off {
@@ -309,7 +314,7 @@ mod tests {
             "left e2 quest \"Hammer Time\" at 15,35: not found yet what it asks for\n",
             "left e2 quest \"Hammer Time\" at 15,35: not found yet what it asks for\n",
         ]);
-        s.tour(false, false);
+        s.tour("", false);
         assert_eq!(*asked.borrow(), ["visit ask ask;tour", "visit no no 61,41;tour c1", "visit no yes 62,48>74:16,31 15,35;tour c1 s2", "tour", "tour"]);
     }
 
@@ -326,7 +331,7 @@ mod tests {
             "nothing\n",
             chest,
         ]);
-        s.tour(true, false);
+        s.tour(" keys", false);
         let asked = asked.borrow();
         assert_eq!(asked[1..4], ["visit no no 61,41;tour keys c1", "d 300 5000", "m;t 90 270;d 250 6000 1500"]);
         assert_eq!(asked[4..], ["visit no no;tour keys c1", "tour keys", "visit no no 61,41;tour keys c1", "tour keys"]);
@@ -363,7 +368,7 @@ mod tests {
             "nothing\n",
             "nothing\n",
         ]);
-        s.tour(false, false);
+        s.tour("", false);
         let asked = asked.borrow();
         assert!(asked[3].contains("t 450 1280"), "the result is tapped on: {asked:?}");
         assert_eq!(said(), ["chest at 61,41: Potion obtained."], "only after the fight");
@@ -383,7 +388,7 @@ mod tests {
         ] {
             let error: &str = format!("!no map to walk on is open\n{page}").leak();
             let (mut s, asked) = script("", &["stop e1 yes 5 6,4 | quest \"Hammer Time\" done at 6,4\n", error, page, map, "nothing\n", "nothing\n", "nothing\n"]);
-            s.tour(false, false);
+            s.tour("", false);
             assert_eq!(asked.borrow()[2..5], ["d 300 5000", closes, "visit no no;tour e1"]);
         }
     }
@@ -394,7 +399,7 @@ mod tests {
         let map = "MapScene 900 1600\n0 98 1510 menu\nmap 9x9 at 1,1\n";
         let error: &str = format!("!no map to walk on is open: nothing was done\n{page}").leak();
         let (mut s, asked) = script("", &[error, page, map, "nothing\n", "nothing\n"]);
-        s.tour(false, false);
+        s.tour("", false);
         assert_eq!(asked.borrow()[2..4], ["m;t 450 1400;d 250 6000 1500", "visit no no;tour"]);
     }
 
@@ -403,28 +408,34 @@ mod tests {
         let (one, two) = ("stop c1 no 5 61,41 | chest at 61,41\n", "stop c2 no 5 3,3 | chest at 3,3\n");
         let off: &str = format!("still c1\n{two}").leak();
         let (mut s, asked) = script("", &[one, off, one, "> Potion obtained.\nstop c2 no 5 3,3 | chest at 3,3\n", "nothing\n", "nothing\n", "nothing\n"]);
-        s.tour(false, false);
+        s.tour("", false);
         assert_eq!(asked.borrow()[1..], ["visit no no 61,41;tour c1", "visit no no;tour", "visit no no 61,41;tour c1", "visit no no 3,3;tour c1 c2", "tour", "tour"]);
         assert_eq!(said(), ["chest at 61,41: Potion obtained.", "chest at 3,3: taken"]);
         // Taken just before the fight.
         let fight = "EncountBattleScene 900 1600\n0 450 200 battle_result\n";
         let error: &str = format!("!no map to walk on is open\n{fight}").leak();
         let (mut s, asked) = script("", &[one, error, fight, "MapScene 900 1600\nmap 9x9 at 1,1\n", "MapScene 900 1600\nmap 9x9 at 1,1\n", "nothing\n", "nothing\n", "nothing\n"]);
-        s.tour(false, false);
+        s.tour("", false);
         assert_eq!(asked.borrow()[5..], ["visit no no;tour", "tour", "tour"]);
         assert_eq!(said(), ["chest at 61,41: taken"], "known after the fight");
         // The plan comes one reply later.
         let (page, map) = ("MapScene 900 1600\n0 98 1510 menu\nmap 9x9 at 1,1\n", "stop c1 no 5 61,41 | chest at 61,41\n");
         let error: &str = format!("!no map to walk on is open\n{page}").leak();
         let (mut s, asked) = script("", &[one, error, page, map, "nothing\n", "nothing\n", "nothing\n", "nothing\n"]);
-        s.tour(false, false);
+        s.tour("", false);
         assert_eq!(asked.borrow()[1..6], ["visit no no 61,41;tour c1", "d 300 5000", "visit no no;tour c1", "visit no no;tour", "tour"]);
         assert_eq!(said(), [""; 0]);
         // One that never opens: three walks more, and one at the end.
         let (walk, plan, still) = ("visit no no 61,41;tour c1", "visit no no;tour", "still c1\n");
         let (mut s, asked) = script("", &[one, still, one, still, one, still, one, still, one, still, one]);
-        s.tour(false, false);
+        s.tour("", false);
         assert_eq!(asked.borrow()[1..], [walk, plan, walk, plan, walk, plan, walk, "tour", walk, "tour"]);
+        assert_eq!(said(), ["chest at 61,41: nothing happened"; 2]);
+        // One that was reached each time: a second try at the end is enough.
+        let there = "there\nstill c1\n";
+        let (mut s, asked) = script("", &[one, there, one, there, one]);
+        s.tour(" 3,3", false);
+        assert_eq!(asked.borrow()[1..], ["visit no no 61,41;tour 3,3 c1", "tour 3,3", "visit no no 61,41;tour 3,3 c1", "tour 3,3"]);
         assert_eq!(said(), ["chest at 61,41: nothing happened"; 2]);
     }
 
@@ -435,7 +446,7 @@ mod tests {
         let map = "MapScene 900 1600\n0 98 1510 menu\nmap 9x9 at 1,1\n";
         let error: &str = format!("!no map to walk on is open: nothing was done\n{page}").leak();
         let (mut s, asked) = script("", &[chest, error, page, map, chest, "> Potion obtained.\nnothing\n", "nothing\n", "nothing\n"]);
-        s.tour(false, false);
+        s.tour("", false);
         assert_eq!(asked.borrow()[4..], ["visit no no;tour", "visit no no 61,41;tour c1", "tour", "tour"]);
     }
 

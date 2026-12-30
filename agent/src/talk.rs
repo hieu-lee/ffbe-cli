@@ -218,7 +218,7 @@ fn near(a: Tile, b: Tile) -> bool {
 /// first word is the answer to questions on the way, the second one to those of the thing at its end. Gives
 /// the lines that were said, each after "> "; "!asks" before them when a question is left open. A page can open
 /// late: what is said before the first step, or by a page on the way, comes after ">> ", as it belongs to the
-/// thing before.
+/// thing before. "there": the thing was reached and said nothing.
 pub fn visit(finger: &mut Option<host::Finger>, words: &str) -> String {
     let mut words = words.split_whitespace();
     let mut answer = || match words.next() {
@@ -302,6 +302,7 @@ pub fn visit(finger: &mut Option<host::Finger>, words: &str) -> String {
     let before: String = before.iter().map(|l| format!(">> {}\n", l.replace(['\n', '\r'], " "))).collect();
     match reply(&said, end) {
         r if r.starts_with('!') => r.replacen('\n', &format!("\n{before}"), 1),
+        r if r.is_empty() && arrived.is_some() => before + "there\n",
         r => before + &r,
     }
 }
