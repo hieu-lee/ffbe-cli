@@ -201,8 +201,10 @@ late, and the chain is over, so it hits for x1.
    line of the chain, near its end. Alone in a later line it came too late,
    alone in an earlier line too soon.
    Compare its damage with the plan's multiplier: a chain also breaks when one unit hits twice in a
-   row, which the lines do not show. (Hits on one frame count as one here.) The numbers are the HP
-   that all foes lost together: judge a finisher on a single foe that survives it.
+   row, which the lines do not show. (Hits on one frame count as one here.) The numbers are the HP that a
+   foe lost: judge a finisher on one that survives it. Of several foes each has its own lines with its name:
+   one that covers another (`Cover`) takes its blows later, which ends the chain. `the tap for @174 came 31
+   frames late` before them means that the PC was busy: that tap missed its frame.
 6. `~` before a name means that its delay is an estimate, and 30 frames are enough to lose the
    chain. Measure it once: `ffbe x UNIT@0 hits` with its attack alone on any foe. The first number
    goes into the plan: `finish Omnibus Omega +400 @82`. A limit burst without `~` was measured before.

@@ -36,7 +36,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms (200 on the field of a battle); D = u|d|l|r[N] (400) or T
  x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22;
               in battle it waits until the attacks are over, and leaves out taps once all foes are down
- hits         when the last `x` hit and for how much; a gap that ends a chain starts a new line (last)
+ hits         when the last `x` hit and for how much; taps that came too late come first; a gap that
+              ends a chain starts a new line, of several foes each with its name (last)
  k KEY        key (back|home|menu|enter|N; on the PC back|enter)   w ms   wait (up to 600000)
  num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
@@ -206,6 +207,7 @@ counted. Pass the chaincap of a unit as `+N`, and mark the attack that matters m
 `ffbe chain bolting strike x2 / bolting strike x2 / finish True Octaslash +200`. `~` marks a jump or an unmeasured limit
 burst, whose delay is an estimate. `hits` tells when the hits of the last `x` landed and what they did: use it once
 with that attack alone, and give the frame of its first hit to the planner (`Omnibus Omega @82`).
+An attack that takes a share of the HP (Graviga, Heartless Angel) can be planned like any other.
 Chains need Options > Limit Burst Display off, because cutscenes stop the clock.
 
 Lookup: `i` searches every kind of thing by English name (exact, then prefix, then

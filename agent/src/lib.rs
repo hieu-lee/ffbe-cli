@@ -945,7 +945,7 @@ fn timed_taps(finger: &mut Option<host::Finger>, taps: &[(f32, f32, u32)]) -> Re
     let counter = || rd::<u32>(unit + 0xf30);
     let points: Vec<(f32, f32)> = taps.iter().map(|t| (t.0, t.1)).collect();
     let mut start = None;
-    let mut watch = Watch { foes: foes_hp(), hits: Vec::new() };
+    let mut watch = Watch::new();
     let r = with_finger(finger, |j| {
         j.taps(&points, |i| {
             // Frame 0 is when the touch setup is done and the first tap is due.
@@ -966,12 +966,16 @@ fn timed_taps(finger: &mut Option<host::Finger>, taps: &[(f32, f32, u32)]) -> Re
                 let now = frame();
                 watch.look(now);
                 // The wave is over: the next one, or its result, is not what these taps are for.
-                if unit != 0 && watch.foes <= 0 {
+                if unit != 0 && watch.left() <= 0 {
                     return Ok(false);
                 }
                 if now != last {
                     (last, moved) = (now, Instant::now());
                 }
+            }
+            let late = last - taps[i].2;
+            if late > 2 {
+                watch.late.push((taps[i].2, late));
             }
             Ok(true)
         })
@@ -981,7 +985,7 @@ fn timed_taps(finger: &mut Option<host::Finger>, taps: &[(f32, f32, u32)]) -> Re
     const LONGEST: u32 = 660;
     let end = taps.last().map_or(0, |t| t.2) + LONGEST;
     let (tapped, mut moved, mut frame) = (Instant::now(), Instant::now(), 0);
-    while let Some((_, Some(c0))) = start.filter(|_| moved.elapsed() < QUIET || (frame < end && tapped.elapsed() < STALL && watch.foes > 0)) {
+    while let Some((_, Some(c0))) = start.filter(|_| moved.elapsed() < QUIET || (frame < end && tapped.elapsed() < STALL && watch.left() > 0)) {
         let Some(now) = counter().filter(|_| class(scene()).ends_with("BattleScene")) else { break };
         frame = now.wrapping_sub(c0);
         if watch.look(frame) {
@@ -989,43 +993,65 @@ fn timed_taps(finger: &mut Option<host::Finger>, taps: &[(f32, f32, u32)]) -> Re
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    *HITS.lock().unwrap_or_else(|e| e.into_inner()) = watch.hits;
+    *HITS.lock().unwrap_or_else(|e| e.into_inner()) = watch;
     r
 }
 
-/// (frame, damage) of the hits on foes since the first tap of the last `x`.
-static HITS: std::sync::Mutex<Vec<(u32, i64)>> = std::sync::Mutex::new(Vec::new());
+/// What the last `x` did.
+static HITS: std::sync::Mutex<Watch> = std::sync::Mutex::new(Watch { foes: Vec::new(), hits: Vec::new(), late: Vec::new() });
 
-/// HP of all foes together.
-fn foes_hp() -> i64 {
-    party(0x318).into_iter().map(|u| cipher(u + 0x6c0)).sum()
+/// The HP of the foes while attacks run.
+#[derive(Default)]
+struct Watch {
+    /// Each foe with its name and HP.
+    foes: Vec<(u64, String, i64)>,
+    /// Frame, foe and damage of each hit.
+    hits: Vec<(u32, usize, i64)>,
+    /// The frames of taps that came too late, and by how many frames.
+    late: Vec<(u32, u32)>,
 }
-
-struct Watch { foes: i64, hits: Vec<(u32, i64)> }
 
 impl Watch {
+    fn new() -> Watch {
+        let foe = |u| (u, sstr(u + 0x1168).trim().to_string(), cipher(u + 0x6c0));
+        Watch { foes: party(0x318).into_iter().map(foe).collect(), ..Watch::default() }
+    }
+
+    fn left(&self) -> i64 {
+        self.foes.iter().map(|f| f.2).sum()
+    }
+
     /// Note what the foes lost since the last look; whether that was anything.
     fn look(&mut self, frame: u32) -> bool {
-        let lost = self.foes - foes_hp();
-        self.foes -= lost;
-        self.hits.extend((lost != 0).then_some((frame, lost)));
-        lost != 0
+        let before = self.hits.len();
+        // The units of a wave that is over are freed.
+        let here = party(0x318);
+        for (n, (unit, _, hp)) in self.foes.iter_mut().enumerate().filter(|f| here.contains(&f.1 .0)) {
+            let now = cipher(*unit + 0x6c0);
+            self.hits.extend((now != *hp).then_some((frame, n, *hp - now)));
+            *hp = now;
+        }
+        self.hits.len() > before
     }
-}
 
-/// The hits, a new line after 20 frames without one (which ends a chain): "@55-103 3330, 9 hit
-/// frames, most 1465 @103". Hits on the same frame are one here.
-fn chains(hits: &[(u32, i64)]) -> String {
-    let hits: Vec<(u32, i64)> = hits.iter().copied().filter(|h| h.1 > 0).collect();
-    if hits.is_empty() {
-        return "no hits in battle by the last x\n".into();
+    /// The hits on each foe, a new line after 20 frames without one (which ends a chain): "@55-103 3330, 9 hit
+    /// frames, most 1465 @103". Hits on the same frame are one here. Late taps come first.
+    fn text(&self) -> String {
+        let mut out: String = self.late.iter().map(|(at, late)| format!("the tap for @{at} came {late} frames late\n")).collect();
+        let mut none = true;
+        for (n, (_, name, _)) in self.foes.iter().enumerate() {
+            let hits: Vec<(u32, i64)> = self.hits.iter().filter(|h| h.1 == n && h.2 > 0).map(|h| (h.0, h.2)).collect();
+            none &= hits.is_empty();
+            // Also when only one was hit: it may have covered the one that was aimed at.
+            let name = if self.foes.len() > 1 { format!("{name} ") } else { String::new() };
+            for c in hits.chunk_by(|a, b| b.0.saturating_sub(a.0) <= 20) {
+                let most = c.iter().max_by_key(|h| h.1).unwrap_or(&c[0]);
+                let (from, to, sum) = (c[0].0, c[c.len() - 1].0, c.iter().map(|h| h.1).sum::<i64>());
+                out += &format!("{name}@{from}-{to} {sum}, {} hit frames, most {} @{}\n", c.len(), most.1, most.0);
+            }
+        }
+        if none { out + "no hits in battle by the last x\n" } else { out }
     }
-    let line = |c: &[(u32, i64)]| {
-        let most = c.iter().max_by_key(|h| h.1).unwrap_or(&c[0]);
-        let (from, to, sum) = (c[0].0, c[c.len() - 1].0, c.iter().map(|h| h.1).sum::<i64>());
-        format!("@{from}-{to} {sum}, {} hit frames, most {} @{}\n", c.len(), most.1, most.0)
-    };
-    hits.chunk_by(|a, b| b.0.saturating_sub(a.0) <= 20).map(line).collect()
 }
 
 fn battle_speed() -> Option<u32> {
@@ -2360,7 +2386,7 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         ("ahead", _) => String::new(),
         ("goals", _) => data::objectives(cmd[5..].trim()),
         ("own", _) => data::own(cmd[3..].trim()),
-        ("hits", _) => chains(&HITS.lock().unwrap_or_else(|e| e.into_inner())),
+        ("hits", _) => HITS.lock().unwrap_or_else(|e| e.into_inner()).text(),
         ("chain", _) => {
             chain::command(cmd[5..].trim(), battle_speed())
         }
@@ -3286,8 +3312,15 @@ mod tests {
 
     #[test]
     fn hits_show_where_a_chain_ended() {
-        assert_eq!(chains(&[(55, 234), (61, 233), (103, 1465), (106, -50), (120, 1), (566, 618_343_557)]), "@55-61 467, 2 hit frames, most 234 @55\n@103-120 1466, 2 hit frames, most 1465 @103\n@566-566 618343557, 1 hit frames, most 618343557 @566\n");
-        assert_eq!(chains(&[]), "no hits in battle by the last x\n");
+        let foes = |n: usize| ["Edgar", "Cecil"][..n].iter().map(|f| (0, f.to_string(), 0)).collect();
+        let hits = vec![(55, 0, 234), (61, 0, 233), (103, 0, 1465), (106, 0, -50), (120, 0, 1), (566, 0, 618_343_557)];
+        assert_eq!(Watch { foes: foes(1), hits, late: vec![] }.text(), "@55-61 467, 2 hit frames, most 234 @55\n@103-120 1466, 2 hit frames, most 1465 @103\n@566-566 618343557, 1 hit frames, most 618343557 @566\n");
+        // Cecil takes a blow for Edgar, later: the chain on Edgar goes on without it.
+        let covered = Watch { foes: foes(2), hits: vec![(180, 0, 50), (190, 0, 60), (195, 0, 70), (241, 1, 30)], late: vec![(174, 31)] };
+        assert_eq!(covered.text(), "the tap for @174 came 31 frames late\nEdgar @180-195 180, 3 hit frames, most 70 @195\nCecil @241-241 30, 1 hit frames, most 30 @241\n");
+        let only = Watch { foes: foes(2), hits: vec![(241, 1, 30)], late: vec![] };
+        assert_eq!(only.text(), "Cecil @241-241 30, 1 hit frames, most 30 @241\n", "though Edgar was aimed at");
+        assert_eq!(Watch::default().text(), "no hits in battle by the last x\n");
     }
 
     #[test]

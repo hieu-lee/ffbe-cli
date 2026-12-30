@@ -22,6 +22,10 @@ const DAMAGE: [&str; 22] = [
     "124", "126", "1016",
 ];
 
+/// Takes a share of the HP (Graviga, Heartless Angel): seen in battle at the frame that its row says. Beside real
+/// damage it does not count, as that is what a chain is for, nor when the unit or an ally pays it.
+const SHARE: &str = "9";
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Hit {
     /// Ticks after the first action start.
@@ -61,12 +65,16 @@ pub fn attack(row: &str) -> Option<Attack> {
     let tag = types.iter().position(|t| *t == "165").map_or(0, |i| {
         list("Ha9G5sCS").split('@').nth(i).and_then(|p| p.split(',').nth(1)?.parse().ok()).unwrap_or(1)
     });
+    let targets = list("a4hXTIm0");
+    let targets: Vec<_> = targets.split('@').collect();
+    let only_shares = !types.iter().any(|t| DAMAGE.contains(t));
+    let deals = |i: usize| types.get(i).is_some_and(|t| DAMAGE.contains(t) || only_shares && *t == SHARE && targets.get(i) == Some(&"1"));
     let mut hits = Vec::new();
     let frames = list("a9DvZ70c");
     // A single list of frames is that of the effect that deals the damage.
-    let only = types.iter().position(|t| DAMAGE.contains(t)).filter(|_| !frames.contains('@')).unwrap_or(0);
+    let only = (0..types.len()).find(|i| deals(*i)).filter(|_| !frames.contains('@')).unwrap_or(0);
     for (i, effect) in frames.split('@').enumerate().map(|(i, f)| (i + only, f)) {
-        if types.get(i).is_some_and(|t| !t.is_empty() && !DAMAGE.contains(t)) {
+        if types.get(i).is_some_and(|t| !t.is_empty()) && !deals(i) {
             continue;
         }
         let start: i32 = starts.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -231,6 +239,15 @@ pub fn command(q: &str, speed: Option<u32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_attack_that_takes_a_share_of_the_hp_can_finish_a_chain() {
+        let angel = attack(r#"{"Ga5V42LZ":"201530","Af2Pc0Jz":"4","a4hXTIm0":"1","2kq0BpnD":"9","PI18xnkD":"150","Ha9G5sCS":"75,75,100","a9DvZ70c":"0:100:2:2"}"#).unwrap();
+        assert_eq!((angel.lead + angel.hits[0].tick, angel.sure), (163, true), "frames after its tap");
+        let dark_lightning = attack(r#"{"Af2Pc0Jz":"0","a4hXTIm0":"1@1","2kq0BpnD":"15@9","PI18xnkD":"0@0","a9DvZ70c":"150:100:2:2@60:100:2:2"}"#).unwrap();
+        assert_eq!(dark_lightning.hits.iter().map(|h| h.tick).collect::<Vec<_>>(), [150], "its damage");
+        assert_eq!(attack(r#"{"a4hXTIm0":"5@3","2kq0BpnD":"64@9","PI18xnkD":"0@0","a9DvZ70c":"60:100:2:2@60:100:2:2"}"#), None, "it pays with its own HP");
+    }
 
     const BOLTING: &str = r#"{"Ga5V42LZ":"1","Af2Pc0Jz":"4","PI18xnkD":"0@0","2kq0BpnD":"21@24","Jn6BbR2P":"0,0,0,0,0,0,0,0","a9DvZ70c":"42:7:2:2-48:7:2:2-54:7:2:2-60:7:2:2-66:7:2:2-72:7:2:2-78:7:2:2-84:7:2:2-90:44:2:2@42:100:2:2"}"#;
     const EQUITY: &str = r#"{"Ga5V42LZ":"2","Af2Pc0Jz":"4","PI18xnkD":"0","2kq0BpnD":"21","Jn6BbR2P":"0,0,0,0,0,0,0,0","a9DvZ70c":"70:10:2:2-76:10:2:2-82:10:2:2-88:10:2:2-94:10:2:2-100:10:2:2-106:10:2:2-112:30:2:2"}"#;

@@ -25,7 +25,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms (200 on the field of a battle); D = u|d|l|r[N] (400) or T
  x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22;
               in battle it waits until the attacks are over, and leaves out taps once all foes are down
- hits         when the last `x` hit and for how much; a gap that ends a chain starts a new line (last)
+ hits         when the last `x` hit and for how much; taps that came too late come first; a gap that
+              ends a chain starts a new line, of several foes each with its name (last)
  k KEY        key (back|home|menu|enter|N; on the PC back|enter)   w ms   wait
  num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
