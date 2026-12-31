@@ -1,5 +1,6 @@
 //! `mon`: the state of the account in one line, and what is due now. It only looks: Home is read when it is
-//! open, else the last reading counts, in which only the orbs go on by the clock. It starts no game and taps nothing.
+//! open, else the last reading counts, in which only the orbs go on by the clock, and a new day ends the finished
+//! quests of FFBE ReVision. It starts no game and taps nothing.
 
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,8 +9,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 type Time = u64;
 const HOUR: Time = 3600;
 const DAY: Time = 24 * HOUR;
-/// The day of the game begins at 0:00 PST.
-const RESET: Time = 8 * HOUR;
 
 /// What FFBE ReVision offers again each day or week, which no page tells: key for `mon done`, days, what to do.
 const TASKS: [(&str, u64, &str); 5] = [
@@ -39,6 +38,13 @@ impl Orbs {
 /// What Home showed at a time.
 #[derive(Clone, Debug, PartialEq)]
 struct Home { at: Time, revision: bool, rank: u64, energy: (u64, u64), gil: u64, lapis: u64, quests: u64, mail: u64, raid: Option<Orbs>, arena: Option<Orbs> }
+
+impl Home {
+    /// The finished daily quests that can still be claimed: in FFBE ReVision those of an older day are lost.
+    fn quests(&self, now: Time) -> u64 {
+        if self.revision && period(self.at, 1) != period(now, 1) { 0 } else { self.quests }
+    }
+}
 
 fn number(s: &str) -> Option<u64> {
     s.replace(',', "").parse().ok()
@@ -98,7 +104,7 @@ fn home(screen: &str, now: Time, last: Option<&Home>) -> Option<Home> {
         energy: after("NRG").and_then(|n| pair(&n)).or(last.map(|l| l.energy))?,
         gil: number(gil.trim()).or(last.map(|l| l.gil)).unwrap_or(0),
         lapis: number(lapis.trim()).or(last.map(|l| l.lapis)).unwrap_or(0),
-        quests: count("mission", last.map(|l| l.quests)),
+        quests: count("mission", last.map(|l| l.quests(now))),
         mail: count("mail", last.map(|l| l.mail)),
         raid: orbs(&items, "vortex", now, last.and_then(|l| l.raid)),
         arena: orbs(&items, "arena", now, last.and_then(|l| l.arena)),
@@ -119,10 +125,10 @@ fn read_kept(line: &str) -> Option<Home> {
     Some(Home { at, revision: revision == 1, rank, energy: (energy, most_energy), gil, lapis, quests, mail, raid: orbs(a, b, c), arena: orbs(d, e, f) })
 }
 
-/// The day of the game, or its week, which begins on Monday.
+/// The day of FFBE ReVision, or its week, which begins on Monday. A day begins at 0:00 UTC, as its page of daily quests says.
 fn period(at: Time, days: u64) -> u64 {
     // 1970 began on a Thursday.
-    ((at.saturating_sub(RESET)) / DAY + if days == 7 { 3 } else { 0 }) / days
+    (at / DAY + if days == 7 { 3 } else { 0 }) / days
 }
 
 /// "2027-01-09T20:00" or "2027-01-09" in a zone so many seconds east of Greenwich.
@@ -176,11 +182,13 @@ fn report(h: &Home, done: &[(String, Time)], dates: &[(Time, String)], now: Time
             due.push((4, format!("{name} orbs are full at {}: ffbe to {place}", clock(o.full(), zone))));
         }
     }
-    head += &format!(" quests={} mail={}", h.quests, h.mail);
+    let (ends, quests) = ((now / DAY + 1) * DAY, h.quests(now));
+    head += &format!(" quests={quests} mail={}", h.mail);
     if now > h.at + 60 {
         head += &format!(" read={}", if now > h.at + DAY { format!("{} ago", span(now - h.at)).replace(' ', "_") } else { clock(h.at, zone) });
     }
-    due.extend((h.quests > 0).then(|| (1, format!("claim {} finished daily quests: Home, mission", h.quests))));
+    let until = if h.revision { format!(" before {}, in {}, or they are lost", clock(ends, zone), span(ends - now)) } else { String::new() };
+    due.extend((quests > 0).then(|| (1, format!("claim {quests} finished daily quests{until}: Home, mission"))));
     due.extend((h.mail > 0).then(|| (1, format!("claim {} mails: Home, mail", h.mail))));
     for (key, days, what) in TASKS.iter().filter(|_| h.revision) {
         if !done.iter().any(|(k, at)| k == key && period(*at, *days) == period(now, *days)) {
@@ -267,6 +275,8 @@ mod tests {
         for part in ["10 320", "6 320"] {
             assert_eq!(home(&HOME[..HOME.find(part).unwrap()], NOW + 60, Some(&h)), Some(Home { at: NOW + 60, ..h.clone() }));
         }
+        let quests_later = |revision, after| home(&HOME[..HOME.find("7 703").unwrap()], NOW + after, Some(&Home { revision, ..h.clone() })).unwrap().quests;
+        assert_eq!([quests_later(true, 60), quests_later(true, DAY), quests_later(false, DAY)], [2, 0, 2], "those of an older day are lost");
         let read = |s: &str| home(s, NOW, Some(&h)).unwrap();
         assert_eq!((read(&HOME.replace("2 mission", "mission")).quests, read(&HOME.replace(" 0/10 arena", " /10 arena")).arena), (0, h.arena));
         assert_eq!(read(&HOME.replace("remaining 7/10 vortex", "vortex")).raid, None, "the raid is over");
@@ -300,9 +310,9 @@ mod tests {
         assert_eq!(["2026-13-01", "2026-12", "tomorrow", "2026-12-30T25:00", "2026-12-30 19:39"].map(|d| date(d, 0)), [None; 5]);
         assert_eq!((zone("+0100\n"), zone("-0330"), clock(NOW, 3600), clock(NOW, -12600)), (3600, -12600, "19:39".into(), "15:09".into()));
         let at = |d: &str| date(d, 3600).unwrap();
-        assert_ne!(period(at("2026-12-30T08:59"), 1), period(at("2026-12-30T09:00"), 1), "a new day");
-        assert_eq!(period(at("2026-12-28T09:00"), 7), period(at("2027-01-04T08:59"), 7), "Monday to Monday");
-        assert_ne!(period(at("2026-12-28T08:59"), 7), period(at("2026-12-28T09:00"), 7));
+        assert_ne!(period(at("2026-12-30T00:59"), 1), period(at("2026-12-30T01:00"), 1), "a new day");
+        assert_eq!(period(at("2026-12-28T01:00"), 7), period(at("2027-01-04T00:59"), 7), "Monday to Monday");
+        assert_ne!(period(at("2026-12-28T00:59"), 7), period(at("2026-12-28T01:00"), 7));
         assert_eq!([90_000, 7300, 90].map(span), ["1d 1h", "2h", "1min"]);
     }
 
@@ -313,11 +323,11 @@ mod tests {
         let dates = [(NOW + 10 * DAY, "raid ends".to_string()), (NOW + DAY, "arena week ends".into()), (NOW - 5, "over".into())];
         assert_eq!(report(&h, &done, &dates, NOW, 3600), [
             "19:39 rank=23 nrg=1086/63 gil=620522 lapis=34490 arena=0/10 arena_full=05:36 raid=7/10 raid_full=22:28 quests=2 mail=0",
-            "- claim 2 finished daily quests: Home, mission",
+            "- claim 2 finished daily quests before 01:00, in 5h, or they are lost: Home, mission",
             "- in 1d 0h: arena week ends",
             "- gil shop: NRG Restore 10 x5 (then: ffbe mon done gilshop)",
             "in 10d 0h: raid ends",
-            "NEXT: claim 2 finished daily quests: Home, mission",
+            "NEXT: claim 2 finished daily quests before 01:00, in 5h, or they are lost: Home, mission",
         ]);
         let later = report(&h, &done, &[], NOW + 3 * HOUR, 3600);
         assert!(later[0].contains(" arena=3/10 arena_full=05:36 raid=10/10 quests=2 mail=0 read=19:39"), "{}", later[0]);
@@ -326,7 +336,8 @@ mod tests {
         let many: Vec<(Time, String)> = (0..20).map(|n| (NOW + n * HOUR + 1, "x".into())).collect();
         assert_eq!(report(&h, &[], &many, NOW, 0).len(), 12);
         let old = report(&Home { mail: 3, ..h.clone() }, &done, &[], NOW + 26 * HOUR, 3600);
-        assert!(old[0].ends_with(" quests=2 mail=3 read=1d_2h_ago") && old.contains(&"- claim 3 mails: Home, mail".to_string()), "{old:?}");
+        assert!(old[0].ends_with(" quests=0 mail=3 read=1d_2h_ago") && old.contains(&"- claim 3 mails: Home, mail".to_string()), "{old:?}");
+        assert!(report(&Home { revision: false, ..h.clone() }, &done, &[], NOW + DAY, 3600).contains(&"- claim 2 finished daily quests: Home, mission".to_string()));
         let quiet = Home { quests: 0, revision: false, ..h };
         assert_eq!(report(&quiet, &[], &[], NOW, 0)[1..], ["NEXT: nothing is due"]);
     }

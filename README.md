@@ -148,8 +148,8 @@ screen follows and becomes the one ids refer to. `i`, `own`, `st`, `opt`, `chain
 `map`, `raw` and `pull` print other output and
 end the run; if steps ran before them, the screen comes first.
 
-`mon` starts nothing either: when it cannot see Home, it tells its last reading, in which only the orbs go on by the clock (an
-emulator has to run).
+`mon` starts nothing either: when it cannot see Home, it tells its last reading, in which only the orbs go on by the clock
+and a new day of FFBE ReVision ends the finished quests (an emulator has to run).
 
 Several calls can run at the same time: lookups (`i`, `own`, `st`, `opt`, `chain`, `sim`, `mon`) and looks at the game (`s`, `map`,
 `hits`, `raw`, `tour plan`) never wait for a call that plays, and do not slow it down. Calls that touch the game go one after the other:
@@ -358,14 +358,14 @@ tap has no effect. Conversations then show as
 
 ```
 19:39 rank=23 nrg=1086/63 gil=620522 lapis=34490 arena=0/10 arena_full=05:36 raid=7/10 raid_full=22:28 quests=2 mail=0
-- claim 2 finished daily quests: Home, mission
+- claim 2 finished daily quests before 01:00, in 5h, or they are lost: Home, mission
 - gil shop: NRG Restore 10 x5 (then: ffbe mon done gilshop)
 in 10d 0h: raid ends
-NEXT: claim 2 finished daily quests: Home, mission
+NEXT: claim 2 finished daily quests before 01:00, in 5h, or they are lost: Home, mission
 ```
 
 `read=19:39` at the end of the first line is the time of the reading when Home is not open now. The daily tasks are those of FFBE
-ReVision; the game does not say whether they are done, so tell it with `mon done KEY`. Its day begins at 0:00 PST, its week on
+ReVision; the game does not say whether they are done, so tell it with `mon done KEY`. Its day begins at 0:00 UTC (01:00 in the example), its week on
 Monday. What `mon date` noted stands in `mon-dates` beside the last screen (`FFBE_CACHE`), one line each.
 
 `ffbe play QUEST plan` opens the start page of a quest and shows what its open objectives ask for and who can do it, of the units

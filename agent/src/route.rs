@@ -424,6 +424,18 @@ fn write_captions(els: &mut Vec<El>, name: impl Fn(&El) -> Option<String>) {
     }
 }
 
+/// A button of the bar at the bottom of a page. One with a number on it ("7" free summons) shows that in place of its name:
+/// then its place follows from two others.
+fn button(screen: &str, id: &str, height: f32) -> Option<(f32, f32)> {
+    let known: Vec<(f32, (f32, f32))> = FOOTER.iter().enumerate().filter_map(|(n, tab)| Some((n as f32, item(screen, &[tab]).filter(|p| p.1 > 0.9 * height)?))).collect();
+    let n = FOOTER.iter().position(|tab| *tab == id)? as f32;
+    if let Some(own) = known.iter().find(|k| k.0 == n) {
+        return Some(own.1);
+    }
+    let (first, last) = (known.first()?, known.last().filter(|_| known.len() > 1)?);
+    Some((first.1 .0 + (n - first.0) * (last.1 .0 - first.1 .0) / (last.0 - first.0), first.1 .1))
+}
+
 /// `to [KIND] NAME|ID`, or Home or a page behind it: go there from any menu or map.
 pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
     if let Some(name) = q.trim().strip_prefix("banner ") {
@@ -653,7 +665,7 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
         } else if let Some(Bar::Clear(p)) = bar {
             (cleared, pressed) = (true, 1);
             p
-        } else if let Some(p) = item(&[&goal.id]).filter(|p| footer && (goal.id == "home" || crate::frame_size().is_some_and(|[_, h]| p.1 > 0.9 * h))) {
+        } else if let Some(p) = crate::frame_size().filter(|_| footer).and_then(|[_, h]| button(&screen, &goal.id, h)).or_else(|| item(&["home"]).filter(|_| goal.id == "home" && footer)) {
             pressed += 1;
             tapped = Some((0, here));
             p
@@ -928,6 +940,18 @@ mod tests {
             }
         }
         assert_eq!(taps, ["gacha", "gacha", "close", "gacha"]);
+    }
+
+    #[test]
+    fn a_button_of_the_bar_with_a_number_on_it_is_found_beside_the_others() {
+        // Home on 2026-12-31, with seven free summons.
+        let home = "HomeScene 900 1600\n9 819 1150 mail\n10 239 1521 unit\n11 379 1521 item\n12 520 1521 shop\n13 660 1521 7\n14 801 1521 friend\n15 98 1521 home\n";
+        let at = |screen: &str, id: &str| button(screen, id, 1600.0).map(|p| (p.0.round(), p.1));
+        assert_eq!(at(home, "gacha"), Some((660.0, 1521.0)));
+        assert_eq!(at(home, "shop"), Some((520.0, 1521.0)));
+        assert_eq!(at(&home.replace("14 801 1521 friend", "14 801 1521 2"), "friend").map(|p| p.0 > 790.0 && p.0 < 812.0), Some(true));
+        assert_eq!(at("ShopScene 900 1600\n0 520 300 shop\n1 90 1521 home\n", "gacha"), None, "one alone tells no distance");
+        assert_eq!(at("MapScene 900 1600\n", "gacha"), None);
     }
 
     #[test]
