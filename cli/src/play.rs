@@ -234,16 +234,24 @@ fn skills(items: &Items) -> Vec<Skill> {
 fn entries(items: &Items) -> Vec<(&str, Skill)> {
     let from = choices(items).unwrap_or(items.len());
     // Where the list goes over its edge, the kind of a spell can stand there without its row: not the kind of the one above.
-    let kind = |at: usize| items.get(at + 1).filter(|k| (k.2 - items[at].2).abs() < 75.0).map(|i| i.3.as_str()).filter(|l| l.split_once(' ').is_some_and(|(k, n)| ["black", "white", "green"].contains(&k) && n.parse::<u32>().is_ok()));
+    let kind = |at: usize| items.get(at + 1).filter(|k| (k.2 - items[at].2).abs() < 75.0).map(|i| i.3.as_str()).filter(|l| is_kind(l));
     // The MP of the unit, over which a row lies there, can stand in the middle of it: "Water 147 Water damage .. mp 3", or
     // before it.
     let own = items[..from].last().map_or(String::new(), |mp| mp.3.replacen("mp", "", 1) + " ");
     (from..items.len()).filter_map(|at| {
         let label = items[at].3.as_str();
-        let end = label.rfind(" mp ").or(label.rfind("+LB")).unwrap_or(0);
+        let end = label.rfind(" mp ").or(label.rfind("+LB")).unwrap_or(label.len());
         let clean = format!(" {}", label[..end].trim_start_matches('~')).replacen(&own, " ", 1).trim_start().to_string() + &label[end..];
         Some((label, skill(&kind(at).map_or(clean.clone(), |k| format!("{clean} {k}")))?))
     }).collect()
+}
+
+/// The kinds of magic.
+const KINDS: [&str; 3] = ["black", "white", "green"];
+
+/// "black 5"
+fn is_kind(words: &str) -> bool {
+    words.split_once(' ').is_some_and(|(kind, level)| KINDS.contains(&kind) && level.parse::<u32>().is_ok())
 }
 
 fn skill(label: &str) -> Option<Skill> {
@@ -251,8 +259,10 @@ fn skill(label: &str) -> Option<Skill> {
     let (lb, cost) = (text.ends_with("+lb"), text.rsplit_once(" mp ").map_or("", |c| c.1).to_string());
     let mut cost = cost.split_whitespace();
     let mp = cost.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-    let esper = !lb && !text.contains(" mp ") && ["enem", "allies", "ally"].iter().any(|w| text.contains(w));
-    (lb || esper || mp > 0).then(|| Skill { lb, esper, mp, magic: cost.next().filter(|k| ["black", "white", "green"].contains(k)).unwrap_or("").into(), text })
+    // The kind of a spell stands behind what is left of a row that was cut at the edge of the list.
+    let cut = text.rmatch_indices(' ').nth(1).is_some_and(|(at, _)| is_kind(&text[at + 1..]));
+    let esper = !lb && !cut && !text.contains(" mp ") && ["enem", "allies", "ally"].iter().any(|w| text.contains(w));
+    (lb || esper || mp > 0).then(|| Skill { lb, esper, mp, magic: cost.next().filter(|k| KINDS.contains(k)).unwrap_or("").into(), text })
 }
 
 /// The menus as they are kept between quests: the name of a unit after '#', then its skills. A unit
@@ -264,7 +274,9 @@ fn menus_text(menus: &HashMap<String, Vec<Skill>>) -> String {
 fn menus_kept(text: &str) -> HashMap<String, Vec<Skill>> {
     let one = |part: &str| {
         let (name, rows) = part.split_once('\n')?;
-        Some((name.to_string(), rows.lines().filter_map(skill).collect()))
+        let mut all = Vec::new();
+        collect(&mut all, rows.lines().filter_map(skill).collect()); // some were kept with pieces of rows
+        Some((name.to_string(), all))
     };
     text.split('#').filter_map(one).collect()
 }
@@ -274,6 +286,24 @@ const KEPT: &str = "skill-lists";
 
 fn kept_menus() -> HashMap<String, Vec<Skill>> {
     menus_kept(&std::fs::read_to_string(cached(KEPT)).unwrap_or_default())
+}
+
+/// The name of a skill and what it does, without what it costs.
+fn without_cost(s: &Skill) -> &str {
+    if s.lb { s.text.trim_end_matches("+lb").trim_end() } else { s.text.rsplit_once(" mp ").map_or(&s.text, |t| t.0) }
+}
+
+/// Whether the first is the second one with the MP of the unit before it, as older versions kept some: "170 Biora ..".
+fn numbered(a: &Skill, b: &Skill) -> bool {
+    let rest = a.text.split_once(' ').filter(|(n, _)| n.parse::<u32>().is_ok()).map(|t| t.1);
+    rest.is_some_and(|rest| rest.starts_with(&b.text) || b.text.starts_with(rest))
+}
+
+/// Whether the first is only a piece of the second one, whose row was cut at the edge of the list: "Silence mp 5" and "Chance of
+/// silencing one enemy", which looks like the row of an esper.
+fn piece(a: &Skill, b: &Skill) -> bool {
+    let name = !a.esper && a.lb == b.lb && a.mp == b.mp && without_cost(b).strip_prefix(without_cost(a)).is_some_and(|rest| rest.starts_with(' '));
+    numbered(a, b) || !numbered(b, a) && (name || a.esper && b.text.contains(&format!(" {}", a.text)))
 }
 
 /// Whether the first is the second one without its kind.
@@ -291,8 +321,8 @@ fn row_of_skill(items: &Items, skill: &Skill) -> Option<(bool, (f32, f32))> {
 /// next page "fira .. mp 9 black 2"): then the whole one counts.
 fn collect(all: &mut Vec<Skill>, page: Vec<Skill>) {
     for s in page {
-        if !all.iter().any(|a| *a == s || part(&s, a)) {
-            all.retain(|a| !part(a, &s));
+        if !all.iter().any(|a| *a == s || part(&s, a) || piece(&s, a)) {
+            all.retain(|a| !part(a, &s) && !piece(a, &s));
             all.push(s);
         }
     }
@@ -1896,26 +1926,28 @@ impl Session {
         None
     }
 
-    /// Use an item on whoever lacks most HP.
+    /// Use an item on the ally for whom it is: who is down, or lacks most HP.
     fn item(&mut self, f: &Fighter, name: &str) -> bool {
-        if !self.choose_item(f, |item| item.starts_with(name)) {
+        let row = self.item_rows(f, |item| item.starts_with(name)).into_iter().next();
+        let Some((at, row)) = row.and_then(|row| Some((self.show_row(&row)?, row))) else {
             self.close_menu();
             return false;
-        }
-        self.ally(name);
+        };
+        self.tap(at);
+        self.ally(&plain(&row)); // the row can tell for whom it is
         self.tap(f.at);
         true
     }
 
-    /// Tap the item of this name in the menu of a unit: "Potion x 6".
-    fn choose_item(&mut self, f: &Fighter, named: impl Fn(&str) -> bool) -> bool {
+    /// Open the items of a unit, and give the rows that fit: "Potion x 6", or with what it does "Phoenix Down Revive one ally from
+    /// being KO'd x 5".
+    fn item_rows(&mut self, f: &Fighter, named: impl Fn(&str) -> bool) -> Vec<String> {
         let (x, y) = f.at;
         self.push(Step::Agent(format!("s {x} {y} {} {y} 200", x - 250.0)));
         self.flush();
         let fits = |label: &str| label.rsplit_once(" x ").is_some_and(|item| named(&plain(item.0)));
-        let row = self.through(["page 1", "page -1"], |rows| rows.iter().map(|i| &i.3).find(|l| fits(l)).cloned());
-        let at = row.and_then(|row| self.show_row(&row));
-        at.map(|at| self.tap(at)).is_some()
+        let all = |rows: &Items| rows.iter().map(|i| i.3.clone()).filter(|l| fits(l)).collect::<Vec<_>>();
+        self.through(["page 1", "page -1"], |rows| Some(all(rows)).filter(|fit| !fit.is_empty())).unwrap_or_default()
     }
 
     /// Where one ally is to be chosen: the one for whom this skill is.
@@ -2482,6 +2514,21 @@ mod tests {
         assert_eq!(edge("1 450 400 Water 147 Water damage to one enemy mp 3\n2 180 440 black 1\n"), [("water water damage to one enemy mp 3 black 1".into(), "black".into())]);
         assert_eq!(edge("1 450 400 ~147 Water Water damage to one enemy mp 3 black 1\n")[0].0, "water water damage to one enemy mp 3 black 1", "before a grey one");
         assert_eq!(edge("1 450 400 Mugen 147 Damage all enemies +LB\n")[0].0, "mugen damage all enemies +lb");
+        // A row that is cut in pieces, in whatever order they come.
+        let whole = "Silence Chance of silencing one enemy mp 5";
+        let rows = ["Lunatic Voice Deal water damage and put all Siren enemies to sleep", "Silence mp 5", "Chance of silencing one enemy", "Chance of silencing one enemy green 2", whole, "Fire Fire damage to one enemy mp 5",
+            "Deal water damage and put all Siren enemies to sleep", "~9 Lunatic Voice Deal water damage and put all Siren enemies to sleep", "Ruin Damage all enemies +LB", "Ruin +LB", "Damage all enemies", "Fire Breath Fire damage to all enemies mp 9"];
+        for order in [rows.to_vec(), rows.iter().rev().copied().collect()] {
+            let mut all = Vec::new();
+            order.iter().for_each(|l| collect(&mut all, skills(&items(&["mp 9", l]))));
+            let mut names: Vec<&str> = all.iter().map(|s| s.text.split(' ').next().unwrap()).collect();
+            names.sort();
+            assert_eq!((names, all.iter().filter(|s| s.esper).count()), (vec!["fire", "fire", "lunatic", "ruin", "silence"], 1));
+            let order = [&order[..], &["170 Fire Breath Fire damage to all enemies mp 9 black 5"]].concat();
+            let mut kept = menus_kept(&format!("#Rosa 9\n{}\n", order.join("\n").to_lowercase())).remove("Rosa 9").unwrap();
+            [&mut kept, &mut all].into_iter().for_each(|l| l.sort_by(|a, b| a.text.cmp(&b.text)));
+            assert_eq!(kept, all, "also from a file of before");
+        }
         let page = |l: &str| skills(&items(&["mp 9", l]));
         for order in [["fira burns mp 9", "fira burns mp 9 black 2"], ["fira burns mp 9 black 2", "fira burns mp 9"]] {
             let mut all = Vec::new();
@@ -2641,6 +2688,22 @@ mod tests {
         });
         let team = fighters(&parse_screen(battle));
         assert!(s.item(&team[0], "ether") && asked.borrow().iter().any(|a| a.contains("t 450 600")), "{:?}", asked.borrow());
+        // It goes to whom it helps: the row tells that.
+        let battle = "WaveBattleScene 900 1600\n1 100 1200 Rain LB0% 1/9 9 cmd=attack\n2 500 1200 Rosa LB0% 0/9 9\n9 700 1540 auto\n";
+        let screen = std::cell::RefCell::new(battle.to_string());
+        let (mut s, asked) = crate::fake::game(battle, move |cmd| {
+            match cmd {
+                c if c.contains("s 100 1200") => *screen.borrow_mut() = "BattleItemMenuScene 900 1600\n0 450 200 mp 9\n1 450 400 Phoenix Down Revive one ally from being KO'd x 5\n".into(),
+                c if c.contains("t 450 400") => *screen.borrow_mut() = battle.replace("WaveBattle", "BattleItemTargetSelect"),
+                c if c.contains("1200;") => *screen.borrow_mut() = battle.into(),
+                _ => {}
+            }
+            screen.borrow().clone()
+        });
+        let team = fighters(&parse_screen(battle));
+        assert!(s.item(&team[0], "phoenix down"));
+        let taps: Vec<String> = asked.borrow().iter().filter(|a| a.starts_with("m;t ")).map(|a| a.split(';').nth(1).unwrap().into()).collect();
+        assert_eq!(taps, ["t 450 400", "t 500 1200", "t 100 1200"], "who is down, not who lacks HP");
     }
 
     #[test]

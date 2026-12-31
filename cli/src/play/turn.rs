@@ -110,13 +110,17 @@ fn dealt(hits: &str, enemy: &str, until: u32) -> f32 {
     hits.lines().filter_map(one).sum()
 }
 
+/// Whether the row of a skill or an item begins with these whole words.
+fn begins(row: &str, name: &str) -> bool {
+    row.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
 /// The skill of a unit that is meant by the start of its row.
 fn meant(name: &str, menu: &[Skill]) -> Result<Skill, String> {
-    let starts = |text: &str| text.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
     let fit: Vec<&Skill> = menu.iter().filter(|s| match name {
         "lb" => s.lb,
         "esper" => s.esper,
-        _ => starts(&s.text),
+        _ => begins(&s.text, name),
     }).collect();
     let short = |rows: &[&Skill]| rows.iter().map(|s| s.text.chars().take(40).collect::<String>()).collect::<Vec<_>>().join(" | ");
     match fit[..] {
@@ -253,10 +257,19 @@ impl Session {
                 (Some(skill), text)
             }
             What::Item(name) => {
-                if !self.choose_item(f, |item| item == name) {
-                    return Err("the party has none in its item set".into());
-                }
-                (None, name.clone())
+                let rows = self.item_rows(f, |item| begins(item, name));
+                let row = match &rows[..] {
+                    [] => return Err("the party has none in its item set".into()),
+                    [one] => one,
+                    // Where the game does not tell what an item does, its row is no more than its name.
+                    all => all.iter().find(|r| plain(r).rsplit_once(" x ").is_some_and(|r| r.0 == name)).ok_or_else(|| {
+                        let rows: Vec<&str> = all.iter().filter_map(|r| r.rsplit_once(" x ")).map(|r| r.0).collect();
+                        format!("several items begin so, write more of the one that you mean: {}", rows.join(" | "))
+                    })?,
+                };
+                let at = self.show_row(row).ok_or("its row does not come into view")?;
+                self.tap(at);
+                (None, plain(row))
             }
         };
         self.leave_menu();
@@ -397,7 +410,7 @@ mod tests {
 
     const TEAM: [&str; 4] = ["Edgar LB9% 670/670 30 cmd=attack", "Edgar LB100% 670/670 30 cmd=ability", "Rosa LB9% 800/800 40 cmd=attack", "Cecil LB9% 0/900 9"];
     const MENU: &str = "BattleAbilityMenuScene 900 1600\n0 450 200 mp 60\n1 450 400 Fire Fire damage to one enemy mp 3 black 1\n2 450 500 Fire Breath Fire damage to all enemies mp 9\n3 450 600 Royal Shock Damage all enemies +LB\n4 450 700 Cura Restore HP for one ally mp 7 white 3\n5 450 800 ~Raise Revive one ally mp 90 white 4 (MP low)\n6 450 900 Hellfire Deal fire damage to all Ifrit enemies\n7 450 1000 Thunder Lightning damage to one enemy mp 3 black 1\n8 450 1100 Curaja Restore HP for all allies mp 20 white 6\n9 450 1140 Rally Damage to one enemy and boost ATK for all allies mp 8\n10 450 1180 Share Restore HP for one ally and MP for all allies mp 9\n11 450 1220 Barrage Attack four enemies chosen at random mp 16\n12 90 1500 list_return\n";
-    const ITEMS: &str = "BattleItemMenuScene 900 1600\n0 450 200 mp 60\n1 450 450 Potion x 6\n2 90 1500 list_return\n";
+    const ITEMS: &str = "BattleItemMenuScene 900 1600\n0 450 200 mp 60\n1 450 450 Potion x 6\n2 450 520 Phoenix Down Revive one ally from being KO'd x 5\n3 450 590 Phoenix Pinion Revive one ally x 1\n4 450 660 Elixir Water x 1\n7 450 730 Bomb Fragment Fire damage to one enemy x 3\n5 450 1000 Elixir x 2\n6 90 1500 list_return\n";
 
     fn battle(units: &[String]) -> String {
         let rows: String = units.iter().enumerate().map(|(n, u)| format!("{} {} 1200 {u}\n", n + 1, 100 * (n + 1))).collect();
@@ -440,7 +453,7 @@ mod tests {
                     }
                 }
                 ["t", "400", "1200", ..] if screen.starts_with("BattleM") => {} // who is down cannot be cured
-                ["t", "450", "700" | "450" | "1000" | "1100" | "1140" | "1180", ..] => *screen = "BattleMagicTargetSelectScene 900 1600\n0 300 1200 LB5%\n".into(),
+                ["t", "450", "700" | "450" | "520" | "730" | "1000" | "1100" | "1140" | "1180", ..] => *screen = "BattleMagicTargetSelectScene 900 1600\n0 300 1200 LB5%\n".into(),
                 ["t", "450", ..] | ["t", _, "1200", ..] => {
                     set(*open, "magic");
                     *screen = String::new();
@@ -616,6 +629,11 @@ mod tests {
     fn frames_that_were_said_count_and_who_is_not_named_does_not_act() {
         assert_eq!(asked(&["2=LB@22", "1=def"], 0), ["s 100 1200 100 1350 200", "s 200 1200 450 1200 200", "t 450 600", "x 200 1200 22 100 1200 0", "hits"], "the turn is not over");
         assert_eq!(asked(&["3=Item Potion@7>2"], 0), ["s 300 1200 50 1200 200", "t 450 450", "t 200 1200", "x 300 1200 7", "hits"]);
+        assert_eq!(asked(&["3=item Phoenix Down@7>2"], 0)[1], "t 450 520", "the row tells what it does, too");
+        assert_eq!(asked(&["3=item elixir@7>2"], 0)[1], "t 450 1000", "the one that is just the name");
+        assert_eq!(asked(&["3=item bomb fragment@7"], 0)[1..3], ["t 450 730", "t 450 300"], "at the enemy that is marked");
+        let several = game(0).0.do_turn(&mut known(), &["3=item phoenix>2"]).unwrap_err();
+        assert!(several.contains("write more of the one that you mean: Phoenix Down Revive one ally from being KO'd | Phoenix Pinion Revive one ally."), "{several}");
     }
 
     #[test]
