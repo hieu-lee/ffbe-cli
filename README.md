@@ -437,7 +437,7 @@ during development.
 | env | default |
 | --- | --- |
 | `FFBE_PC` | `/mnt/c/Users/$USER/Exvius`: the folder of the Windows version. With an `Exvius.exe` or a `ReVision.exe` there, the CLI plays that one, else the emulator (`FFBE_PC= ffbe` forces it) |
-| `FFBE_TRACE` | when set, each request to the Windows version prints its time on the error output, and `play` each page that it sees |
+| `FFBE_TRACE` | when set, each request to the Windows version prints its time on the error output, and `play` each page that it sees. After an input a second line tells when the game was ready again, counted from the first input of the request (for `to` and the stones of an esper from the last step), and how long the screen then took to stand still |
 | `FFBE_ADB` | `/mnt/c/Program Files/BlueStacks_polar/HD-Adb.exe` (WSL plus BlueStacks) |
 | `FFBE_SERIAL` | `127.0.0.1:6610` |
 | `FFBE_PKG` | `com.exvius.offline.test` |

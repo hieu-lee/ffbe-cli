@@ -1954,8 +1954,22 @@ fn format(scene: &str, w: f32, h: f32, mut els: Vec<El>, all: bool) -> String {
 static PANIC: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 static MARK: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
+/// When the last mark was made, and what the wait after it took, for `FFBE_TRACE`.
+static WAITED: std::sync::Mutex<(Option<Instant>, String)> = std::sync::Mutex::new((None, String::new()));
+
+/// `busy`: from the mark, so with all taps after it, until the game took input again for good, None when it did not in
+/// the end; `still`: from then on, or from the input on, until the wait ended; `row`: the line of the screen that changed last;
+/// `stood`: whether it stood still in the end.
+fn waited(busy: Option<Duration>, still: Duration, row: &str, stood: bool) -> String {
+    let Some(busy) = busy else { return format!("the wait ended {:.1} s after the input began, and the game was not ready then\n", still.as_secs_f32()) };
+    let end = if stood { "the screen stood still" } else { "the wait gave up" };
+    let row = if row.is_empty() { String::new() } else { format!("; last changed: {row}") };
+    format!("the game was ready again {:.1} s after the input began, {end} {:.1} s later{row}\n", busy.as_secs_f32(), still.as_secs_f32())
+}
+
 /// Remember the screen before an input: `stable` then waits for it to react.
 fn mark() {
+    *WAITED.lock().unwrap_or_else(|e| e.into_inner()) = (Some(Instant::now()), String::new());
     *MARK.lock().unwrap_or_else(|e| e.into_inner()) = snapshot(View::Screen);
 }
 
@@ -2056,17 +2070,36 @@ fn helpless(s: &str) -> usize {
 /// button floats up and down, a long text that scrolls by in a narrow line, and the money on
 /// Home, whose numbers are made anew all the time.
 fn still(a: &str, b: &str) -> bool {
+    a == b || a.lines().count() == b.lines().count() && a.lines().zip(b.lines()).all(|(a, b)| same_row(a, b))
+}
+
+fn money(label: &str) -> bool {
+    label.starts_with("coin ") && label.contains(" dia")
+}
+
+fn same_row(a: &str, b: &str) -> bool {
     let near = |a: &str, b: &str| a == b || a.parse::<i32>().ok().zip(b.parse::<i32>().ok()).is_some_and(|(a, b)| (a - b).abs() < 12);
-    let money = |t: &str| t.starts_with("coin ") && t.contains(" dia");
-    let same = |(a, b): (&str, &str)| {
-        let row = |l: &str| l.splitn(4, ' ').map(String::from).collect::<Vec<_>>();
-        match (&row(a)[..], &row(b)[..]) {
-            ([i, _, _, text], [j, _, _, other]) if money(text) && money(other) => i == j,
-            ([i, x, y, text], [j, u, v, other]) => i == j && text == other && near(y, v) && (near(x, u) || text.len() > 30),
-            _ => a == b,
-        }
+    let row = |l: &str| l.splitn(4, ' ').map(String::from).collect::<Vec<_>>();
+    match (&row(a)[..], &row(b)[..]) {
+        ([i, _, _, text], [j, _, _, other]) if money(text) && money(other) => i == j,
+        ([i, x, y, text], [j, u, v, other]) => i == j && text == other && near(y, v) && (near(x, u) || text.len() > 30),
+        _ => a == b,
+    }
+}
+
+/// The first line that changed on a screen. When it has more or fewer lines, the first one with a label that was not there
+/// before, "" when there is none.
+fn moved<'a>(now: &'a str, before: &str) -> &'a str {
+    fn label(row: &str) -> &str {
+        row.splitn(4, ' ').nth(3).unwrap_or(row)
+    }
+    let row = if now.lines().count() == before.lines().count() {
+        now.lines().zip(before.lines()).find(|(a, b)| !same_row(a, b)).map(|rows| rows.0)
+    } else {
+        // Behind a line that is new all have other numbers.
+        now.lines().skip(1).find(|a| !money(label(a)) && !before.lines().any(|b| label(a) == label(b)))
     };
-    a == b || a.lines().count() == b.lines().count() && a.lines().zip(b.lines()).all(same)
+    row.unwrap_or("")
 }
 
 /// Whether the screen has a button that answers a question.
@@ -2123,6 +2156,7 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
     // A look at the screen beside another request leaves it its mark.
     let mark = if react > 0 { std::mem::take(&mut *MARK.lock().unwrap_or_else(|e| e.into_inner())) } else { String::new() };
     let (t0, mut since, mut first, mut last, mut reacted) = (Span::new(), Span::new(), String::new(), String::new(), mark.is_empty());
+    let (mut ready, mut moves) = (Instant::now(), String::new());
     loop {
         stay();
         let t = Instant::now();
@@ -2140,6 +2174,9 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
             // Compared with the first screen of a still time, so that slow movement adds up; the
             // newest one with all its numbers is returned.
             if !still(&s, &first) {
+                if !first.is_empty() {
+                    moves = moved(&s, &first).to_string();
+                }
                 (first, last, since) = (s.clone(), s, Span::new());
             } else if s.len() >= last.len() {
                 last = s;
@@ -2148,11 +2185,19 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
             reacted = true;
         }
         if !idle {
-            since = Span::new();
+            (since, ready) = (Span::new(), Instant::now());
         }
         let (still_for, frames) = rest(settle, &last, &mark);
         let settling = if reacted { !since.over(ms(still_for), frames) } else { !t0.over(ms(react), 6) };
         if !settling || t0.0.elapsed() >= ms(if idle || (react == 0 && !film(&class(scene()))) { max } else { max + 20_000 }) {
+            // Only for the wait that this mark was for: a request can wait once more without one.
+            if !mark.is_empty() {
+                let mut told = WAITED.lock().unwrap_or_else(|e| e.into_inner());
+                told.1 = told.0.map_or(String::new(), |marked| match idle {
+                    true => waited(Some(ready.saturating_duration_since(marked)), ready.elapsed(), &moves, !settling),
+                    false => waited(None, marked.elapsed(), "", false),
+                });
+            }
             // `last` may be older than the busy phase.
             return if idle && !last.is_empty() { last } else { snapshot(View::Screen) };
         }
@@ -2438,6 +2483,7 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         ("board", _) => data::board(cmd[5..].trim()),
         ("goals", _) => data::objectives(cmd[5..].trim()),
         ("own", _) => data::own(cmd[3..].trim()),
+        ("waited", _) => std::mem::take(&mut WAITED.lock().unwrap_or_else(|e| e.into_inner()).1),
         ("held", _) => held(&party(0x310), &data::Db::kept(&host::package_dir())),
         // Tap only while this page takes input: its numbers may still count, but no other page is on its way, on which the tap
         // would press something, and no question has opened, which is the player's.
@@ -2559,7 +2605,7 @@ fn way(line: &str) -> Way {
             ["goals" | "ahead" | "held", ..] => Way::Plan,
             // With a third number `d` waits for the effect of an input.
             ["d", ..] if words.len() > 3 => Way::Act,
-            ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "dir" | "scene" | "stock", ..] => Way::Look,
+            ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "waited" | "dir" | "scene" | "stock", ..] => Way::Look,
             _ => Way::Act,
         }
     };
@@ -2650,6 +2696,7 @@ fn serve_on(l: TcpListener, halves: bool, patience: Duration) {
         while let Ok(job) = act.recv() {
             if let Some(stream) = take(&job.stream) {
                 *ACTS.lock().unwrap_or_else(|e| e.into_inner()) = Some((job.line.clone(), Instant::now()));
+                WAITED.lock().unwrap_or_else(|e| e.into_inner()).1.clear(); // of a request that nobody asked about
                 answer(stream, &job.line, &server, &mut finger);
                 *ACTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
@@ -2828,8 +2875,8 @@ mod tests {
 
     #[test]
     fn a_request_is_known_by_what_it_does() {
-        assert_eq!(["i rain", "chain a / b", "v;d", "d 300 5000", "tour plan", "scene;d 100 2000", "m;t 1 2;d 250 6000 1500", "x 1 2 0", "talk;d 100 2000", "d 250 6000 1500", "v;i rain", "q", "to gacha", "ahead;i quest x", "ahead;chain a / b", "goals x", "taps a", "ahead;taps a", "held"].map(way), [
-            Way::Data, Way::Data, Way::Look, Way::Look, Way::Look, Way::Look, Way::Act, Way::Act, Way::Act, Way::Act, Way::Data, Way::Quit, Way::Act, Way::Plan, Way::Plan, Way::Plan, Way::Data, Way::Plan, Way::Plan]);
+        assert_eq!(["i rain", "chain a / b", "v;d", "d 300 5000", "tour plan", "scene;d 100 2000", "m;t 1 2;d 250 6000 1500", "x 1 2 0", "talk;d 100 2000", "d 250 6000 1500", "v;i rain", "q", "to gacha", "ahead;i quest x", "ahead;chain a / b", "goals x", "taps a", "ahead;taps a", "held", "waited"].map(way), [
+            Way::Data, Way::Data, Way::Look, Way::Look, Way::Look, Way::Look, Way::Act, Way::Act, Way::Act, Way::Act, Way::Data, Way::Quit, Way::Act, Way::Plan, Way::Plan, Way::Plan, Way::Data, Way::Plan, Way::Plan, Way::Look]);
     }
 
     #[test]
@@ -3695,6 +3742,19 @@ mod tests {
     fn a_question_is_known_by_its_buttons() {
         let page = |button: &str| format!("BattleGameOverScene 900 1600\n0 450 300 Continue?\n1 650 900 {button}\n");
         assert_eq!(["Yes", "no", "Next", "No. 970 Player"].map(|b| asks(&page(b))), [true, true, false, false]);
+    }
+
+    #[test]
+    fn the_line_that_changed_last_is_found() {
+        assert_eq!([moved("A 9 9\n0 1 1 x\n1 5 5 y\n", "A 9 9\n0 1 1 x\n1 50 5 y\n"), moved("A 9 9\n", "A 9 9\n0 1 1 x\n"), moved("A 9 9\n0 2 2 coin 7 dia\n1 3 3 z\n2 1 1 x\n", "A 9 9\n0 2 2 coin 5 dia\n1 1 1 x\n")], ["1 5 5 y", "", "1 3 3 z"]);
+    }
+
+    #[test]
+    fn the_time_of_a_wait_is_told() {
+        let ms = Duration::from_millis;
+        assert_eq!(waited(Some(ms(9840)), ms(120), "3 450 300 Imp 9/9", true), "the game was ready again 9.8 s after the input began, the screen stood still 0.1 s later; last changed: 3 450 300 Imp 9/9\n");
+        assert_eq!(waited(Some(ms(500)), ms(6000), "", false), "the game was ready again 0.5 s after the input began, the wait gave up 6.0 s later\n");
+        assert_eq!(waited(None, ms(26000), "", false), "the wait ended 26.0 s after the input began, and the game was not ready then\n");
     }
 
     #[test]

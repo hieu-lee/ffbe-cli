@@ -125,6 +125,14 @@ fn task(program: &str, folder: &str) -> String {
     )
 }
 
+/// Whether a request marks the screen or waits for the effect of an input, about which the agent then has something to tell.
+fn waits(request: &str) -> bool {
+    request.split(';').any(|c| {
+        let words: Vec<&str> = c.split(' ').collect();
+        ["m", "to", "again"].contains(&words[0]) || words[0] == "d" && words.len() > 3
+    })
+}
+
 /// Steps as requests to the agent, each with the ms to wait after it. The CLI does the waiting, so that
 /// the agent stays free when a long wait is broken off.
 fn requests(steps: Vec<Step>) -> Vec<(String, u64)> {
@@ -152,8 +160,12 @@ impl Host for Pc {
     fn agent(&self, cmd: &str) -> String {
         let start = std::time::Instant::now();
         let o = run(Command::new(self.program()).args(["ask", &limit(cmd).to_string()]).current_dir(&self.dir), cmd);
-        if std::env::var_os("FFBE_TRACE").is_some() {
+        if std::env::var_os("FFBE_TRACE").is_some() && cmd != "waited" {
             eprintln!("{:5} ms {}", start.elapsed().as_millis(), cmd.chars().take(100).collect::<String>());
+            // What the game took of it, and what the wait added.
+            if waits(cmd) {
+                eprint!("{}", self.agent("waited").lines().map(|l| format!("         {l}\n")).collect::<String>());
+            }
         }
         o.map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).into_owned())
     }
@@ -228,6 +240,12 @@ mod tests {
         let agent = |c: &str| Step::Agent(c.into());
         let r = requests(vec![agent("m"), Step::Key(4), Step::Wait(700.0), Step::Wait(50.0), agent("t 1 2"), agent("d")]);
         assert_eq!(r, [("m;k 4".into(), 700), (String::new(), 50), ("t 1 2;d".into(), 0)]);
+    }
+
+    #[test]
+    fn only_an_input_is_asked_about() {
+        assert!(["m;t 1 2;d 250 6000 1500", "t 1 2;d 250 6000 1500", "to gacha", "again 1 2 3;d 60 1500"].into_iter().all(waits));
+        assert!(!["v;d", "d 300 5000", "hits", "a", "waited", "i moogle"].into_iter().any(waits));
     }
 
     #[test]
