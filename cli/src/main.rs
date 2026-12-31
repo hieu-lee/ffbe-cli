@@ -83,7 +83,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               '3=Cura>1' 4=def '5=finish Rockbreaker'. PLACE = 1-6 as the units stand on the screen, also ALLY;
               SKILL = the start of its row in the menu, lb, esper, atk, def, or item NAME; quote what has a
               space or >; not a skill with several picks (Dualcast): set those by hand. Sets and checks
-              every command before the first unit acts; who is not named does not act. FRAME = when the
+              every command before the first unit acts; skills of the last time come back with one tap on reload,
+              so the same turn in the next wave is quick; who is not named does not act. FRAME = when the
               unit is tapped, as for x: for all who do not defend, or for none.
               Then the attacks chain: what deals no damage comes first, the attack with the fewest hits
               (or the one with finish) lands on the top. Prints the taps, the `hits`, and the screen: that
@@ -268,6 +269,7 @@ fn limit(cmd: &str) -> u32 {
             ("to", _) => Some(120000.0), // many screens
             ("num" | "pan", _) => Some(60000.0), // a pan drags across up to 40 screens
             ("m", _) => Some(20000.0), // a film may have to end first
+            ("again", 4) => v[3].parse::<f32>().ok().map(|n| 3000.0 * n), // a ring turns so often
             ("mv", n) => Some(30000.0 * (n - 1) as f32),
             _ => None,
         }
@@ -496,6 +498,20 @@ const LIBRA: &str = "BattleLibra";
 
 /// How the screen with the ring of stones begins.
 const STONES: &str = "BeastMixScene ";
+/// Which stone comes after which, as it was seen: "Red Megacite\tRed Magicite".
+const NEXT: &str = "stones";
+
+/// The arrow that brings a stone from here to there on the shorter way, and how often to tap it.
+fn arrows(next: &str, from: &str, to: &str) -> Option<(usize, u32)> {
+    let far = |after: &dyn Fn(&str) -> Option<String>| {
+        let mut at = from.to_string();
+        (1..100).find(|_| after(&at).is_some_and(|n| { at = n; at.eq_ignore_ascii_case(to) }))
+    };
+    let pairs: Vec<(&str, &str)> = next.lines().filter_map(|l| l.split_once('\t')).collect();
+    let on = far(&|s| pairs.iter().find(|p| p.0 == s).map(|p| p.1.into()));
+    let back = far(&|s| pairs.iter().find(|p| p.1 == s).map(|p| p.0.into()));
+    [on.map(|n| (0, n)), back.map(|n| (1, n))].into_iter().flatten().min_by_key(|way| way.1)
+}
 
 fn ring(screen: &str) -> Option<Ring> {
     let items = parse_screen(screen);
@@ -860,7 +876,10 @@ impl Session {
         if !self.screen.starts_with(STONES) || !is_stone(t) {
             return None;
         }
-        let mut seen = None;
+        let (mut seen, mut last) = (None, None::<(String, usize)>);
+        let mut next = std::fs::read_to_string(cached(NEXT)).unwrap_or_default();
+        let mut way = ring(&self.screen).and_then(|r| arrows(&next, &r.name, t));
+        let mut jumped = false;
         for _ in 0..80 {
             let Some(r) = ring(&self.screen) else {
                 // Without arrows it is turning.
@@ -868,13 +887,32 @@ impl Session {
                 self.accept(out);
                 continue;
             };
-            let (x, y) = match turn(&r, t, &mut seen) {
-                Turn::There => return Some(r.middle),
-                Turn::Around => break,
-                Turn::Arrow(i) => r.arrows[i],
+            if let Some((from, arrow)) = last.take().filter(|l| l.0 != r.name) {
+                let (one, other) = if arrow == 0 { (from, r.name.clone()) } else { (r.name.clone(), from) };
+                next = next.lines().filter(|l| !l.starts_with(&format!("{one}\t"))).map(|l| format!("{l}\n")).collect::<String>() + &format!("{one}\t{other}\n");
+                let _ = std::fs::write(cached(NEXT), &next);
+            }
+            // The whole known way at once; where that does not lead there, stone by stone.
+            let (arrow, times) = match (turn(&r, t, &mut seen), way.take()) {
+                (Turn::There, _) => return Some(r.middle),
+                (Turn::Around, _) => break,
+                (_, Some(way)) => {
+                    jumped = true;
+                    way
+                }
+                (Turn::Arrow(i), None) => {
+                    if std::mem::take(&mut jumped) {
+                        next.clear();
+                        seen = None; // the full turn begins here
+                    }
+                    last = Some((r.name.clone(), i));
+                    (i, 1)
+                }
             };
-            self.push(Step::Agent(format!("t {x} {y}")));
-            self.flush();
+            let (x, y) = r.arrows[arrow];
+            let out = self.dev.agent(&format!("again {x} {y} {times};d 60 1500"));
+            (self.ran, self.live) = (true, false);
+            self.accept(out);
         }
         None
     }
@@ -1399,6 +1437,33 @@ mod tests {
     }
 
     #[test]
+    fn a_ring_of_stones_that_is_known_is_turned_at_once() {
+        const NAMES: [&str; 6] = ["Red Megacite", "Blue Megacite", "Green Megacite", "Red Magicite", "Blue Magicite", "Green Magicite"];
+        // How many requests turn the ring from its first stone to this one.
+        let turns = |to: &str| {
+            let page = |at: usize| format!("{STONES}900 1600\n0 32 1410 arrow_large_l\n1 143 1410 {} X1\n2 450 1477 {} X1\n3 756 1410 {} X1\n4 867 1410 arrow_large_r\n", NAMES[(at + 5) % 6], NAMES[at % 6], NAMES[(at + 1) % 6]);
+            let at = std::cell::Cell::new(0);
+            let (mut s, asked) = fake::game(&page(0), move |cmd| {
+                let words: Vec<&str> = cmd.split(&[' ', ';']).collect();
+                let n: usize = words[3].parse().unwrap();
+                at.set(at.get() + if words[1] == "32" { n } else { 5 * n });
+                page(at.get())
+            });
+            assert_eq!(s.turn_to(to), Some((450.0, 1410.0)));
+            assert!(ring(&s.screen).unwrap().name == to);
+            let asked = asked.borrow().len();
+            asked
+        };
+        let _ = std::fs::remove_file(cached(NEXT));
+        assert_eq!(["Blue Magicite", "Blue Magicite", "Green Magicite", "Red Magicite"].map(turns), [4, 1, 1, 1]);
+        std::fs::write(cached(NEXT), "Red Megacite\tRed Magicite\n").unwrap();
+        assert_eq!(turns("Red Magicite"), 3, "a wrong note is dropped");
+        assert_eq!(["Red Magicite", "Red Magicite"].map(turns), [3, 1]);
+        std::fs::write(cached(NEXT), "Red Magicite\tRed Megacite\n").unwrap();
+        assert_eq!(turns("Red Magicite"), 5, "it comes by its first stone again");
+    }
+
+    #[test]
     fn a_town_opens_with_a_scene() {
         let map = |label: &str| format!("MapScene 900 1600\n0 450 800 npc 9,9\n1 90 90 {label}\n");
         assert_eq!(["townmenu", "skip", "»Who goes there?", "minimap"].map(|l| opening(&map(l))), [false, true, true, true]);
@@ -1423,6 +1488,9 @@ mod tests {
         let s = "BeastMixScene 900 1600\n0 90 270 return\n1 32 1410 arrow_large_l\n2 143 1410 Orange Esper Ore X0\n3 258 1410 Violet Esper Ore X0\n4 450 1477 White Magicite X3 EXP x1.5\n5 756 1410 Red Magicite X0 EXP x1.5\n6 867 1410 arrow_large_r\n";
         let left = vec!["Orange Esper Ore".to_string(), "Violet Esper Ore".to_string()];
         assert_eq!(ring(s), Some(Ring { middle: (450.0, 1410.0), name: "White Magicite".into(), left, arrows: [(32.0, 1410.0), (867.0, 1410.0)] }));
+        let next = "A\tB\nB\tC\nC\tD\nD\tE\nE\tA\n";
+        assert_eq!([("A", "c"), ("A", "D"), ("B", "A"), ("A", "X"), ("X", "A")].map(|(from, to)| arrows(next, from, to)), [Some((0, 2)), Some((1, 2)), Some((1, 1)), None, None]);
+        assert_eq!(arrows("A\tB\nB\tC\n", "C", "A"), Some((1, 2)), "a part of the ring is enough");
         assert_eq!(ring(&s.replace("BeastMixScene", "BeastMixScrlScene")), None, "the page of the number has arrows of its own");
         assert_eq!(stone("Violet Esper Ore X0 CP x1.5"), "Violet Esper Ore");
         assert_eq!(ring(&s.replace("6 867 1410 arrow_large_r\n", "")), None);
@@ -1733,8 +1801,8 @@ mod tests {
 
     #[test]
     fn agent_timeouts_cover_long_steps() {
-        let limits = ["t 1 2", "t 1 2 5000;s 1 2 3 4 2000", "mv u3 r5", "x 1 2 400 3 4 0", "num 300", "m;pan 450 9000;d 200 3000 400", "g 3 4", "opt stone ..."].map(limit);
-        assert_eq!(limits, [40, 47, 100, 80, 100, 120, 340, 130]);
+        let limits = ["t 1 2", "t 1 2 5000;s 1 2 3 4 2000", "mv u3 r5", "x 1 2 400 3 4 0", "num 300", "m;pan 450 9000;d 200 3000 400", "g 3 4", "opt stone ...", "again 1 2 20"].map(limit);
+        assert_eq!(limits, [40, 47, 100, 80, 100, 120, 340, 130, 100]);
     }
 
     #[test]

@@ -88,7 +88,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               '3=Cura>1' 4=def '5=finish Rockbreaker'. PLACE = 1-6 as the units stand on the screen, also ALLY;
               SKILL = the start of its row in the menu, lb, esper, atk, def, or item NAME; quote what has a
               space or >; not a skill with several picks (Dualcast): set those by hand. Sets and checks
-              every command before the first unit acts; who is not named does not act. FRAME = when the
+              every command before the first unit acts; skills of the last time come back with one tap on reload,
+              so the same turn in the next wave is quick; who is not named does not act. FRAME = when the
               unit is tapped, as for x: for all who do not defend, or for none.
               Then the attacks chain: what deals no damage comes first, the attack with the fewest hits
               (or the one with finish) lands on the top. Prints the taps, the `hits`, and the screen: that
@@ -307,7 +308,8 @@ for those run `chain`, and give its frames to every unit as `@FRAME`.
 then the lines of `hits` and the screen, that of the next turn when all who can act were named. `-` is no attack, `?` is
 something of which the tables do not tell enough, like a companion who was chosen by hand or a skill for every third turn:
 it acts at once, outside the chain. When a
-command cannot be set, nobody acts.
+command cannot be set, nobody acts. When `reload` gives somebody the skill that is meant, `turn` and `play` tap it first and set only
+what is still another one by the menus; the game tells by number what each unit holds, so nothing is taken for granted.
 
 `ffbe sim hp=66000 def=25 spr=25 / Edgar 212 lb / Shantotto 136 lb / Edgar 126 lb / finish Kefka 168 L80 lb` tells before a turn what it takes:
 

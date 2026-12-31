@@ -1117,6 +1117,28 @@ fn foes() -> Vec<Foe> {
     party(0x318).into_iter().filter_map(foe).collect()
 }
 
+/// What each unit of the party holds, and what the button "reload" may give it, by either note of the game about its last
+/// command: "1996 0  | 3 Auto Crossbow | 3 Auto Crossbow", after its HP (its maximum is known only without gear). The number tells the kind: 0 attack, 1 guard, 2 magic,
+/// 3 ability, 4 item, 5 esper, 6 limit burst. (BattleUnit::getReserveCmdID and getReserveSkillID, PlayerUnit::
+/// getOriginalLastCmdId and getOriginalLastSkillId, getLastCmdId and getLastSkillId)
+fn held(units: &[u64], db: &data::Db) -> String {
+    let command = |unit: u64, [kind, id]: [u64; 2]| {
+        let (kind, id) = (rd::<i32>(unit + kind)?, rd::<i32>(unit + id)?.to_string());
+        Some(format!("{kind} {}", match kind { 2 => db.name("magic", &id), 3 => db.name("abi", &id), _ => String::new() }))
+    };
+    let one = |unit: &u64| {
+        let mut all: Vec<String> = [[0xe38, 0xe3c], [0x6bc, 0xa18], [0x128c, 0x1290]].map(|at| command(*unit, at)).into_iter().collect::<Option<_>>()?;
+        // Dualcast and the like: the command has the number of one of its skills. (BattleUnit::setSkillTerm, BattleSkillTerm::
+        // getBranchSkillType and getBranchSkillId, getParentMagicId, getParentSpecialId, getMultiSkillTerm)
+        let term = p(unit + 0xfd0);
+        if rd::<[u32; 4]>(term + 0x30).is_some_and(|ids| ids != [0; 4]) || p(term + 0x48) != 0 {
+            all[0] = "3 ".into();
+        }
+        Some(format!("{} {}\n", cipher(unit + 0x6c0), all.join(" | ")))
+    };
+    units.iter().filter_map(one).collect()
+}
+
 /// The part of a foe's rect that no other foe's rect covers: where they overlap, a tap may take the
 /// other one. A foe that is covered all over keeps its rect.
 fn uncovered(foe: usize, rects: &[[f32; 4]]) -> [f32; 4] {
@@ -2039,6 +2061,15 @@ fn still(a: &str, b: &str) -> bool {
     a == b || a.lines().count() == b.lines().count() && a.lines().zip(b.lines()).all(same)
 }
 
+/// Whether an item is there on the screen, or a few pixels beside it, as a button can float.
+fn shows(screen: &str, (x, y): (f32, f32)) -> bool {
+    let near = |v: Option<&str>, to: f32| v.and_then(|v| v.parse::<f32>().ok()).is_some_and(|v| (v - to).abs() < 12.0);
+    screen.lines().skip(1).any(|l| {
+        let mut row = l.split(' ').skip(1);
+        near(row.next(), x) && near(row.next(), y)
+    })
+}
+
 /// Whether a summon plays, which goes on only when it is tapped.
 fn plays() -> bool {
     let scene = class(scene());
@@ -2394,6 +2425,22 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         ("board", _) => data::board(cmd[5..].trim()),
         ("goals", _) => data::objectives(cmd[5..].trim()),
         ("own", _) => data::own(cmd[3..].trim()),
+        ("held", _) => held(&party(0x310), &data::Db::kept(&host::package_dir())),
+        // Tap an arrow so often, each time when the row behind it stands still and the arrow shows again.
+        ("again", [x, y, n]) => {
+            for _ in 0..(*n as u32).min(100) {
+                mark();
+                let r = gesture(finger, (*x, *y), (*x, *y), 60);
+                if r.starts_with('!') {
+                    return r;
+                }
+                // Another page may lie over it: then what is there is not tapped.
+                if !(0..10).any(|look| shows(&stable(60, 1500, if look == 0 { 400 } else { 0 }), (*x, *y))) {
+                    break;
+                }
+            }
+            String::new()
+        }
         ("hits", _) => HITS.lock().unwrap_or_else(|e| e.into_inner()).text(),
         ("chain", _) => {
             chain::command(cmd[5..].trim(), battle_speed())
@@ -2467,7 +2514,8 @@ fn port_of(folder: &str) -> u16 {
 enum Way {
     /// From the tables only: by a few threads of low priority, so that many of them do not slow the game down.
     Data,
-    /// From the tables too, but `play` waits for it in a fight: not behind the others.
+    /// From the tables too, but `play` waits for it in a fight: not behind the others. `held` also reads the units of the
+    /// game; it is here for the names, which this thread keeps (`Db::kept`).
     Plan,
     /// By a look at the game: at once, beside anything else.
     Look,
@@ -2483,7 +2531,7 @@ fn way(line: &str) -> Way {
         match words[..] {
             ["q"] => Way::Quit,
             ["i" | "own" | "st" | "opt" | "chain" | "taps" | "sim" | "board" | "grow", ..] => Way::Data,
-            ["goals" | "ahead", ..] => Way::Plan,
+            ["goals" | "ahead" | "held", ..] => Way::Plan,
             // With a third number `d` waits for the effect of an input.
             ["d", ..] if words.len() > 3 => Way::Act,
             ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "dir" | "scene" | "stock", ..] => Way::Look,
@@ -2639,7 +2687,7 @@ fn answer(s: std::net::TcpStream, line: &str, server: &std::sync::Arc<Server>, f
         let failed = r.starts_with('!');
         out += &r;
         if failed {
-            if cmd.split(' ').next().is_some_and(|c| ["t", "s", "x", "k", "mv", "g", "to", "num", "tour", "visit", "talk"].contains(&c)) {
+            if cmd.split(' ').next().is_some_and(|c| ["t", "s", "x", "k", "again", "mv", "g", "to", "num", "tour", "visit", "talk"].contains(&c)) {
                 out += &with_info(snapshot(View::Screen));
             }
             break;
@@ -2755,8 +2803,8 @@ mod tests {
 
     #[test]
     fn a_request_is_known_by_what_it_does() {
-        assert_eq!(["i rain", "chain a / b", "v;d", "d 300 5000", "tour plan", "scene;d 100 2000", "m;t 1 2;d 250 6000 1500", "x 1 2 0", "talk;d 100 2000", "d 250 6000 1500", "v;i rain", "q", "to gacha", "ahead;i quest x", "ahead;chain a / b", "goals x", "taps a", "ahead;taps a"].map(way), [
-            Way::Data, Way::Data, Way::Look, Way::Look, Way::Look, Way::Look, Way::Act, Way::Act, Way::Act, Way::Act, Way::Data, Way::Quit, Way::Act, Way::Plan, Way::Plan, Way::Plan, Way::Data, Way::Plan]);
+        assert_eq!(["i rain", "chain a / b", "v;d", "d 300 5000", "tour plan", "scene;d 100 2000", "m;t 1 2;d 250 6000 1500", "x 1 2 0", "talk;d 100 2000", "d 250 6000 1500", "v;i rain", "q", "to gacha", "ahead;i quest x", "ahead;chain a / b", "goals x", "taps a", "ahead;taps a", "held"].map(way), [
+            Way::Data, Way::Data, Way::Look, Way::Look, Way::Look, Way::Look, Way::Act, Way::Act, Way::Act, Way::Act, Way::Data, Way::Quit, Way::Act, Way::Plan, Way::Plan, Way::Plan, Way::Data, Way::Plan, Way::Plan]);
     }
 
     #[test]
@@ -3592,6 +3640,36 @@ mod tests {
             false,
         );
         assert_eq!(out, "S 900 1600\n0 100 50 ~memory\n1 100 350 ON +selected\n");
+    }
+
+    #[test]
+    fn the_commands_of_the_units_are_told_with_their_names() {
+        let g = data::tests::game("held");
+        g.write("data/static/text_decoded/F_TEXT_ABILITY_NAME.ndjson", "{\"key\":\"MST_ABILITY_NAME_13\",\"v\":[\"Chainsaw\"]}\n");
+        g.write("data/static/text_decoded/F_TEXT_MAGIC_NAME.ndjson", "{\"key\":\"MST_MAGIC_NAME_13\",\"v\":[\"Fire\"]}\n");
+        let mut unit = vec![0u32; 0x1300 / 4];
+        // HP: key, x, y with (y - x) ^ key.
+        unit[0x6c0 / 4 + 4] = 50;
+        for (at, value) in [(0xe38, 3), (0xe3c, 13), (0x6bc, 2), (0xa18, 13), (0x128c, 6), (0x1290, 13)] {
+            unit[at / 4] = value;
+        }
+        let told = |unit: &[u32]| held(&[unit.as_ptr() as u64], &data::Db::new(g.to_string()));
+        assert_eq!(told(&unit), "50 3 Chainsaw | 2 Fire | 6 \n");
+        let mut term = [0u32; 0x50 / 4];
+        let at = term.as_ptr() as u64;
+        (unit[0xfd0 / 4], unit[0xfd0 / 4 + 1]) = (at as u32, (at >> 32) as u32);
+        assert_eq!(told(&unit), "50 3 Chainsaw | 2 Fire | 6 \n");
+        std::hint::black_box(&mut term)[0x38 / 4] = 40;
+        assert_eq!(told(&unit), "50 3  | 2 Fire | 6 \n", "one of several skills");
+        let term = std::hint::black_box(&mut term);
+        (term[0x38 / 4], term[0x48 / 4]) = (0, 40);
+        assert_eq!(told(&unit), "50 3  | 2 Fire | 6 \n", "several skills");
+    }
+
+    #[test]
+    fn an_arrow_shows_where_it_was() {
+        let s = "BeastMixScene 900 1600\n0 32 1410 arrow_large_l\n1 450 1477 Red Megacite X1\n";
+        assert_eq!([(32.0, 1410.0), (38.0, 1405.0), (867.0, 1410.0), (900.0, 1600.0)].map(|at| shows(s, at)), [true, true, false, false]);
     }
 
     #[test]

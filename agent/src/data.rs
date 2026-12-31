@@ -534,7 +534,7 @@ impl Db {
     }
 
     /// The tables of this folder with the indexes that lookups of this thread have made, until they change.
-    fn kept(root: &str) -> std::rc::Rc<Db> {
+    pub fn kept(root: &str) -> std::rc::Rc<Db> {
         thread_local!(static KEPT: RefCell<Option<(u64, std::rc::Rc<Db>)>> = const { RefCell::new(None) });
         let now = CHANGES.load(std::sync::atomic::Ordering::Relaxed);
         KEPT.with_borrow_mut(|kept| match kept {

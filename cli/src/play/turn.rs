@@ -126,10 +126,21 @@ fn meant(name: &str, menu: &[Skill]) -> Result<Skill, String> {
     }
 }
 
+/// The skill of a part without a target, when the menu of its unit is known.
+fn known(q: &Quest, p: &Part, team: &[Fighter]) -> Option<Skill> {
+    let What::Skill(name) = &p.what else { return None };
+    meant(name, q.menus.get(&team[p.place - 1].name)?).ok().filter(|_| p.ally.is_none())
+}
+
 /// Whether the battle is over: its results are open, or something else that is no page of a battle. A menu is one, and what
 /// Libra tells. The page of the results can say "Battle" too.
 pub(super) fn over(screen: &str) -> bool {
     !screen.split(' ').next().is_some_and(|scene| scene.contains("Battle")) || results(screen)
+}
+
+/// Whether the command that a unit holds begins so.
+fn does(screen: &str, f: &Fighter, what: &str) -> bool {
+    command(&parse_screen(screen), f.at).is_some_and(|c| c.starts_with(what))
 }
 
 /// The command that a unit holds: "attack", "defense", "ability" ..
@@ -158,8 +169,24 @@ impl Session {
         let foe = foes.iter().find(|e| e.target).map(|e| e.at);
         // An attack without a target goes to the only one.
         let enemy = foes.into_iter().find(|e| alone || e.target);
+        let known: Vec<(usize, Skill)> = parts.iter().filter_map(|p| Some((p.place - 1, known(q, p, &team)?))).collect();
+        let held = self.reload(q, &team, &known, &parts.iter().map(|p| p.place - 1).collect::<Vec<_>>());
+        // Who needs no menu gets the command at once with the others; `order` looks whether all have it.
+        for p in &parts {
+            let f = &team[p.place - 1];
+            match p.what {
+                What::Attack if !does(&self.screen, f, "attack") => self.attack(f.at),
+                What::Guard if !does(&self.screen, f, "def") => self.guard(f),
+                _ => {}
+            }
+        }
+        self.flush();
         let mut skills = Vec::new();
         for p in &parts {
+            if let Some((_, skill)) = known.iter().find(|(i, _)| *i == p.place - 1 && held.contains(i)) {
+                skills.push(Some(skill.clone()));
+                continue;
+            }
             match self.order(q, p, &team, foe) {
                 Ok(skill) => skills.push(skill),
                 Err(why) => {
@@ -209,22 +236,16 @@ impl Session {
         }
     }
 
-    /// Give a unit its command, and see that it has it; gives the skill that was chosen.
+    /// Give a unit its command, an attack and a guard excepted, and see that it has it; gives the skill that was chosen.
     fn order(&mut self, q: &mut Quest, p: &Part, team: &[Fighter], foe: Option<(f32, f32)>) -> Result<Option<Skill>, String> {
         let f = &team[p.place - 1];
-        let at @ (x, y) = f.at;
-        let holds = |s: &Session| command(&parse_screen(&s.screen), at).unwrap_or("none").to_string();
+        let at = f.at;
+        let now = |s: &Session| command(&parse_screen(&s.screen), at).unwrap_or("none").to_string();
         let (skill, text) = match &p.what {
             What::Attack | What::Guard => {
                 let want = if p.what == What::Attack { "attack" } else { "def" };
-                match &p.what {
-                    _ if holds(self).starts_with(want) => {}
-                    What::Attack => self.push(Step::Agent(format!("s {x} {y} {x} {} 200", y - 150.0))),
-                    _ => self.guard(f),
-                }
-                self.flush();
-                let now = holds(self);
-                return if now.starts_with(want) { Ok(None) } else { Err(format!("it holds the command '{now}'")) };
+                let held = now(self);
+                return if held.starts_with(want) { Ok(None) } else { Err(format!("it holds the command '{held}'")) };
             }
             What::Skill(name) => {
                 let skill = self.choose_named(q, f, name)?;
@@ -256,9 +277,9 @@ impl Session {
             (false, Some(_)) => return Err("it asks for no target".into()),
             (false, None) => {}
         }
-        match holds(self).as_str() {
+        match now(self).as_str() {
             "none" | "attack" => Err("it did not take the command".into()),
-            now if now.starts_with("def") => Err("it did not take the command".into()),
+            held if held.starts_with("def") => Err("it did not take the command".into()),
             _ => Ok(skill),
         }
     }
@@ -449,7 +470,7 @@ mod tests {
         let (mut s, asked) = game(slow);
         s.do_turn(&mut known(), words).unwrap();
         let asked = asked.borrow();
-        asked.iter().filter(|a| *a != "a").map(|a| if a.starts_with("ahead") { a.clone() } else { a.split(';').find(|c| *c != "m").unwrap().into() }).collect()
+        asked.iter().filter(|a| !["a", "held"].contains(&a.as_str())).map(|a| if a.starts_with("ahead") { a.clone() } else { a.split(';').find(|c| *c != "m").unwrap().into() }).collect()
     }
 
     #[test]
@@ -560,7 +581,7 @@ mod tests {
     fn every_command_is_set_before_the_units_act_together() {
         let all = asked(&["1=finish fire breath", "2=atk", "3=Cura>1"], 2);
         assert_eq!(all, [
-            "s 100 1200 350 1200 200", "t 450 500", "s 200 1200 200 1050 200", "s 300 1200 550 1200 200", "t 450 700", "t 100 1200",
+            "s 200 1200 200 1050 200", "s 100 1200 350 1200 200", "t 450 500", "s 300 1200 550 1200 200", "t 450 700", "t 100 1200",
             "ahead;taps finish row fire breath fire damage to all enemies mp 9 / unit Edgar / row cura restore hp for one ally mp 7 white 3",
             "x 100 1200 5 200 1200 5 300 1200 5", "hits", "d 300 5000", "d 300 5000",
         ]);
@@ -594,7 +615,7 @@ mod tests {
 
     #[test]
     fn frames_that_were_said_count_and_who_is_not_named_does_not_act() {
-        assert_eq!(asked(&["2=LB@22", "1=def"], 0), ["s 200 1200 450 1200 200", "t 450 600", "s 100 1200 100 1350 200", "x 200 1200 22 100 1200 0", "hits"], "the turn is not over");
+        assert_eq!(asked(&["2=LB@22", "1=def"], 0), ["s 100 1200 100 1350 200", "s 200 1200 450 1200 200", "t 450 600", "x 200 1200 22 100 1200 0", "hits"], "the turn is not over");
         assert_eq!(asked(&["3=Item Potion@7>2"], 0), ["s 300 1200 50 1200 200", "t 450 450", "t 200 1200", "x 300 1200 7", "hits"]);
     }
 

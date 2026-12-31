@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 mod auto;
+mod held;
 mod orbs;
 mod salvo;
 pub mod turn;
@@ -1619,8 +1620,10 @@ impl Session {
             self.fill(q, &mut team);
         } else {
             let plan = if tough { tactic(&team, &q.menus, &foes, turn, &tactics) } else { light(&team, &q.menus, &tactics, many) };
-            for (i, skill) in chosen(&team, &q.menus, plan) {
-                if self.calm() {
+            let skills = chosen(&team, &q.menus, plan);
+            let held = self.reload(q, &team, &skills, &[]);
+            for (i, skill) in skills {
+                if self.calm() && !held.contains(&i) {
                     self.prepare(q, &team[i], &skill);
                 }
             }
@@ -1687,7 +1690,8 @@ impl Session {
     /// one ends the wave. Gives who did. `foe`: at whom, when nobody else
     /// strikes in this turn: then it tells what they take.
     fn together(&mut self, q: &mut Quest, team: &[Fighter], skills: Vec<(usize, Skill)>, foe: Option<&Enemy>) -> Vec<usize> {
-        let ready: Vec<(usize, Skill)> = skills.into_iter().filter(|(i, skill)| self.prepare(q, &team[*i], skill)).collect();
+        let held = self.reload(q, team, &skills, &[]);
+        let ready: Vec<(usize, Skill)> = skills.into_iter().filter(|(i, skill)| held.contains(i) || self.prepare(q, &team[*i], skill)).collect();
         if !ready.is_empty() {
             let acts: Vec<(usize, Option<&Skill>)> = ready.iter().map(|(i, skill)| (*i, Some(skill))).collect();
             if !self.fire(q, team, &acts, &[], foe, false) {
@@ -1818,8 +1822,9 @@ impl Session {
 
     /// These units get their commands, some of them a skill; the others guard. Gives the skills that could be chosen.
     fn strike_with(&mut self, q: &mut Quest, team: &[Fighter], strikers: &[usize], mut skills: Vec<(usize, Skill)>) -> Vec<(usize, Skill)> {
+        let held = self.reload(q, team, &skills, &[]);
         (0..team.len()).filter(|i| team[*i].ready && !strikers.contains(i)).for_each(|i| self.guard(&team[i]));
-        skills.retain(|(i, skill)| self.prepare(q, &team[*i], skill));
+        skills.retain(|(i, skill)| held.contains(i) || self.prepare(q, &team[*i], skill));
         self.flush();
         skills
     }

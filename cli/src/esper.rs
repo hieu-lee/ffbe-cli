@@ -463,6 +463,7 @@ mod tests {
                 let words: Vec<&str> = step.split(' ').collect();
                 match words[..] {
                     ["t", x, y] => self.tap((x.parse().unwrap(), y.parse().unwrap())),
+                    ["again", x, y, n] => (0..n.parse().unwrap()).for_each(|_| self.tap((x.parse().unwrap(), y.parse().unwrap()))),
                     ["num", n] => self.number = n.parse().unwrap(),
                     ["to", "unit"] => self.page = "UnitTop",
                     // The whole board, also what lies outside of the screen, and to drag it there.
