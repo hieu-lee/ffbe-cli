@@ -1512,6 +1512,24 @@ fn attack_in<T>(root: &str, q: &str, decode: impl Fn(&str) -> Option<T>) -> Opti
     found.iter().find_map(|m| Some((format!("{} {} {}", m.id, m.kind.tag, m.name), decode(&db.mst(m.kind.mst.0, m.kind.mst.1).get(&m.id))?)))
 }
 
+/// `board STARS CP (0,1)(1,1).. / ESPER [/ GOAL]`: the ways over the board of an esper of which the game has shown so much, as
+/// the save of FFBE ReVision is not here. See `esper::ways_from`.
+pub fn board(q: &str) -> String {
+    board_in(&root(), q)
+}
+
+pub fn board_in(root: &str, q: &str) -> String {
+    let mut parts = q.splitn(3, " / ");
+    let (Some(own), Some(name), goal) = (parts.next(), parts.next(), parts.next().unwrap_or_default()) else { return "!board STARS CP TAKEN / ESPER [/ GOAL]\n".into() };
+    let mut own = own.split_whitespace();
+    let mut number = || own.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let (rank, cp) = (number(), number());
+    let taken: HashSet<String> = own.next().unwrap_or("").split(['(', ')']).filter(|t| !t.is_empty()).map(String::from).collect();
+    let db = Db::kept(root);
+    let Some(best) = search(&db, name, kind("esper"), &|_| false, fit).into_iter().min_by_key(|m| m.rank) else { return format!("!no esper '{name}'\n") };
+    esper::ways_from(&db, &best.id, &goal.to_lowercase(), Some(esper::Own { rank, cp, taken: &|at, _| taken.contains(at) })).into_iter().map(|l| l + "\n").collect()
+}
+
 /// Where the tables are; a test has its own.
 fn root() -> String {
     #[cfg(test)]
@@ -2460,6 +2478,7 @@ pub mod tests {
                 "own" => own_in(&root, rest),
                 "opt" => crate::stats::opt::optimize(&root, rest),
                 "st" => crate::stats::stats_in(&root, rest),
+                "board" => board_in(&root, rest),
                 _ => info_in(&root, rest),
             };
             println!("$ {q}   [{:?}, {} bytes]\n{o}", t.elapsed(), o.len());

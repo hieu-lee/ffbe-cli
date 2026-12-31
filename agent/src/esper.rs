@@ -76,12 +76,21 @@ fn ways<'a>(nodes: &'a [Node], taken: &HashSet<&'a str>) -> HashMap<&'a str, (i6
     }
 }
 
-/// What is taken on the board of an esper, and the way to all nodes with `goal` in their text,
-/// always to the cheapest one that is left.
+/// An esper of the player: its stars, its CP, and whether a node is taken, by its place and its bit in the save.
+pub struct Own<'a> { pub rank: i64, pub cp: i64, pub taken: &'a dyn Fn(&str, i32) -> bool }
+
+/// `ways_from` for the esper in the save.
 pub fn board(db: &Db, id: &str, goal: &str) -> Vec<String> {
     let save = std::fs::read_to_string(format!("{}/state/campaign.json", db.root)).unwrap_or_default();
     let own = members(part(&save, "beasts")).into_iter().find(|b| field(b, "esper_id").as_deref() == Some(id));
-    let rank = own.map_or(1, |b| number(b, "rarity"));
+    let taken = |_: &str, bit| own.is_some_and(|b| board_bit(board_mask(b), bit));
+    ways_from(db, id, goal, own.map(|b| Own { rank: number(b, "rarity"), cp: number(b, "cp"), taken: &taken }))
+}
+
+/// What is taken on the board of an esper, and the way to all nodes with `goal` in their text, always to the cheapest one that is
+/// left. "=fire": only nodes of this whole name, or at this place, as "=(0,1)".
+pub fn ways_from(db: &Db, id: &str, goal: &str, own: Option<Own>) -> Vec<String> {
+    let rank = own.as_ref().map_or(1, |o| o.rank);
     let mut taken: HashSet<&str> = HashSet::new();
     let rows = db.mst("BEAST_BOARD_PIECE", "Iwfx42Wo").all(id);
     let nodes: Vec<Node> = rows.iter().map(|l| (l, named(db, l))).map(|(l, (name, effect))| Node {
@@ -95,11 +104,14 @@ pub fn board(db: &Db, id: &str, goal: &str) -> Vec<String> {
     }).collect();
     for (n, l) in nodes.iter().zip(&rows) {
         // The esper itself in the middle is free.
-        if n.at == "0,0" || own.is_some_and(|b| board_bit(board_mask(b), number(l, "xFsTMd83") as i32)) {
+        if n.at == "0,0" || own.as_ref().is_some_and(|o| (o.taken)(&n.at, number(l, "xFsTMd83") as i32)) {
             taken.insert(&n.id);
         }
     }
-    let wanted = |n: &Node| n.name.to_lowercase().contains(goal) || n.effect.to_lowercase().contains(goal);
+    let wanted = |n: &Node| match goal.strip_prefix('=') {
+        Some(whole) => n.name.to_lowercase() == whole || format!("({})", n.at) == whole,
+        None => n.name.to_lowercase().contains(goal) || n.effect.to_lowercase().contains(goal),
+    };
     let list = |l: &[&Node]| l.iter().map(|n| {
         let star = if n.rank > rank { format!(" from {}*", n.rank) } else { String::new() };
         let effect = if wanted(n) && !n.effect.is_empty() { format!(" ({})", n.effect) } else { String::new() };
@@ -107,7 +119,7 @@ pub fn board(db: &Db, id: &str, goal: &str) -> Vec<String> {
     }).collect::<Vec<_>>().join(", ");
     let have: Vec<&Node> = nodes.iter().filter(|n| taken.contains(n.id.as_str()) && n.cost > 0).collect();
     let mut o = vec![match own {
-        Some(b) => format!("{}* with {} CP left; taken: {}", rank, number(b, "cp"), if have.is_empty() { "nothing".into() } else { list(&have) }),
+        Some(b) => format!("{}* with {} CP left; taken: {}", rank, b.cp, if have.is_empty() { "nothing".into() } else { list(&have) }),
         None => "not owned".into(),
     }];
     let mut sum = 0;
@@ -150,6 +162,7 @@ mod tests {
             node(1, 1, "0:0", 0, 2, 0, "2,3"), node(2, 1, "-1:0", 12, 30, 5, "4,5"), node(3, 1, "1:0", 13, 20, 40, "5"),
             node(4, 1, "-2:0", 12, 40, 10, ""), node(5, 1, "0:1", 14, 15, 10, "6"), node(6, 2, "0:2", 12, 60, 30, ""),
         ].concat());
+        g.write("data/static/text_decoded/F_TEXT_BEAST_NAME.ndjson", "{\"key\":\"MST_BEAST_NAME_2\",\"v\":[\"Shiva\"]}\n");
         let lines = |save: &str, goal: &str| {
             g.write("state/campaign.json", save);
             board(&Db::new(g.to_string()), "2", goal)
@@ -157,6 +170,12 @@ mod tests {
         assert_eq!(lines(r#"{"beasts":[{"esper_id":"2","rarity":1,"cp":7,"board":"4"}]}"#, "atk+"), [
             "1* with 7 CP left; taken: (-1,0) ATK+30 5CP", "10 CP, in all 10: (-2,0) ATK+40 10CP", "40 CP, in all 50: (0,1) MAG+15 10CP, (0,2) ATK+60 30CP from 2*",
         ]);
+        // As the page shows it, for a save that is not here.
+        let shown = |taken: &str, goal: &str| crate::data::board_in(&g, &format!("1 7 {taken} / shiva / {goal}")).lines().map(String::from).collect::<Vec<_>>();
+        assert_eq!(shown("(-1,0)", "=atk+40"), ["1* with 7 CP left; taken: (-1,0) ATK+30 5CP", "10 CP, in all 10: (-2,0) ATK+40 10CP"]);
+        assert_eq!(shown("(-1,0)", "=(0,1)"), ["1* with 7 CP left; taken: (-1,0) ATK+30 5CP", "10 CP, in all 10: (0,1) MAG+15 10CP"], "from its parent, not from a neighbour");
+        assert_eq!(crate::data::board_in(&g, "1 7  / shiva").lines().count(), 6, "without a goal: a way to every node");
+        assert_eq!(shown("", "=atk")[1], "no node with '=atk' is left");
         assert_eq!(lines("{}", "mag"), ["not owned", "15 CP, in all 15: (-1,0) ATK+30 5CP, (0,1) MAG+15 10CP"]);
         assert_eq!(lines("{}", "killer"), ["not owned", "no node with 'killer' is left"]);
     }

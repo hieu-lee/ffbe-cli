@@ -849,9 +849,24 @@ fn world(db: &Db) -> Option<World> {
     let harvest = array(p(base + HARVESTS + 0x28)).into_iter().map(|h| number(h, 0x24)).filter(|h| !taken.contains(h)).collect();
     let steps = dictionary(base + QUESTS).into_iter().flat_map(|(_, list)| array(list));
     let quests = steps.map(|q| (number(q, 0x28), (number(q, 0x2c), sstr(q + 0x30)))).filter(|q| q.1 .0 != 0).collect();
+    Some(World { on, harvest, quests, items: items(base) })
+}
+
+/// How many of each item the player has, by its number.
+fn items(base: u64) -> HashMap<i32, i32> {
+    let number = |a: u64, at: u64| rd::<i32>(a + at).unwrap_or(0);
     let mut items = HashMap::new();
     array(base + ITEMS).into_iter().for_each(|i| *items.entry(number(i, 0x24)).or_insert(0) += number(i, 0x28));
-    Some(World { on, harvest, quests, items })
+    items
+}
+
+/// `stock`: the items that the player has: "23 Red Megacite".
+pub fn stock() -> String {
+    let Some(base) = game_base() else { return "!nogame\n".into() };
+    let db = Db::new(host::package_dir());
+    let mut all: Vec<(i32, i32)> = items(base).into_iter().filter(|i| i.1 > 0).collect();
+    all.sort_unstable();
+    all.into_iter().map(|(id, n)| format!("{n} {}\n", db.goods_name("20", &id.to_string()))).collect()
 }
 
 /// A libc++ string of any length.

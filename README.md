@@ -84,6 +84,13 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               behind them, and leave the exploration by its goal (it does not look after objectives, also
               not what they forbid: `play` does, or fight by hand before); plan = only print the way; skip = leave
               out what is on these tiles
+ esper        FFBE ReVision: your espers with stars, level and CP, and the stones that you have (last, like the next two)
+ esper feed NAME [STONE] [N]   raise its level with stones of its colour (x1.5), Megacites, then Magicites, no more
+              than the highest level takes; STONE = only this kind (a Supercite is never taken by itself); N = so many
+              of one kind (an ore, which gives CP, needs it). NAME is the whole name, here and for board
+ esper board NAME [NODE] [go]   its CP, and the cheapest ways to killers, its main stat, and all else; NODE = a
+              name or a place as 0,1: the way to it. go = learn it and what stands before it; a name must then be whole and
+              the only one. The CP of Lakshmi only with the word allowed too: when the user has said so
  mon          the account and what is due, the greatest waste first, at most 12 lines (last): rank, energy,
               money, orbs with the time they are full, mail, daily tasks, dates. Only looks: reads Home when
               it is open, else tells the last reading, with the orbs that came since (to home mon = read
@@ -318,6 +325,8 @@ ellesperis`, `ffbe i life orb /drop`.
   to all nodes with that text instead. `(1,-2)` is the place of a node; the board on the screen
   names its nodes in the same way, so that `ffbe t "(1,-2)"` taps it. It drags the
   board there first when the node is out of sight.
+- FFBE ReVision has no save on this PC: `ffbe esper` reads the pages of the espers instead, and `ffbe esper board`
+  counts from the nodes that the board shows as taken. A node opens from its parent in the table, not from any neighbour.
 - `ffbe i super trust moogle /new` reads the save: the objectives left with this reward, the biggest
   first, as `x5 QUEST-ID QUEST: objective; energy`; 20 of them, or all with `/new all`. Behind the
   energy stands how much a trust moogle gives (`50%`) or the one unit that it works for (`only for

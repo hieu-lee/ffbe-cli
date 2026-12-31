@@ -2,6 +2,7 @@
 //! or its Windows port.
 //! Every command prints the settled screen: scene line, then "id label" per item.
 
+mod esper;
 #[cfg(test)]
 mod fake;
 mod mon;
@@ -76,6 +77,13 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               behind them, and leave the exploration by its goal (it does not look after objectives, also
               not what they forbid: `play` does, or fight by hand before); plan = only print the way; skip = leave
               out what is on these tiles
+ esper        FFBE ReVision: your espers with stars, level and CP, and the stones that you have (last, like the next two)
+ esper feed NAME [STONE] [N]   raise its level with stones of its colour (x1.5), Megacites, then Magicites, no more
+              than the highest level takes; STONE = only this kind (a Supercite is never taken by itself); N = so many
+              of one kind (an ore, which gives CP, needs it). NAME is the whole name, here and for board
+ esper board NAME [NODE] [go]   its CP, and the cheapest ways to killers, its main stat, and all else; NODE = a
+              name or a place as 0,1: the way to it. go = learn it and what stands before it; a name must then be whole and
+              the only one. The CP of Lakshmi only with the word allowed too: when the user has said so
  mon          the account and what is due, the greatest waste first, at most 12 lines (last): rank, energy,
               money, orbs with the time they are full, mail, daily tasks, dates. Only looks: reads Home when
               it is open, else tells the last reading, with the orbs that came since (to home mon = read
@@ -428,9 +436,21 @@ fn turn(r: &Ring, t: &str, seen: &mut Option<(String, bool)>) -> Turn {
     }
 }
 
+/// Print a line at once: what comes after it may end the program.
+fn say(line: String) {
+    println!("{line}");
+    #[cfg(test)]
+    fake::SAID.with_borrow_mut(|s| s.push(line));
+}
+
 /// Name of a stone without its number: "Red Magicite X0 EXP x1.5".
 fn stone(label: &str) -> &str {
     label.split(" X").next().unwrap_or(label)
+}
+
+/// Whether an item raises an esper.
+fn is_stone(item: &str) -> bool {
+    ["esper ore", "magicite shard", "cite"].iter().any(|w| item.to_lowercase().ends_with(w))
 }
 
 /// How the page begins that a skill like Libra opens.
@@ -544,7 +564,7 @@ fn is_move(m: &str) -> bool {
 }
 
 /// All commands but `to`, which names hold too, and `pull`.
-const COMMANDS: [&str; 25] = ["sim", "s", "play", "turn", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
+const COMMANDS: [&str; 26] = ["sim", "esper", "s", "play", "turn", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
 
 /// The words of a name, up to the next command; a quoted name may hold any word.
 fn name<'a>(cmd: &str, a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
@@ -779,7 +799,7 @@ impl Session {
     fn turn_to(&mut self, t: &str) -> Option<(f32, f32)> {
         let t = stone(t);
         // Not for another button of the page.
-        if !self.screen.starts_with(STONES) || !["ore", "shard", "cite"].iter().any(|w| t.to_lowercase().ends_with(w)) {
+        if !self.screen.starts_with(STONES) || !is_stone(t) {
             return None;
         }
         let mut seen = None;
@@ -1222,6 +1242,13 @@ fn main() {
                 let q = a.by_ref().collect::<Vec<_>>().join(" ").replace(';', " ");
                 s.settle_pending();
                 s.sim(q.trim()).unwrap_or_else(|e| die(&e)).iter().for_each(|l| println!("{l}"));
+                return;
+            }
+            "esper" => {
+                s.flush();
+                s.esper(&a.by_ref().collect::<Vec<_>>()).unwrap_or_else(|e| die(&e));
+                // The game is on another page than the last one that was printed: its ids are no longer good.
+                let _ = std::fs::remove_file(cached("screen"));
                 return;
             }
             "n" => s.go_on(),

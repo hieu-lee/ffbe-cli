@@ -140,12 +140,6 @@ fn line(said: &[String], off: bool) -> Option<String> {
     gives(said).or(said.first().filter(|_| !off).map(|l| short(l)))
 }
 
-fn say(line: String) {
-    println!("{line}");
-    #[cfg(test)]
-    tests::SAID.with_borrow_mut(|s| s.push(line));
-}
-
 const STILL: &str = "still there after several tries";
 /// The word for the agent.
 const BOSS: &str = " boss";
@@ -359,9 +353,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::script;
-
-    thread_local!(pub static SAID: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) });
+    use crate::fake::{script, SAID};
 
     /// The lines that `tour` has printed in this test, but the last ones, with the time.
     fn said() -> Vec<String> {

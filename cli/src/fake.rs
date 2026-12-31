@@ -4,6 +4,8 @@ use super::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+thread_local!(pub static SAID: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
+
 pub type Asked = Rc<RefCell<Vec<String>>>;
 
 struct Fake { answer: Box<dyn Fn(&str) -> String>, asked: Asked, other: Cell<Option<Box<dyn Host>>> }

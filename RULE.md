@@ -459,6 +459,8 @@ one by one. The story must have reached that town. In the order of the story:
 3. The esper joins after the win. Put it on a unit, and evoke it when an objective asks for it.
 4. Esper page (`ffbe to espers`): stones raise its level, points (CP) open its board. First the stats
    of the unit that wears it, then killers; `ffbe i esper NAME /board` tells the way to them.
+   - In FFBE ReVision `ffbe esper feed NAME` and `ffbe esper board NAME NODE go` do all of this, and
+     `ffbe esper` lists levels, CP and stones.
    - `sumpowerup`, then `ffbe t "Red Supercite"` turns the stones to that one and opens the choice of
      the number (`ffbe num N`); `powerup` uses them. An ore gives CP instead of EXP.
    - A stone counts 1.5 times for the espers of its color: the screen says `EXP x1.5` on it, and

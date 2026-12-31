@@ -2388,6 +2388,8 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         ("i", _) => data::info(cmd[1..].trim()),
         // What stands behind it is not to wait for the lookups of others (see `way`).
         ("ahead", _) => String::new(),
+        ("stock", _) => tour::stock(),
+        ("board", _) => data::board(cmd[5..].trim()),
         ("goals", _) => data::objectives(cmd[5..].trim()),
         ("own", _) => data::own(cmd[3..].trim()),
         ("hits", _) => HITS.lock().unwrap_or_else(|e| e.into_inner()).text(),
@@ -2478,11 +2480,11 @@ fn way(line: &str) -> Way {
         let words: Vec<&str> = cmd.split_whitespace().collect();
         match words[..] {
             ["q"] => Way::Quit,
-            ["i" | "own" | "st" | "opt" | "chain" | "taps" | "sim", ..] => Way::Data,
+            ["i" | "own" | "st" | "opt" | "chain" | "taps" | "sim" | "board", ..] => Way::Data,
             ["goals" | "ahead", ..] => Way::Plan,
             // With a third number `d` waits for the effect of an input.
             ["d", ..] if words.len() > 3 => Way::Act,
-            ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "dir" | "scene", ..] => Way::Look,
+            ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "dir" | "scene" | "stock", ..] => Way::Look,
             _ => Way::Act,
         }
     };
