@@ -47,7 +47,7 @@ const LONG: u32 = 400;
 impl Session {
     /// The whole name of a quest, and the page before its departure is open, with this party and the strongest companion, or
     /// the strongest one of these units with so much ATK (see `companion_of`).
-    pub(super) fn ready(&mut self, stage: &str, party: Option<u32>, with: &[&str], atk: u32) -> Result<String, String> {
+    pub(super) fn ready(&mut self, stage: &str, mut party: Option<u32>, with: &[&str], atk: u32) -> Result<String, String> {
         self.refresh();
         // The page of another quest may be open: only its list, or the way to it, leads to the right one.
         if named(&quests(&self.all_rows()), stage).is_none() {
@@ -59,7 +59,7 @@ impl Session {
             "" => Ok(title),
             _ => Ok(name),
         };
-        let (mut waited, mut turned, mut name) = (0, 0, String::new());
+        let (mut waited, mut turned, mut name, mut first) = (0, 0, String::new(), true);
         for _ in 0..80 {
             let items = parse_screen(&self.screen);
             if !quests(&items).is_empty() {
@@ -80,6 +80,10 @@ impl Session {
                 name = whole(name, title.clone())?;
                 if title != name {
                     return Err(format!("the page before another quest is open, not that of {name}: {title}. Nothing has begun"));
+                }
+                if std::mem::take(&mut first) {
+                    let before = page_of_party(&items).and_then(|n| Look::back(n, &name));
+                    party = party.or(before);
                 }
                 let Some(arrow) = party.map(|p| turn_party(&items, p)).transpose()?.flatten() else { return Ok(name) };
                 turned += 1;
@@ -296,6 +300,12 @@ mod tests {
             quest(page, &runs).auto(words).unwrap();
             assert_eq!(told(), ["Latius Woods - South: 3 runs begin", "Latius Woods - South: 3 of 3", "Your rank rose to 25 ., Gil 511, Unit EXP 2,300, Golden Egg x9, Life Orb"]);
         }
+    }
+
+    #[test]
+    fn the_party_of_an_earlier_objective_is_not_taken() {
+        std::fs::write(cached(TURNED), "6 4 Another Quest").unwrap();
+        quest("Home", &[battle("1/3"), battle("3/3"), SUMMARY.into(), LIST.into()]).auto(&AUTO[..5]).unwrap(); // it departs only with 6
     }
 
     #[test]

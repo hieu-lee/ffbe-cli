@@ -117,14 +117,35 @@ pub(super) fn spoken(skill: Option<&Skill>, unit: &str) -> String {
 
 impl Session {
     /// What comes of it when these units use these skills (None: attack). When not each of them does the same for an objective, all of them are tapped before the first
-    /// hit, which can end the wave; cheap skills that only fill gauges come on one frame (`same`). None when the solver does
-    /// not know, also not what one of the skills deals.
+    /// hit, which can end the wave; cheap skills that only fill gauges come on one frame (`same`). The limit burst of the
+    /// companion, who is often far stronger than all others, lands on the top of the chain when more comes of all so. None
+    /// when the solver does not know, also not what one of the skills deals.
     pub(super) fn solve(&self, q: &Quest, team: &[Fighter], acts: &[(usize, Option<&Skill>)], same: bool) -> Option<Solved> {
+        let plain = self.solve_so(q, team, acts, same, false)?;
+        if same || acts.len() < 2 || !plain.helper.is_some_and(|h| acts[h].1.is_some_and(|s| s.lb)) {
+            return Some(plain);
+        }
+        // Before anything has shown what the own units take they count like the companion: else what they lose would be nothing.
+        let own = if q.rate > 0.0 { q.rate } else { q.helper.filter(|h| *h > 0.0).unwrap_or(1.0) };
+        let companion = q.helper.filter(|h| *h > 0.0).unwrap_or(own);
+        let takes = |s: &Solved| {
+            let (ours, theirs) = sums(&s.deals, s.helper);
+            ours * own + theirs * companion
+        };
+        let top = self.solve_so(q, team, acts, same, true).filter(|top| takes(top) > takes(&plain));
+        Some(top.unwrap_or(plain))
+    }
+
+    /// `top`: the companion comes as the last one.
+    fn solve_so(&self, q: &Quest, team: &[Fighter], acts: &[(usize, Option<&Skill>)], same: bool, top: bool) -> Option<Solved> {
         let companion = std::fs::read_to_string(cached("companion")).unwrap_or_default();
         let (names, helper) = (units(&team.iter().collect::<Vec<_>>(), &companion), helper_at(team, &companion));
-        let asked: Vec<String> = acts.iter().map(|(i, skill)| spoken(*skill, &names[*i])).collect();
+        let mut asked: Vec<String> = acts.iter().map(|(i, skill)| spoken(*skill, &names[*i])).collect();
         if asked.is_empty() || asked.contains(&String::new()) {
             return None;
+        }
+        if let Some(last) = acts.iter().position(|a| top && Some(a.0) == helper) {
+            asked[last].insert_str(0, "finish ");
         }
         let missed = |w: &Want| {
             let count = acts.iter().filter(|a| a.1.is_some_and(|s| w.need.met(s))).count();
@@ -219,6 +240,11 @@ fn sums(deals: &[f32], helper: Option<usize>) -> (f32, f32) {
     (deals.iter().sum::<f32>() - companion, companion)
 }
 
+/// How many limit bursts can come together now against one that may live on: poison would take it from the others.
+pub(super) fn together(q: &Quest, team: &[Fighter]) -> usize {
+    shots(team, &q.menus, &without_poison(&q.goals)).len().min(q.allowed())
+}
+
 /// The limit bursts with which these units can bring an enemy down now.
 fn shots(team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, goals: &[String]) -> Vec<(usize, Skill)> {
     (0..team.len()).filter(|i| team[*i].ready).filter_map(|i| Some((i, shot(&team[i], menus, How::Burst, goals)?))).collect()
@@ -233,6 +259,27 @@ mod tests {
         let reply = "the tap for @4 came 9 frames late\nGolem @76-95 1064, 2 hit frames, most 889 @95\nGolem @124-131 2788, 1 hit frames, most 2788 @124\n";
         assert_eq!([95, 80, 131, 20].map(|last| twice(reply, last)), [true, true, false, true]);
         assert!(!twice(reply, 0) && !twice("no hits in battle by the last x\n", 95));
+    }
+
+    #[test]
+    fn the_burst_of_a_strong_companion_lands_on_the_top_of_the_chain() {
+        std::fs::write(cached("companion"), "Mams\nMiyuki").unwrap();
+        let burst = |lb| Skill { text: "tools damage all enemies".into(), lb, esper: false, mp: 0, magic: String::new() };
+        let units: Items = ["Edgar LB100% 900/900 9 cmd=attack", "Mams LB100% 900/900 9 cmd=attack"].iter().enumerate().map(|(i, l)| (i, 100.0 * i as f32, 9.0, l.to_string())).collect();
+        let team = fighters(&units);
+        // On the top the companion does 5 instead of 3, and the other one 1 instead of 4.
+        let solved = |rate: f32, helper: f32, skill: Skill, same: bool| {
+            let (s, asked) = crate::fake::game("", |cmd| if cmd.contains("finish ") { "a / finish b\nx @0 @40: 9 hits\ndeals 1 5 last @50\n" } else { "finish a / b\nx @30 @0: 9 hits\ndeals 4 3 last @50\n" }.into());
+            let q = Quest { rate, helper: Some(helper), ..Quest::new("", Vec::new()) };
+            let frames = s.solve(&q, &team, &[(0, Some(&skill)), (1, Some(&skill))], same).unwrap().frames;
+            let asked = asked.borrow().len();
+            (frames, asked)
+        };
+        assert_eq!(solved(100.0, 400.0, burst(true), false), (vec![0, 40], 2), "2,100 HP, not 1,600");
+        assert_eq!(solved(100.0, 100.0, burst(true), false), (vec![30, 0], 2), "one like the others does not");
+        assert_eq!(solved(0.0, 0.0, burst(true), false), (vec![30, 0], 2), "nor when nothing is known of either: 7 times, not 6");
+        assert_eq!(solved(0.0, 400.0, burst(true), false), (vec![30, 0], 2), "nor before the others have shown what they take");
+        assert_eq!([solved(100.0, 400.0, burst(false), false), solved(100.0, 400.0, burst(true), true)], [(vec![30, 0], 1), (vec![30, 0], 1)], "no burst, or what only fills gauges");
     }
 
     #[test]

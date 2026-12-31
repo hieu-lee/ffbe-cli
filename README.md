@@ -59,7 +59,9 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               meet the best skills, several weak ones on a map cheap skills on all enemies; keeps the
               last wave alive while something is still to be done; stops when an ally stays down;
               walks an exploration and takes what lies there, also with keys. all = one after the
-              other; steal = steal once in each wave; party N = with this page of the party; anyway =
+              other; steal = steal once in each wave; party N = with this page of the party (without it the open one, or when that
+              does not fit an objective like Party of 3 or less the strongest page that does;
+              the next quest has the open one again); anyway =
               although an objective or the HP speaks against it. No lapis or continues, an item only for
               an objective; stops at any question that it does not know. `play` alone goes on with what
               has begun. Takes the rest of the line
@@ -429,7 +431,8 @@ could do what is asked for when their menus were seen last; the same command onc
 until all full gauges together, the companion's too, surely end it: then all of them are set and go off in one chain, on
 the frames of the solver. What they take is reckoned from the blows before (how much HP one time ATK²/DEF took), and for the
 companion from its ATK in the list and the enemy's DEF in the tables; a fifth is left as a margin. Before anything is known,
-45% of the HP counts. While gauges are missing, cheap skills of many hits fill them, as many as the enemy stands; after
+45% of the HP counts, or 60% when five bursts can strike together. The burst of the companion comes last, on the top of the chain, when
+that takes more. While gauges are missing, cheap skills of many hits fill them, as many as the enemy stands; after
 three turns with less than a full volley `play` says that it cannot wait any longer, and strikes. When several
 bursts are asked for, they wait for each other in the last wave and come at once, as the first could end it. `play`
 does not poison who has to fall to something else or must not fall yet, unless an objective can be met in no other way.

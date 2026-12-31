@@ -54,7 +54,9 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               meet the best skills, several weak ones on a map cheap skills on all enemies; keeps the
               last wave alive while something is still to be done; stops when an ally stays down;
               walks an exploration and takes what lies there, also with keys. all = one after the
-              other; steal = steal once in each wave; party N = with this page of the party; anyway =
+              other; steal = steal once in each wave; party N = with this page of the party (without it the open one, or when that
+              does not fit an objective like Party of 3 or less the strongest page that does;
+              the next quest has the open one again); anyway =
               although an objective or the HP speaks against it. No lapis or continues, an item only for
               an objective; stops at any question that it does not know. `play` alone goes on with what
               has begun. Takes the rest of the line

@@ -123,8 +123,8 @@ fn goal(line: &str) -> Goal {
     if thing == "limit burst" || rest.contains("limit bursts") {
         return want(Need::LimitBurst, number(rest).unwrap_or(1));
     }
-    // "Magic", "black magic 3 or more times", but not "Magic Break".
-    let times = |next: &str| next.is_empty() || next.ends_with("times");
+    // "Magic", "black magic 3 or more times", "magic 8 times or more", but not "Magic Shot" or "Magic Break".
+    let times = |next: &str| next.is_empty() || next.trim_start().starts_with(|c: char| c.is_ascii_digit());
     if let Some((kind, _)) = rest.split_once("magic").filter(|(k, next)| ["", "black ", "white ", "green "].contains(k) && times(next)) {
         return want(Need::Magic(kind.trim().into()), number(rest).unwrap_or(1));
     }
@@ -572,20 +572,25 @@ fn far_off(foe: &Enemy, team: &[Fighter]) -> bool {
 }
 
 /// How many percent of its HP an enemy has at most when the blow comes that is to bring it down. Limit bursts are kept
-/// until they are sure to do it: one that leaves it alive leaves all gauges empty.
-fn limit(how: How) -> u32 {
-    if how == How::Burst { 45 } else { 50 }
+/// until they are sure to do it: one that leaves it alive leaves all gauges empty. Five `together` in one chain take more than
+/// fewer.
+fn limit(how: How, together: usize) -> u32 {
+    match how {
+        How::Burst if together >= 5 => 60,
+        How::Burst => 45,
+        _ => 50,
+    }
 }
 
 /// So many turns the limit gauges are filled with less than a volley.
 const GENTLE: u32 = 3;
 
 /// Whether an enemy still has too much HP for that blow. `reach`: what all limit bursts together surely take, when that is
-/// known.
-fn held(prey: &Enemy, team: &[Fighter], how: How, reach: Option<u32>) -> bool {
+/// known. `together`: so many limit bursts can come now.
+fn held(prey: &Enemy, team: &[Fighter], how: How, reach: Option<u32>, together: usize) -> bool {
     match reach.filter(|_| how == How::Burst) {
         Some(reach) => prey.hp > reach,
-        None => sturdy(prey.hp, team) && u64::from(prey.hp) * 100 > u64::from(prey.most) * u64::from(limit(how)),
+        None => sturdy(prey.hp, team) && u64::from(prey.hp) * 100 > u64::from(prey.most) * u64::from(limit(how, together)),
     }
 }
 
@@ -650,10 +655,18 @@ fn impossible<'a>(wants: &'a [Want], team: &[Fighter], menus: &HashMap<String, V
     wants.iter().find(|w| w.left > 0 && !can(&w.need))
 }
 
-/// The units in the party on the page before a quest: "Edgar lv 60". They stand before "Companion".
+/// The units in the party on the page before a quest, with their levels: "Edgar lv 60". They stand before "Companion".
+fn own(items: &Items) -> impl Iterator<Item = (&str, &str)> {
+    items.iter().take_while(|i| i.3 != "Companion").filter_map(|i| i.3.split_once(" lv "))
+}
+
 fn party(items: &Items) -> Vec<&str> {
-    let own = items.iter().position(|i| i.3 == "Companion").unwrap_or(items.len());
-    items[..own].iter().filter_map(|i| i.3.split_once(" lv ")).map(|i| i.0).collect()
+    own(items).map(|u| u.0).collect()
+}
+
+/// The levels of these units together.
+fn levels(items: &Items) -> u32 {
+    own(items).filter_map(|u| u.1.parse::<u32>().ok()).sum()
 }
 
 /// Whether a kept menu is that of a unit with this name.
@@ -898,6 +911,29 @@ impl Walk {
     }
 }
 
+/// The look through all pages of the party, from the first one, for one that fits the objectives: which page was open before,
+/// and of each its number and, when it fits, whether its units can do what is asked for as far as their menus are known,
+/// whether it fits with a companion, and the levels together.
+struct Look { from: u32, all: Vec<(u32, Option<(bool, bool, u32)>)> }
+
+/// The page that was open before such a look, the one that was taken, and the quest: the game opens that page for the next
+/// quest too.
+const TURNED: &str = "turned";
+
+impl Look {
+    /// The page to go back to, when the open one was only taken for the objectives of another quest than this. Asked once for
+    /// each quest, also when another party was named: then that one stays.
+    fn back(open: u32, quest: &str) -> Option<u32> {
+        let kept = std::fs::read_to_string(cached(TURNED)).ok()?;
+        let [from, taken, of] = kept.splitn(3, ' ').collect::<Vec<_>>()[..] else { return None };
+        if of == quest {
+            return None; // it may not have departed
+        }
+        let _ = std::fs::remove_file(cached(TURNED)); // another page was turned to since, or it is done with
+        from.parse().ok().filter(|_| taken.parse() == Ok(open))
+    }
+}
+
 /// What `play` was asked for.
 #[derive(Default)]
 pub struct Order { pub name: String, pub all: bool, pub anyway: bool, pub plan: bool, pub steal: bool, pub party: Option<u32> }
@@ -909,9 +945,14 @@ pub fn party_word(words: &mut Vec<&str>) -> Option<u32> {
     Some(number)
 }
 
+/// The number of the open page of the party: "Party 10".
+fn page_of_party(items: &Items) -> Option<u32> {
+    items.iter().find_map(|i| i.3.strip_prefix("Party ")?.parse().ok())
+}
+
 /// Which way to the page of this party: the name of the arrow, None when it is open. The page tells "Party 10".
 fn turn_party(items: &Items, wanted: u32) -> Result<Option<&'static str>, String> {
-    let open: u32 = items.iter().find_map(|i| i.3.strip_prefix("Party ")?.parse().ok()).ok_or("play: this page does not tell which party it is")?;
+    let open = page_of_party(items).ok_or("play: this page does not tell which party it is")?;
     Ok(match open.cmp(&wanted) {
         std::cmp::Ordering::Less => Some("mini_arrow_r"),
         std::cmp::Ordering::Equal => None,
@@ -937,13 +978,18 @@ impl Quest {
     fn keep_wave(&self) {
         let _ = std::fs::write(cached("wave"), format!("{} {} {}", self.wave, self.last, self.waves.map_or(String::new(), |n| n.to_string())));
     }
+    /// What the party on the page before a quest cannot do, as far as its menus are known.
+    fn lacks(&self, page: &Items, steal: bool) -> Option<Want> {
+        let wants: Vec<Want> = self.wants.iter().cloned().chain(steal.then(theft)).collect();
+        lacking(&wants, page, &self.menus, &self.goals).cloned()
+    }
+
     /// What the party on the page before a quest could not do when its menus were seen last. It may have learned it
     /// since: a kept note about this quest and party lets the next try depart, once, and its menus are read anew.
     fn refuses(&mut self, page: &Items, steal: bool) -> Option<Want> {
         let before = std::fs::read_to_string(cached("refused")).unwrap_or_default();
         let _ = std::fs::remove_file(cached("refused"));
-        let wants: Vec<Want> = self.wants.iter().cloned().chain(steal.then(theft)).collect();
-        let missing = lacking(&wants, page, &self.menus, &self.goals)?.clone();
+        let missing = self.lacks(page, steal)?;
         let note = format!("{}: {}", self.name, party(page).join(", "));
         if note == before {
             self.menus.retain(|menu, _| !party(page).iter().any(|unit| is_of(menu, unit)));
@@ -1029,6 +1075,8 @@ impl Session {
         let mut row: Option<String> = None;
         let mut alone = false; // the companion would be one too many
         let mut turned = 0; // pages of the party
+        // The page of the party to turn to. When the open one does not fit and none was named, all of them are looked through.
+        let (mut party, mut look, mut unfit, mut first): (Option<u32>, Option<Look>, bool, bool) = (order.party, None, false, true);
         self.waiting = None;
         let (mut idle, mut same, begun) = (Instant::now(), String::new(), Instant::now());
         loop {
@@ -1112,20 +1160,56 @@ impl Session {
                     None => self.wait(), // the list still loads
                 },
                 "ReadyForMission" => {
-                    if let Some(wanted) = order.party {
+                    let number = page_of_party(&items);
+                    if std::mem::take(&mut first) {
+                        let before = number.and_then(|n| Look::back(n, quest.as_ref().map_or("", |q| &q.name)));
+                        party = party.or(before);
+                    }
+                    if let Some(wanted) = party {
                         if let Some(arrow) = turn_party(&items, wanted).unwrap_or_else(|e| die(&e)) {
                             turned += 1;
-                            let to = at(arrow).filter(|_| turned < 30).unwrap_or_else(|| die(&format!("play: there is no way to party {wanted}")));
+                            let to = at(arrow).filter(|_| turned < 60).unwrap_or_else(|| die(&format!("play: there is no way to party {wanted}")));
                             self.tap(to);
                             continue;
                         }
                     }
+                    if unfit {
+                        die("play: no party fits the objectives: put one together, or play .. anyway");
+                    }
                     let bad = |alone: bool| quest.iter().flat_map(|q| &q.goals).find(|g| !order.anyway && !party_fits(&items, g, alone));
+                    if let (Some(Look { from, all }), Some(number)) = (look.as_mut(), number) {
+                        party = None;
+                        if all.last().is_none_or(|last| last.0 < number) {
+                            let helped = bad(false).is_none();
+                            let able = quest.as_ref().is_none_or(|q| q.lacks(&items, order.steal).is_none());
+                            let fits = (helped || bad(true).is_none()) && levels(&items) > 0;
+                            all.push((number, fits.then(|| (able, helped, levels(&items)))));
+                            if let Some(on) = at("mini_arrow_r") {
+                                self.tap(on);
+                                continue;
+                            }
+                        }
+                        // The last page stays, or the first one comes again.
+                        let fits = all.iter().filter(|p| p.1.is_some()).max_by_key(|p| p.1).map(|p| p.0);
+                        match fits {
+                            Some(fits) => {
+                                println!("play: party {fits} fits the objectives");
+                                let _ = std::fs::write(cached(TURNED), format!("{from} {fits} {}", quest.as_ref().map_or("", |q| &q.name)));
+                            }
+                            None => unfit = true,
+                        }
+                        (party, look) = (fits.or(Some(*from)), None);
+                        continue;
+                    }
                     if let Some(g) = bad(false) {
-                        let back = at("return").filter(|_| !alone && bad(true).is_none());
-                        let back = back.unwrap_or_else(|| die(&format!("play: the party does not fit: {g}")));
-                        alone = true;
-                        self.tap(back);
+                        if let Some(back) = at("return").filter(|_| !alone && bad(true).is_none()) {
+                            alone = true;
+                            self.tap(back);
+                            continue;
+                        }
+                        let Some(from) = number.filter(|_| order.party.is_none()) else { die(&format!("play: the party does not fit: {g}")) };
+                        println!("play: this party does not fit ({g}): looking through the others");
+                        (party, look) = (Some(1), Some(Look { from, all: Vec::new() }));
                         continue;
                     }
                     if let Some(w) = quest.as_mut().filter(|_| !order.anyway).and_then(|q| q.refuses(&items, order.steal)) {
@@ -1386,9 +1470,10 @@ impl Session {
             self.reckon(q, &team, prey);
         }
         let frail = prey.as_ref().is_some_and(|p| !sturdy(p.hp, &team));
+        let together = salvo::together(q, &team);
         let sure = q.reach.is_some() && prey.as_ref().is_some_and(|p| self.salvo(q, &team, p).1 >= p.hp);
         let end = prey.as_ref().zip(kill.as_ref()).map(|(prey, k)| (prey, k.1)).filter(|(prey, how)| {
-            let due = if q.reach.is_some() { sure } else { !held(prey, &team, *how, None) && (*how != How::Esper || orbs >= 10) };
+            let due = if q.reach.is_some() { sure } else { !held(prey, &team, *how, None, together) && (*how != How::Esper || orbs >= 10) };
             due && team.iter().any(|f| f.ready && shot(f, &q.menus, *how, &clean_end(&q.goals, frail || sure)).is_some())
         }).map(|e| e.1);
         let (mut mended, mut tried) = (None, false);
@@ -1438,7 +1523,7 @@ impl Session {
         let strong = foes.iter().max_by_key(|e| e.hp).is_some_and(|e| blow_of_all(e, &team, q.took) == Blow::Everybody);
         // More bursts than the one that ends it come before it, or while it has too much HP to fall to them; in the last
         // wave only while it is far from its end, later all of them together (`finish`).
-        let early = |p: &Enemy| more && held(p, &team, How::Burst, q.reach) && (strong || !waits);
+        let early = |p: &Enemy| more && held(p, &team, How::Burst, q.reach, together) && (strong || !waits);
         let save = few && !strong || keep && !more || filling || prey.as_ref().is_some_and(|p| kill.as_ref().is_some_and(|k| k.1 == How::Burst) && !early(p) || !sturdy(p.hp, &team));
         let saving = |save: bool, clean: bool| {
             let goals = if clean { without_poison(&q.goals) } else { q.goals.clone() };
@@ -1447,7 +1532,7 @@ impl Session {
         let clean = waits || prey.is_some();
         let (goals, tactics, sparing) = (saving(save, (prey.is_some() || few) && !needed), saving(keep, clean), saving(true, clean));
         // A full gauge is kept for the enemy that has to fall to an esper, like the bursts, until it is hurt enough.
-        let kept = kill.as_ref().is_some_and(|(who, how)| *how == How::Esper && prey.as_ref().map_or(!q.met.contains(who), |p| held(p, &team, How::Esper, None)));
+        let kept = kill.as_ref().is_some_and(|(who, how)| *how == How::Esper && prey.as_ref().map_or(!q.met.contains(who), |p| held(p, &team, How::Esper, None, 0)));
         let now: Vec<Want> = q.wants.iter().filter(|w| !(filling || kept) || !matches!(w.need, Need::Evoke(_))).cloned()
             .map(|w| if coming && w.need == Need::LimitBurst { Want { left: w.left.saturating_sub(1), ..w } } else { w }).collect();
         let mut steps = plan(&now, &team, &q.menus, &goals);
@@ -1508,7 +1593,7 @@ impl Session {
                 // Near its end each blow may be the last one, so then it is the one that is asked for.
                 let prey = enemies(&parse_screen(&self.screen)).into_iter().find(|e| e.name == prey.name).unwrap_or(prey);
                 let spare = filling && prey.hp * 3 > prey.most || how == How::Esper && orbs < 10 || last;
-                q.careful += u32::from(last && !held(&prey, &team, how, q.reach));
+                q.careful += u32::from(last && !held(&prey, &team, how, q.reach, salvo::together(q, &team)));
                 self.finish(q, &team, &prey, how, spare, if filling || how == How::Esper { ORBS } else { 0 });
             }
             return;
@@ -1876,7 +1961,8 @@ impl Session {
     /// enemies, and when there are none this one, as hard as it can stand (`blow`). `spare`: not yet. `apart`: see `act`.
     fn finish(&mut self, q: &mut Quest, team: &[Fighter], prey: &Enemy, how: How, spare: bool, apart: u32) {
         q.acted = true;
-        let hold = held(prey, team, how, q.reach);
+        let together = salvo::together(q, team);
+        let hold = held(prey, team, how, q.reach, together);
         // All bursts that are full come together, as soon as they surely end it.
         let known = how == How::Burst && q.reach.is_some();
         let (salvo, takes) = if known && !spare { self.salvo(q, team, prey) } else { (Vec::new(), 0) };
@@ -1912,8 +1998,8 @@ impl Session {
             let percent = |hp: u32| (u64::from(hp) * 100 / u64::from(prey.most)).min(100) as u32;
             let limit = match q.reach.filter(|_| known) {
                 Some(_) if takes > 0 => percent(takes),
-                Some(reach) => percent(reach).min(limit(how)),
-                None if hold => limit(how),
+                Some(reach) => percent(reach).min(limit(how, together)),
+                None if hold => limit(how, together),
                 None => 100,
             };
             let mut blow = rest.fold(blow(prey.hp, prey.most, team, q.took, limit), Ord::max);
@@ -2043,6 +2129,8 @@ mod tests {
             ("party of 2 or more (companion included)", Goal::Party { least: 2, most: 6 }),
             ("rain in party (companion included)", Goal::Member("rain".into())),
             ("use magic break", want(Need::Skill("magic break".into()), 1)),
+            ("use magic shot", want(Need::Skill("magic shot".into()), 1)),
+            ("use magic 8 times or more", want(Need::Magic("".into()), 8)),
             ("use magic 3 or more times", want(Need::Magic("".into()), 3)),
             ("clear with only fire category units in party (companion included)", Goal::Unknown),
             ("clear without using items", Goal::Free),
@@ -2127,6 +2215,7 @@ mod tests {
         assert_eq!(used(full, &["Ghoul A 9300/9300", "Ghoul B 9300/9300"], 2, "no limit bursts"), ["cura", "blizzara", "kick"], "spells while the gauges are kept");
         assert_eq!((heal(&team(well), &menus, &[]), heal(&team(hurt), &menus, &[])), (None, Some((0, 1))));
         assert_eq!(used(hurt, &["Ghoul A 9300/9300"], 2, "no magic"), ["wings"], "one enemy is struck, not kicked");
+        assert_eq!(used(hurt, &["Ghoul A 93000/93000", "Ghoul B 9300/9300"], 1, "no black magic"), ["cura", "power", "wings"], "also against a boss");
         let hard = |foe: &str, turn: u32| tough(&enemies(&items(&[foe])), &fighters(&items(&[well, "Xiao LB0% 2286/2286 87"])), turn);
         assert!(sturdy(9300, &fighters(&items(&[well]))) && !sturdy(2000, &fighters(&items(&[well]))));
         assert!(!hard("Shark 3200/3200", 1) && !hard("Shark 3200/3200", 2) && hard("Shark 3200/3200", 3) && hard("Ghoul 9300/9300", 1));
@@ -2204,6 +2293,31 @@ mod tests {
         assert_eq!([15_001, 15_000].map(|hp| blow(hp, 20_000, &team, [0, 1000], 45)), [Blow::Everybody, Blow::Volley], "a volley tells about everybody");
         assert_eq!([251, 250].map(|hp| blow(hp, 20_000, &team, [0, 200], 100)), [Blow::Volley, Blow::Weakest]);
         assert_eq!(blow(4_000_000_000, 4_000_000_000, &team, [0, 0], 45), Blow::Everybody);
+    }
+
+    #[test]
+    fn five_full_bursts_may_come_earlier_than_fewer() {
+        // Who only heals with it, or is not full, does not strike; nor more than an objective allows.
+        let team = fighters(&items(&["Rain LB100% 900/900 9 cmd=attack", "Rain LB100% 900/900 9 cmd=attack", "Rosa LB100% 900/900 9 cmd=attack", "Rain LB50% 900/900 9 cmd=attack"]));
+        let burst = |text: &str| vec![Skill { text: text.into(), lb: true, esper: false, mp: 0, magic: String::new() }];
+        let menus = HashMap::from([("Rain 900".to_string(), burst("wave damage to all enemies")), ("Rosa 900".into(), burst("restore hp for all allies"))]);
+        let quest = |goals: &[&str]| Quest { menus: menus.clone(), ..Quest::new("", goals.iter().map(|g| g.to_string()).collect()) };
+        assert_eq!([&[][..], &["use no more than 1 limit bursts"]].map(|g| salvo::together(&quest(g), &team)), [2, 1]);
+        let poison = Quest { menus: HashMap::from([("Rain 900".to_string(), burst("damage and poison all enemies"))]), ..Quest::new("", Vec::new()) };
+        assert_eq!(salvo::together(&poison, &team), 0, "one that poisons does not come before the end is sure");
+        let foe = |hp: u32| Enemy { at: (0.0, 0.0), name: "ochu".into(), hp, most: 100_000, target: true };
+        let holds = |full: usize, hp: u32, how: How| held(&foe(hp), &team, how, None, full);
+        assert_eq!([holds(5, 60_000, How::Burst), holds(5, 61_000, How::Burst), holds(4, 45_000, How::Burst), holds(4, 46_000, How::Burst)], [false, true, false, true]);
+        assert!(holds(5, 51_000, How::Magic));
+        // In a turn: so many tap their burst.
+        let fired = |full: usize, hp: u32| {
+            let units: Vec<String> = (0..5).map(|i| format!("Edgar LB{}% 900/900 30 cmd=attack", if i < full { 100 } else { 9 })).collect();
+            let q = Quest::new("", vec!["defeat ochu with a limit burst".into()]);
+            let taps = against(&format!("Ochu {hp}/100000"), &units.iter().map(String::as_str).collect::<Vec<_>>(), q, &Order { anyway: true, ..Order::default() }).0;
+            taps.iter().filter(|t| *t == "t 450 500").count()
+        };
+        assert_eq!([fired(5, 60_000), fired(5, 61_000), fired(4, 60_000), fired(4, 45_000)], [5, 0, 0, 4]);
+        assert!(held(&foe(60_000), &team, How::Burst, Some(50_000), 5), "what they surely take counts more");
     }
 
     #[test]
@@ -2341,6 +2455,83 @@ mod tests {
         s.play(&Order { party: Some(2), ..Order::default() });
         let taps: Vec<String> = asked.borrow().iter().flat_map(|a| a.split(';')).filter(|c| c.starts_with("t ")).map(String::from).collect();
         assert_eq!(taps, ["t 800 200", "t 450 1400"]);
+    }
+
+    #[test]
+    fn a_party_that_fits_the_objectives_is_looked_for() {
+        // The strongest one of those that fit; an empty one and one with too many do not.
+        let parties = |n: usize| [&["Rain lv 60", "Lasswell lv 60", "Fina lv 60", "Nichol lv 60"][..], &["Edgar lv 60", "Cecil lv 50"], &["Edgar lv 60", "Xiao lv 62"], &[], &["Rain lv 60", "Terra lv 60", "Kefka lv 60"]][n - 1];
+        const SUPPORT: &str = "SupportSelectScene 900 1600\n0 450 650 Miyuki lv 77\n1 450 700 Tiger 68 hp 2825 mp 186 atk 864 def 235 mag 103 spr 143\n2 450 1200 Depart without companion\n";
+        let play = |goal: &'static str, open: usize, wraps: bool, order: Order| {
+            let name = if goal == "no items" { "Fire Shrine" } else { "Earth Shrine" };
+            let list = format!("DungeonScene 900 1600\n0 90 90 return\n1 450 400 ★0/3 {name} energy 5 battles 3\n");
+            let first = list.clone();
+            let page = move |n: usize, helped: bool| {
+                let helper = if helped { "Miyuki lv 77" } else { "None" };
+                let units: String = parties(n).iter().enumerate().map(|(i, u)| format!("{} 450 {} {u}\n", i + 4, 400 + 50 * i)).collect();
+                format!("ReadyForMissionScene 900 1600\n0 90 90 return\n1 450 200 Party {n}\n2 100 200 mini_arrow_l\n3 800 200 mini_arrow_r\n{units}8 450 1000 Companion\n9 450 1040 {helper}\n10 450 1400 departure\n")
+            };
+            let state = std::cell::RefCell::new((list.to_string(), open, false));
+            let (mut s, asked) = crate::fake::game(&first, move |cmd| {
+                let (screen, n, helped) = &mut *state.borrow_mut();
+                if cmd.starts_with("goals ") {
+                    return format!("{goal}\n");
+                }
+                for tap in cmd.split(';').filter(|c| c.starts_with("t ")) {
+                    *screen = match tap {
+                        "t 450 400" => {
+                            let goals: String = goal.lines().map(|l| format!("2 450 300 {l} Potion x 1\n")).collect();
+                            format!("MissionChallengeScene 900 1600\n0 450 90 {name}\n1 450 150 mission +selected\n1 450 200 Initial Completion Reward\n{goals}4 450 1400 Next\n")
+                        }
+                        "t 450 1400" if screen.starts_with("Mission") => SUPPORT.into(),
+                        "t 90 90" => SUPPORT.into(),
+                        "t 450 1200" | "t 450 700" => {
+                            *helped = tap == "t 450 700";
+                            page(*n, *helped)
+                        }
+                        "t 100 200" | "t 800 200" => {
+                            *n = match (tap, *n) { ("t 100 200", 1) => 1, ("t 100 200", n) => n - 1, (_, 5) => if wraps { 1 } else { 5 }, (_, n) => n + 1 };
+                            page(*n, *helped)
+                        }
+                        "t 450 1400" => format!("{}departed with {n}{}\n", list.replace("0/3", "3/3") + "2 450 900 ", if *helped { " and Miyuki" } else { "" }),
+                        other => panic!("{other}"),
+                    };
+                }
+                screen.clone()
+            });
+            s.play(&order);
+            let taps = asked.borrow().iter().flat_map(|a| a.split(';').map(String::from).collect::<Vec<_>>()).filter(|c| c.ends_with(" 200") && c.starts_with("t ")).count();
+            (s.screen.lines().last().unwrap_or("").to_string(), taps)
+        };
+        for wraps in [false, true] {
+            assert_eq!(play("party of 2 or less", 1, wraps, Order::default()).0, "2 450 900 departed with 3 and Miyuki");
+        }
+        assert_eq!(play("party of 2 or less", 2, false, Order::default()), ("2 450 900 departed with 2 and Miyuki".into(), 0), "one that fits stays");
+        assert_eq!(play("party of 2 or less", 1, false, Order { anyway: true, ..Order::default() }), ("2 450 900 departed with 1 and Miyuki".into(), 0));
+        let before = |open| {
+            assert!(play("party of 2 or less", 1, false, Order::default()).0.contains("with 3"));
+            play("no items", open, false, Order::default()).0
+        };
+        play("party of 2 or less", 1, false, Order::default());
+        play("no items", 3, false, Order { party: Some(3), ..Order::default() });
+        assert!(play("no items", 3, false, Order::default()).0.contains("with 3"), "a party that was named stays");
+        assert_eq!([before(3), before(2), before(1)], [1, 2, 1].map(|n| format!("2 450 900 departed with {n} and Miyuki")), "the next quest has the own party again, unless another one was turned to");
+        assert_eq!(play("party of 3 or less (companion included)", 1, false, Order::default()).0, "2 450 900 departed with 3 and Miyuki", "with the companion, not the stronger one that fits only without");
+        // The same quest again keeps it: it may not have departed.
+        play("party of 2 or less", 1, false, Order::default());
+        assert!(play("party of 2 or less", 3, false, Order { anyway: true, ..Order::default() }).0.contains("with 3"));
+        // Who can do what is asked for comes before the stronger ones, as far as the menus are known.
+        let menus = HashMap::from([("Edgar 900", "Auto Crossbow Damage all enemies mp 3"), ("Xiao 900", "Kick Damage all enemies mp 9"), ("Cecil 900", "Cure Restore HP for one ally mp 3 white 1")].map(|(u, s)| (u.to_string(), skills(&items(&["mp 9", s])))));
+        std::fs::write(cached(KEPT), menus_text(&menus)).unwrap();
+        assert!(play("use magic\nparty of 2 or less", 1, false, Order::default()).0.contains("with 2"));
+        let mut thieves = menus.clone();
+        thieves.insert("Cecil 900".into(), skills(&items(&["mp 9", "Steal Steal an item from one enemy mp 4"])));
+        std::fs::write(cached(KEPT), menus_text(&thieves)).unwrap();
+        assert!(play("party of 2 or less", 1, false, Order { steal: true, ..Order::default() }).0.contains("with 2"), "nor without a thief when one is wanted");
+        std::fs::remove_file(cached(KEPT)).unwrap();
+        // With the companion each of them is too large, without it two fit.
+        assert_eq!(play("party of 2 or less (companion included)", 1, false, Order::default()).0, "2 450 900 departed with 3");
+        assert_eq!(play("miyuki in party (companion included)", 4, false, Order::default()).1, 0, "the companion is the one that is asked for");
     }
 
     #[test]
