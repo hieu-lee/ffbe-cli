@@ -948,7 +948,7 @@ fn timed_taps(finger: &mut Option<host::Finger>, taps: &[(f32, f32, u32)]) -> Re
     let unit = party(0x318).into_iter().find(|u| field && cipher(u + 0x6c0) > 0).unwrap_or(0);
     let counter = || rd::<u32>(unit + 0xf30);
     let points: Vec<(f32, f32)> = taps.iter().map(|t| (t.0, t.1)).collect();
-    let mut start = None;
+    let (mut start, turn) = (None, turn_count());
     let mut watch = Watch::new();
     let r = with_finger(finger, |j| {
         j.taps(&points, |i| {
@@ -984,12 +984,14 @@ fn timed_taps(finger: &mut Option<host::Finger>, taps: &[(f32, f32, u32)]) -> Re
             Ok(true)
         })
     });
-    // Until the attacks are over: a limit burst may hit seconds after all others.
+    // Until the attacks are over: a limit burst may hit seconds after all others, but not once the turn has ended, nor when
+    // the units that did not act have waited quietly for a while.
     const QUIET: Duration = Duration::from_millis(1700);
     const LONGEST: u32 = 660;
     let end = taps.last().map_or(0, |t| t.2) + LONGEST;
     let (tapped, mut moved, mut frame) = (Instant::now(), Instant::now(), 0);
-    while let Some((_, Some(c0))) = start.filter(|_| moved.elapsed() < QUIET || (frame < end && tapped.elapsed() < STALL && watch.left() > 0)) {
+    let going = |watch: &Watch, frame: u32| frame < end && tapped.elapsed() < STALL && watch.left() > 0 && waiting(&unit_states()) == 0;
+    while let Some((_, Some(c0))) = start.filter(|_| turn_count() == turn && (moved.elapsed() < QUIET || going(&watch, frame))) {
         let Some(now) = counter().filter(|_| class(scene()).ends_with("BattleScene")) else { break };
         frame = now.wrapping_sub(c0);
         if watch.look(frame) {
@@ -997,6 +999,7 @@ fn timed_taps(finger: &mut Option<host::Finger>, taps: &[(f32, f32, u32)]) -> Re
         }
         std::thread::sleep(Duration::from_millis(2));
     }
+    watch.look(frame); // the last blow may have ended the turn
     *HITS.lock().unwrap_or_else(|e| e.into_inner()) = watch;
     r
 }
@@ -1065,6 +1068,11 @@ fn battle_speed() -> Option<u32> {
 
 fn battle_manager() -> u64 {
     game_base().map_or(0, |b| p(b + BATTLE_STATE + 0x38))
+}
+
+/// How many turns, of the party and of the enemies, this wave has had. (BattleManager::getTurnCnt)
+fn turn_count() -> Option<i32> {
+    rd(game_base()? + BATTLE_STATE + 0x104)
 }
 
 /// Battle units in party order: the player's (`party` 0x310) or the foes' (0x318).
@@ -2061,6 +2069,11 @@ fn still(a: &str, b: &str) -> bool {
     a == b || a.lines().count() == b.lines().count() && a.lines().zip(b.lines()).all(same)
 }
 
+/// Whether the screen has a button that answers a question.
+fn asks(screen: &str) -> bool {
+    screen.lines().skip(1).filter_map(|l| l.splitn(4, ' ').nth(3)).any(|l| ["yes", "no", "cancel"].contains(&&*l.to_lowercase()))
+}
+
 /// Whether an item is there on the screen, or a few pixels beside it, as a button can float.
 fn shows(screen: &str, (x, y): (f32, f32)) -> bool {
     let near = |v: Option<&str>, to: f32| v.and_then(|v| v.parse::<f32>().ok()).is_some_and(|v| (v - to).abs() < 12.0);
@@ -2426,6 +2439,18 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         ("goals", _) => data::objectives(cmd[5..].trim()),
         ("own", _) => data::own(cmd[3..].trim()),
         ("held", _) => held(&party(0x310), &data::Db::kept(&host::package_dir())),
+        // Tap only while this page takes input: its numbers may still count, but no other page is on its way, on which the tap
+        // would press something, and no question has opened, which is the player's.
+        ("past", [x, y]) => {
+            let page = cmd.split_whitespace().nth(1).unwrap_or("").to_string();
+            let here = || class(scene()).trim_start_matches(|c: char| c.is_ascii_digit()) == page;
+            let t = Instant::now();
+            while here() && !accepts_input() && t.elapsed() < Duration::from_secs(20) {
+                stay();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if here() && accepts_input() && !asks(&snapshot(View::Screen)) { gesture(finger, (*x, *y), (*x, *y), 60) } else { String::new() }
+        }
         // Tap an arrow so often, each time when the row behind it stands still and the arrow shows again.
         ("again", [x, y, n]) => {
             for _ in 0..(*n as u32).min(100) {
@@ -2687,7 +2712,7 @@ fn answer(s: std::net::TcpStream, line: &str, server: &std::sync::Arc<Server>, f
         let failed = r.starts_with('!');
         out += &r;
         if failed {
-            if cmd.split(' ').next().is_some_and(|c| ["t", "s", "x", "k", "again", "mv", "g", "to", "num", "tour", "visit", "talk"].contains(&c)) {
+            if cmd.split(' ').next().is_some_and(|c| ["t", "s", "x", "k", "again", "past", "mv", "g", "to", "num", "tour", "visit", "talk"].contains(&c)) {
                 out += &with_info(snapshot(View::Screen));
             }
             break;
@@ -3664,6 +3689,12 @@ mod tests {
         let term = std::hint::black_box(&mut term);
         (term[0x38 / 4], term[0x48 / 4]) = (0, 40);
         assert_eq!(told(&unit), "50 3  | 2 Fire | 6 \n", "several skills");
+    }
+
+    #[test]
+    fn a_question_is_known_by_its_buttons() {
+        let page = |button: &str| format!("BattleGameOverScene 900 1600\n0 450 300 Continue?\n1 650 900 {button}\n");
+        assert_eq!(["Yes", "no", "Next", "No. 970 Player"].map(|b| asks(&page(b))), [true, true, false, false]);
     }
 
     #[test]

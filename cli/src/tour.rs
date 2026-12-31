@@ -443,7 +443,7 @@ mod tests {
         ]);
         s.tour("", false);
         let asked = asked.borrow();
-        assert!(asked[3].contains("t 450 1280"), "the result is tapped on: {asked:?}");
+        assert!(asked[3].contains("past EncountBattleScene 450 1280"), "the result is tapped on: {asked:?}");
         assert_eq!(said(), ["chest at 61,41: Potion obtained."], "only after the fight");
         assert_eq!(asked[5..], ["visit no no;tour", "visit no no 61,41;tour c1", "tour", "tour"], "no try was used up");
     }
@@ -471,7 +471,7 @@ mod tests {
             ("tour story", _) => SCENE.into(),
             (c, 0) if c.starts_with("visit no yes") => format!("!no map to walk on is open\n{WON}"),
             (c, n) => {
-                after.set(n + u32::from(c.contains("t 450 1400"))); // on from the results
+                after.set(n + u32::from(c.contains(" 450 1400"))); // on from the results
                 match (c.contains("tour"), after.get()) {
                     (true, _) => format!("!no map to walk on is open\n{AREA}"),
                     (false, 0) => WON.into(),

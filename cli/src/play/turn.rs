@@ -299,14 +299,13 @@ impl Session {
                 }
                 Err(why) => return Err(why),
             };
-            if self.choose(q, f, &skill) {
-                return Ok(skill);
-            }
-            if q.menus.contains_key(&f.name) {
-                return Err("it cannot be chosen now, for example for want of MP".into());
+            match self.choose(q, f, &skill) {
+                Ok(()) => return Ok(skill),
+                Err(why) if again || q.menus.contains_key(&f.name) => return Err(why.into()),
+                Err(_) => {}
             }
         }
-        Err("its row does not come into view".into())
+        unreachable!("the second round returns")
     }
 
     /// What this turn takes from its target, and whether that is all of it: no esper, item or unknown skill, no break or boost, and

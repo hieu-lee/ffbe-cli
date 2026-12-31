@@ -872,7 +872,9 @@ impl Session {
         // gets one more settle before giving up. A summon plays on at each tap, up to the
         // whole list of its results.
         let (mut waited, mut silent) = (false, 0);
-        let (results, mut same) = (results(&self.screen) || arena_results(&self.screen), 0);
+        // A page of results that has not changed for so long does not go on.
+        const STUCK: Duration = Duration::from_secs(4);
+        let (results, mut same, mut since) = (results(&self.screen) || arena_results(&self.screen), 0, std::time::Instant::now());
         for step in 0..200 {
             let items = parse_screen(&self.screen);
             let at = |what: &str| items.iter().find(|i| i.3 == what).map(|i| (i.1, i.2));
@@ -905,15 +907,20 @@ impl Session {
                 continue;
             }
             if results {
-                let Some((x, y)) = past_results(&self.screen).filter(|_| same < 4) else { break };
+                let Some((x, y)) = past_results(&self.screen).filter(|_| same < 4 || since.elapsed() < STUCK) else { break };
                 let before = self.screen.clone();
-                // The next page gets its tap as soon as it is drawn; the last one settles below.
-                let settle = if arena_results(&self.screen) { SETTLE } else { "d 60 3000 1000" };
-                let out = self.dev.agent(&format!("m;t {x} {y};{settle}"));
+                // A page gets its tap as soon as it takes one: that ends the count of its numbers, and the next one leads on.
+                // The last page settles below.
+                let page = before.split(' ').next().unwrap_or("");
+                let tap = if arena_results(&before) { format!("t {x} {y};{SETTLE}") } else { format!("past {page} {x} {y};d 60 500 300") };
+                let out = self.dev.agent(&format!("m;{tap}"));
                 (self.ran, self.live) = (true, false);
                 self.waiting = None;
                 self.accept(out);
                 same = if self.screen == before { same + 1 } else { 0 };
+                if same == 0 {
+                    since = std::time::Instant::now();
+                }
                 continue;
             }
             if !talks(&items) {
@@ -1427,6 +1434,25 @@ mod tests {
         assert_eq!(at("GateMissionScene 900 1600\n0 90 270 return\n"), None);
         assert_eq!(at("EncountBattleScene 900 1600\n0 450 200 battle_result\n1 450 500 Potion x 1\n"), Some((450.0, 1280.0)));
         assert_eq!(at("EncountBattleScene 900 1600\n0 700 1540 menu\n"), None, "the fight goes on");
+    }
+
+    #[test]
+    fn a_page_of_results_is_not_waited_for_while_its_numbers_count() {
+        let count = std::cell::Cell::new(0);
+        let (mut s, asked) = fake::game("ResultSummaryScene 900 1600\n0 450 90 gil 0\n1 450 1500 Next\n", move |_| {
+            count.set(count.get() + 1);
+            match count.get() {
+                // The server takes its time: the page stays for more looks than a stuck one had.
+                n @ 1..=8 => format!("ResultSummaryScene 900 1600\n0 450 90 gil {}\n1 450 1500 Next\n", n.min(2)),
+                9 => "ResultUnitExpScene 900 1600\n0 450 90 Results\n".into(),
+                10 => "ResultFriendRequestPopupScene 900 1600\n0 450 700 Send a request?\n1 250 900 no\n2 650 900 yes\n".into(),
+                _ => "ResultFriendRequestPopupScene 900 1600\n0 250 900 no\n1 650 900 yes\n".into(),
+            }
+        });
+        s.go_on();
+        let summary = "m;past ResultSummaryScene 450 1500;d 60 500 300";
+        assert_eq!(asked.borrow()[..9], [summary; 9]);
+        assert_eq!(asked.borrow()[9..], ["m;past ResultUnitExpScene 450 1280;d 60 500 300", SETTLE], "the question stays open");
     }
 
     #[test]

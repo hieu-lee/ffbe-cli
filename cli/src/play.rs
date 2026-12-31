@@ -235,12 +235,13 @@ fn entries(items: &Items) -> Vec<(&str, Skill)> {
     let from = choices(items).unwrap_or(items.len());
     // Where the list goes over its edge, the kind of a spell can stand there without its row: not the kind of the one above.
     let kind = |at: usize| items.get(at + 1).filter(|k| (k.2 - items[at].2).abs() < 75.0).map(|i| i.3.as_str()).filter(|l| l.split_once(' ').is_some_and(|(k, n)| ["black", "white", "green"].contains(&k) && n.parse::<u32>().is_ok()));
-    // The MP of the unit, over which a row lies there, can stand in the middle of it: "Water 147 Water damage .. mp 3".
+    // The MP of the unit, over which a row lies there, can stand in the middle of it: "Water 147 Water damage .. mp 3", or
+    // before it.
     let own = items[..from].last().map_or(String::new(), |mp| mp.3.replacen("mp", "", 1) + " ");
     (from..items.len()).filter_map(|at| {
         let label = items[at].3.as_str();
         let end = label.rfind(" mp ").or(label.rfind("+LB")).unwrap_or(0);
-        let clean = label[..end].replacen(&own, " ", 1) + &label[end..];
+        let clean = format!(" {}", label[..end].trim_start_matches('~')).replacen(&own, " ", 1).trim_start().to_string() + &label[end..];
         Some((label, skill(&kind(at).map_or(clean.clone(), |k| format!("{clean} {k}")))?))
     }).collect()
 }
@@ -275,10 +276,20 @@ fn kept_menus() -> HashMap<String, Vec<Skill>> {
     menus_kept(&std::fs::read_to_string(cached(KEPT)).unwrap_or_default())
 }
 
+/// Whether the first is the second one without its kind.
+fn part(a: &Skill, b: &Skill) -> bool {
+    a.magic.is_empty() && !b.magic.is_empty() && b.text.strip_prefix(a.text.as_str()).is_some_and(|rest| rest.starts_with(' '))
+}
+
+/// The row of a skill on the page: whether it is grey, and where it is.
+fn row_of_skill(items: &Items, skill: &Skill) -> Option<(bool, (f32, f32))> {
+    let label = entries(items).into_iter().find(|e| e.1 == *skill || part(&e.1, skill))?.0;
+    items.iter().find(|i| i.3 == label).map(|i| (label.starts_with('~'), (i.1, i.2)))
+}
+
 /// Add what this page of a menu has. The kind of a spell can be missing at the edge of a page ("fira .. mp 9", and on the
 /// next page "fira .. mp 9 black 2"): then the whole one counts.
 fn collect(all: &mut Vec<Skill>, page: Vec<Skill>) {
-    let part = |a: &Skill, b: &Skill| a.magic.is_empty() && !b.magic.is_empty() && b.text.strip_prefix(a.text.as_str()).is_some_and(|rest| rest.starts_with(' '));
     for s in page {
         if !all.iter().any(|a| *a == s || part(&s, a)) {
             all.retain(|a| !part(a, &s));
@@ -1850,19 +1861,25 @@ impl Session {
         }
     }
 
+    /// All rows of the open list that are drawn, and where the list begins when it can have more.
+    fn rows(&self) -> (Items, Option<f32>) {
+        let (mut rows, top) = drawn(&self.dev.agent("a"));
+        if let Some(top) = top {
+            // A row that has gone over the top of the list lies over what stands there, as the MP of the unit.
+            let mut all = parse_screen(&self.screen);
+            all.retain(|i| i.2 < top);
+            all.extend(rows.into_iter().filter(|i| i.2 >= top));
+            rows = all;
+        }
+        (rows, top)
+    }
+
     /// Look through the open list, page by page in these directions, until `find` has what it wants. A list draws only
     /// the rows near the screen.
     fn through<T>(&mut self, pages: [&str; 2], mut find: impl FnMut(&Items) -> Option<T>) -> Option<T> {
         for page in pages {
             for _ in 0..60 {
-                let (mut rows, top) = drawn(&self.dev.agent("a"));
-                if let Some(top) = top {
-                    // A row that has gone over the top of the list lies over what stands there, as the MP of the unit.
-                    let mut all = parse_screen(&self.screen);
-                    all.retain(|i| i.2 < top);
-                    all.extend(rows.into_iter().filter(|i| i.2 >= top));
-                    rows = all;
-                }
+                let (rows, top) = self.rows();
                 if let Some(found) = find(&rows) {
                     return Some(found);
                 }
@@ -1927,7 +1944,7 @@ impl Session {
 
     /// Choose a skill in the menu of a unit, and the ally for whom it is.
     fn prepare(&mut self, q: &mut Quest, f: &Fighter, skill: &Skill) -> bool {
-        let there = self.choose(q, f, skill);
+        let there = self.choose(q, f, skill).is_ok();
         if there {
             self.ally(&skill.text);
         }
@@ -1935,20 +1952,49 @@ impl Session {
     }
 
     /// Tap a skill in the menu of a unit. A menu that has it no more is forgotten, to be read anew.
-    fn choose(&mut self, q: &mut Quest, f: &Fighter, skill: &Skill) -> bool {
+    fn choose(&mut self, q: &mut Quest, f: &Fighter, skill: &Skill) -> Result<(), &'static str> {
         self.menu(f.at);
-        let row = self.through(["page 1", "page -1"], |rows| entries(rows).into_iter().find(|e| e.1 == *skill).map(|e| e.0.to_string()));
-        let gone = row.is_none(); // not only disabled for now
-        let at = row.filter(|r| !r.starts_with('~')).and_then(|r| self.show_row(&r));
-        let Some(at) = at else {
-            if gone {
-                q.menus.remove(&f.name);
+        let mut why = "it cannot be chosen now, for example for want of MP";
+        // The rows can be drawn before the game has looked what the unit can use.
+        for again in [false, true] {
+            match self.through(["page 1", "page -1"], |rows| row_of_skill(rows, skill).map(|r| r.0)) {
+                Some(true) if again => {}
+                Some(true) => self.look_again(),
+                Some(false) => match self.show_skill(skill) {
+                    Some(at) => {
+                        self.tap(at);
+                        return Ok(());
+                    }
+                    None => {
+                        why = "its row does not come into view";
+                        break;
+                    }
+                },
+                None => {
+                    q.menus.remove(&f.name);
+                    why = "it is in the menu no more";
+                    break;
+                }
             }
-            self.close_menu();
-            return false;
-        };
-        self.tap(at);
-        true
+        }
+        self.close_menu();
+        Err(why)
+    }
+
+    /// Scroll to a skill in the open menu. Its label changes on the way: at the edge the kind of a spell is missing, and at the
+    /// top the MP of the unit stands in the middle of it.
+    fn show_skill(&mut self, skill: &Skill) -> Option<(f32, f32)> {
+        let mut last = None;
+        loop {
+            if let Some((_, at)) = row_of_skill(&parse_screen(&self.screen), skill) {
+                return Some(at);
+            }
+            let at = row_of_skill(&self.rows().0, skill)?.1;
+            if last.replace(at) == Some(at) {
+                return None; // the end of the list
+            }
+            self.scroll(&format!("pan {} {}", at.0, at.1));
+        }
     }
 
     /// Does the battle take commands, without talk before them?
@@ -2434,6 +2480,7 @@ mod tests {
         let edge = |rows: &str| skills(&parse_screen(&format!("BattleAbilityMenuScene 900 1600\n0 450 200 mp 147\n{rows}"))).into_iter().map(|s| (s.text, s.magic)).collect::<Vec<_>>();
         assert_eq!(edge("1 450 400 Auto Crossbow Damage all enemies mp 3\n2 180 520 green 3\n"), [("auto crossbow damage all enemies mp 3".into(), "".into())]);
         assert_eq!(edge("1 450 400 Water 147 Water damage to one enemy mp 3\n2 180 440 black 1\n"), [("water water damage to one enemy mp 3 black 1".into(), "black".into())]);
+        assert_eq!(edge("1 450 400 ~147 Water Water damage to one enemy mp 3 black 1\n")[0].0, "water water damage to one enemy mp 3 black 1", "before a grey one");
         assert_eq!(edge("1 450 400 Mugen 147 Damage all enemies +LB\n")[0].0, "mugen damage all enemies +lb");
         let page = |l: &str| skills(&items(&["mp 9", l]));
         for order in [["fira burns mp 9", "fira burns mp 9 black 2"], ["fira burns mp 9 black 2", "fira burns mp 9"]] {
@@ -2443,6 +2490,44 @@ mod tests {
         }
         let gone = Skill { text: "blizzard".into(), ..first };
         assert!(!s.prepare(&mut q, &team[0], &gone) && q.menus.is_empty(), "forgotten, to be read anew");
+    }
+
+    #[test]
+    fn a_row_is_shown_though_its_label_changes_on_the_way() {
+        let battle = "WaveBattleScene 900 1600\n0 450 300 Jelly 90/90 +target\n1 100 1200 Shantotto LB0% 1664/1664 190 cmd=attack\n9 700 1540 auto\n";
+        let stonga = skill("Stonga Earth damage to all enemies mp 20 black 6").unwrap();
+        // Below the edge the kind is missing; in view it is there, or the MP of the unit stands in the label. `grey`: so many looks.
+        let choose = |shown: &'static str, grey: u32| {
+            let (open, near, looks) = (std::cell::Cell::new(false), std::cell::Cell::new(false), std::cell::Cell::new(0));
+            let (mut s, asked) = crate::fake::game(battle, move |cmd| {
+                open.set(open.get() && !["Key(4)", "t 450"].iter().any(|c| cmd.contains(c)) || cmd.contains("s 100 1200"));
+                near.set(near.get() || cmd.contains("pan 450 1700"));
+                let fire = "1 450 400 Fire Fire damage to one enemy mp 3 black 1\n";
+                let row = match (near.get() && !shown.is_empty(), cmd) {
+                    (false, "a") => "2 450 1700 Stonga Earth damage to all enemies mp 20\n".to_string(),
+                    (false, _) => String::new(),
+                    (true, _) => format!("2 450 900 {shown}\n"),
+                };
+                looks.set(looks.get() + u32::from(cmd == "a"));
+                let row = if looks.get() <= grey { row.replace("Stonga", "~Stonga") } else { row };
+                match (open.get(), cmd) {
+                    (true, "a") => format!("BattleAbilityMenuScene 900 1600 list 300 1500\n0 450 200 mp 190\n{fire}{row}"),
+                    (true, _) => format!("BattleAbilityMenuScene 900 1600\n0 450 200 mp 190\n{fire}{row}"),
+                    _ => battle.into(),
+                }
+            });
+            let team = fighters(&parse_screen(battle));
+            let chosen = s.choose(&mut Quest::new("", Vec::new()), &team[0], &stonga);
+            let tapped = asked.borrow().iter().any(|a| a.contains("t 450 900"));
+            (chosen, tapped)
+        };
+        for shown in ["Stonga Earth damage to all enemies mp 20 black 6", "Stonga 190 Earth damage to all enemies mp 20 black 6", "190 Stonga Earth damage to all enemies mp 20"] {
+            assert_eq!(choose(shown, 0), (Ok(()), true), "{shown}");
+        }
+        assert_eq!(choose("Stonga Earth damage to all enemies mp 20 black 6", 1), (Ok(()), true), "grey only at first");
+        assert_eq!(choose("Stonga Earth damage to all enemies mp 20 black 6", 9), (Err("it cannot be chosen now, for example for want of MP"), false));
+        assert_eq!(choose("", 0), (Err("its row does not come into view"), false), "the list does not move");
+        assert_eq!(choose("Aero Wind damage to one enemy mp 3 black 2", 0), (Err("its row does not come into view"), false));
     }
 
     #[test]
