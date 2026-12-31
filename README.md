@@ -41,7 +41,7 @@ WaveBattle
 | make units and parties stronger | `gear` `party` `level` `awaken` `esper` |
 | plan an attack | `chain` `sim` `opt` |
 | look something up | `i` `own` `st` |
-| keep an eye on the account | `mon` |
+| keep an eye on the account | `mon` `ranking` |
 | work on this program | `raw` `pull` |
 
 A command that plays or looks at the game first launches it if it is not running, and starts or
@@ -49,13 +49,13 @@ replaces the agent when needed. Lookups (`i`, `own`, `st`, `opt`, `chain`, `sim`
 read its files. In the emulator they need the running game. Errors print one `!message` line and exit with status 1. When the run fetched a
 live screen (for example after earlier steps, or while looking up a text target), that
 screen follows and becomes the one ids refer to. `i`, `own`, `st`, `opt`, `chain`, `sim`, `mon`, `hits`,
-`map`, `raw` and `pull` print other output and
+`map`, `ranking`, `raw` and `pull` print other output and
 end the run; if steps ran before them, the screen comes first.
 
 `mon` starts nothing either: when it cannot see Home, it tells its last reading, in which only the orbs go on by the clock
 and a new day of FFBE ReVision ends the finished quests (an emulator has to run).
 
-Several calls can run at the same time: lookups (`i`, `own`, `st`, `opt`, `chain`, `sim`, `mon`) and looks at the game (`s`, `map`,
+Several calls can run at the same time: lookups (`i`, `own`, `st`, `opt`, `chain`, `sim`, `mon`, `ranking`) and looks at the game (`s`, `map`,
 `hits`, `raw`, `tour plan`) never wait for a call that plays, and do not slow it down. Calls that touch the game go one after the other:
 a second one waits up to 20 seconds, then it ends with an error that names the call that holds the game.
 
@@ -296,6 +296,22 @@ Monday. What `mon date` noted stands in `mon-dates` beside the last screen (`FFB
 `unused:` lines tell what stands there for nothing in FFBE ReVision while it runs: Megacites for an esper below its highest
 level, and units whose materials and gil for the next awakening are there. The items come from the game, the levels from the
 last page of each unit or esper that was open (`grown` beside the last screen): one that was never open is not named.
+
+`ffbe ranking` tells the places in the arena of FFBE ReVision from a copy, so also in the middle of a fight:
+
+```
+No. 5 Top 1% s0mple 373,215 points
+as of 13:16, 12min ago
+record: 377,215 points, 41 wins in 45 fights, 3 in a row, first seen 13:26, 2min ago
+    1 1,234,567 Ann Lee
+    5 373,215 s0mple (you)
+the week ends Fri 00:59 here, in 11h
+```
+
+The game drops the list when the arena is left. So the agent looks at its memory each second and keeps what it finds in
+`ffbe-cli-ranking.txt`, in the folder with the tables of the game. It has to run when the list comes, as it does after any command
+that plays or looks. `ffbe ranking live` lets the game send its own request for the list first (`src/ranking.cpp` of the PC version):
+one for each call and never two within a minute. `not live: ..` tells why there is no new list. `before 13:16` = the list was there already when it began to look. The record can be newer than the list.
 
 ### Objectives of a quest
 

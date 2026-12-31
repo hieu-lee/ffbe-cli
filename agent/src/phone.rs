@@ -227,6 +227,15 @@ pub fn now() -> u64 {
     now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
+/// The arena is only in FFBE ReVision.
+pub fn ranking_state() -> u32 {
+    0
+}
+
+pub fn ask_ranking() -> Result<(), String> {
+    Err("only the PC version can".into())
+}
+
 /// FFBE ReVision is played in its Windows version only.
 pub fn online() -> bool {
     false

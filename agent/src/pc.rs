@@ -271,6 +271,19 @@ pub fn key(code: u32) -> String {
     r.map_or_else(|e| format!("!key: {e}\n"), |()| String::new())
 }
 
+/// Both the message that asks the game for the places in the arena and the property that tells how that went (ranking.cpp of the
+/// PC version).
+const RANKING: &str = "ExviusRanking";
+
+/// How many messages came, and in the lowest four bits how the last one went; 0 when the game takes none.
+pub fn ranking_state() -> u32 {
+    unsafe { GetPropW(game().window as _, wide(RANKING).as_ptr()) as u32 }
+}
+
+pub fn ask_ranking() -> Result<(), String> {
+    post(unsafe { RegisterWindowMessageW(wide(RANKING).as_ptr()) }, 0, 0)
+}
+
 /// Hands touches to the game, as this message.
 pub struct Finger { message: u32 }
 

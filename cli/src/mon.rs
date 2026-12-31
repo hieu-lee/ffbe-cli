@@ -6,7 +6,7 @@ use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Seconds since 1970.
-type Time = u64;
+pub type Time = u64;
 const HOUR: Time = 3600;
 const DAY: Time = 24 * HOUR;
 
@@ -142,7 +142,7 @@ fn period(at: Time, days: u64) -> u64 {
 }
 
 /// "2027-01-09T20:00" or "2027-01-09" in a zone so many seconds east of Greenwich.
-fn date(s: &str, zone: i64) -> Option<Time> {
+pub fn date(s: &str, zone: i64) -> Option<Time> {
     let (day, clock) = s.split_once('T').unwrap_or((s, "0:00"));
     let day: Vec<i64> = day.split('-').map(|n| n.parse().ok()).collect::<Option<_>>()?;
     let [y, m @ 1..=12, d @ 1..=31] = day[..] else { return None };
@@ -154,19 +154,25 @@ fn date(s: &str, zone: i64) -> Option<Time> {
     (days * DAY as i64 + (h * 60 + min) * 60 - zone).try_into().ok()
 }
 
+/// The time, and the zone of this PC.
+pub fn here() -> (Time, i64) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    (now, Command::new("date").arg("+%z").output().map_or(0, |o| zone(&String::from_utf8_lossy(&o.stdout))))
+}
+
 /// Seconds east of Greenwich, from "+0100".
 fn zone(s: &str) -> i64 {
     let n: i64 = s.trim().parse().unwrap_or(0);
     (n / 100 * 60 + n % 100) * 60
 }
 
-fn clock(at: Time, zone: i64) -> String {
+pub fn clock(at: Time, zone: i64) -> String {
     let minutes = (at as i64 + zone).rem_euclid(DAY as i64) / 60;
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 /// "3d 4h", "2h", "40min".
-fn span(seconds: u64) -> String {
+pub fn span(seconds: u64) -> String {
     match seconds {
         s if s >= DAY => format!("{}d {}h", s / DAY, s % DAY / HOUR),
         s if s >= HOUR => format!("{}h", s / HOUR),
@@ -227,8 +233,7 @@ fn read_dates(text: &str) -> Vec<(Time, String)> {
 
 /// `mon`, `mon done KEY`, `mon date WHEN TEXT`: what to print, or what is wrong. `ask`: the agent of the running game, else nothing.
 pub fn mon(words: &[&str], ask: &dyn Fn(&str) -> String) -> Result<String, String> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let zone = Command::new("date").arg("+%z").output().map_or(0, |o| zone(&String::from_utf8_lossy(&o.stdout)));
+    let (now, zone) = here();
     let file = |name: &str| std::fs::read_to_string(cached(name)).unwrap_or_default();
     let keep = |name: &str, text: String| std::fs::write(cached(name), text).map_err(|e| format!("mon: {}: {e}", cached(name).display()));
     let (mut done, mut dates) = (read_done(&file("mon-done")), read_dates(&file("mon-dates")));

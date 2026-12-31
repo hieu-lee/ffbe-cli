@@ -10,6 +10,7 @@ mod fx;
 mod map;
 mod monster;
 mod opens;
+mod ranking;
 #[cfg(windows)]
 pub mod pc;
 #[cfg(not(windows))]
@@ -2478,6 +2479,8 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         ("i", _) => data::info(cmd[1..].trim()),
         // What stands behind it is not to wait for the lookups of others (see `way`).
         ("ahead", _) => String::new(),
+        ("ranking", _) if a.next() == Some("ask") => ranking::ask(),
+        ("ranking", _) => ranking::copy(),
         ("stock", _) => tour::stock(),
         ("grow", _) => tour::grow(cmd[4..].trim()),
         ("board", _) => data::board(cmd[5..].trim()),
@@ -2584,6 +2587,7 @@ fn port_of(folder: &str) -> u16 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Way {
     /// From the tables only: by a few threads of low priority, so that many of them do not slow the game down.
+    /// `ranking` also looks at the places that the game holds, and `ranking ask` sends it a message that is no input.
     Data,
     /// From the tables too, but `play` waits for it in a fight: not behind the others. `held` also reads the units of the
     /// game; it is here for the names, which this thread keeps (`Db::kept`).
@@ -2601,7 +2605,7 @@ fn way(line: &str) -> Way {
         let words: Vec<&str> = cmd.split_whitespace().collect();
         match words[..] {
             ["q"] => Way::Quit,
-            ["i" | "own" | "st" | "opt" | "chain" | "taps" | "sim" | "board" | "grow", ..] => Way::Data,
+            ["i" | "own" | "st" | "opt" | "chain" | "taps" | "sim" | "board" | "grow" | "ranking", ..] => Way::Data,
             ["goals" | "ahead" | "held", ..] => Way::Plan,
             // With a third number `d` waits for the effect of an input.
             ["d", ..] if words.len() > 3 => Way::Act,
@@ -2629,7 +2633,7 @@ static ACTS: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new
 
 /// One request per connection: ';'-separated commands in, their replies out (on an error:
 /// the error, then the current screen). "q" stops the server so that a newer agent can
-/// take the port. This thread does all that touches the game. `halves`: see `Server`.
+/// take the port. This thread does all input to the game. `halves`: see `Server`.
 fn serve(port: u16, halves: bool) {
     std::panic::set_hook(Box::new(|i| *PANIC.lock().unwrap_or_else(|e| e.into_inner()) = i.to_string()));
     let Ok(l) = TcpListener::bind(("127.0.0.1", port)) else { return };
@@ -2691,6 +2695,10 @@ fn serve_on(l: TcpListener, halves: bool, patience: Duration) {
                 }
             }
         });
+        if host::online() {
+            let server = server.clone();
+            thread(threads, move || ranking::watch(|| !server.ends.load(std::sync::atomic::Ordering::Relaxed)));
+        }
         host::priority(true);
         let mut finger = None;
         while let Ok(job) = act.recv() {
@@ -2853,6 +2861,7 @@ mod tests {
     #[test]
     fn a_lookup_needs_no_game_and_nothing_else_goes_that_way() {
         assert!(lookup("i rain\n").starts_with("!no game tables"));
+        assert!(lookup("ranking").starts_with("!only FFBE ReVision"));
         assert_eq!(["t 1 2", "i rain;t 1 2", "g 3 4", "q"].map(lookup), ["!no lookup\n"; 4]);
     }
 

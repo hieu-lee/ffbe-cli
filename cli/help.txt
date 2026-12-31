@@ -165,6 +165,16 @@ Keep an eye on the account:
               open, else tells the last reading, with the orbs that came since (to home mon = read it now,
               also after orbs were spent or something was claimed)
  mon done KEY   a daily task is done; mon date 2027-01-09T20:00 TEXT = remind of something that ends or begins
+ ranking      FFBE ReVision: your place in the arena, points and wins, the other players that the game was told of
+              (the first ones and those next to you), and the end of the week, with the age of all that (last).
+              It only looks at what the server told the game last, also while a fight or another call runs: it
+              sends nothing and taps nothing. The page of the arena brings new places when it opens, and so does
+              the end of each arena fight; Home asks for none of it. Without the game it tells the last copy
+ ranking live   the same, but first the game sends ONE request to its server, the one of its page of the ranking,
+              which only reads. No page changes and taps go on. It is not sent again when it fails, not within a
+              minute after the last one, and not while a page with a ranking or the end of an arena fight is open;
+              then the copy is told, and why it is not live. Needs a ReVision.exe that can do that, and the agent
+              beside the game (s starts it)
 
 Work on this program:
  raw          debug node dump (last)
@@ -176,8 +186,8 @@ T = id from the last printed screen | x,y | label text (case-insensitive; exact,
 (last) = nothing can follow in the same call, also not after play arena party i own st opt chain sim.
 -c  show item centers (x y); the screen counts as 900 wide at any size, or 1800 in the wide picture of the PC
     version
-Lookups (i own st opt chain sim) never start the game; only in the emulator they need it. They, mon and looks
-    (s map hits raw, tour plan) may run beside a call that plays; of two that touch the game the second one
-    waits up to 20 s.
+Lookups (i own st opt chain sim) never start the game; only in the emulator they need it. They, mon, ranking
+    and looks (s map hits raw, tour plan) may run beside a call that plays; of two that touch the game the
+    second one waits up to 20 s.
 Output: scene, then 'id label' top-to-bottom; '~' disabled, '»' dialog, '?x,y' unlabeled button, [name]
     picture/sprite, LBn% limit gauge, +word panel state, (on)/(off) a mark to tap.
