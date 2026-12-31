@@ -143,7 +143,7 @@ fn goals(lines: &[&str], known: &str) -> Vec<String> {
 
 /// A label as it is compared: in lower case, and with the apostrophe of the keyboard, as the objectives
 /// come. The game writes a curly one.
-fn plain(s: &str) -> String {
+pub fn plain(s: &str) -> String {
     s.replace('\u{2019}', "'").to_lowercase()
 }
 
@@ -326,6 +326,20 @@ fn banned(goals: &[String], s: &Skill) -> bool {
 /// something else, or must not fall yet.
 fn poisons(s: &Skill) -> bool {
     s.text.contains("poison") && s.text.contains("enem") && !s.text.contains("cure")
+}
+
+/// The units whose menus are known that can poison an enemy, with what: "Edgar (bio blaster)".
+pub fn poisoners() -> Vec<String> {
+    // The name of a skill ends where the game's words for its effect begin.
+    let told = |w: &str| ["deal", "damage", "chance", "inflict", "poison", "physical", "magic", "attack"].contains(&w) || ELEMENTS.contains(&w);
+    let name = |s: &Skill| s.text.split(' ').enumerate().take_while(|(n, w)| *n == 0 || !told(w)).map(|w| w.1).collect::<Vec<_>>().join(" ");
+    let mut all: Vec<String> = kept_menus().iter().filter_map(|(unit, menu)| {
+        let skills: Vec<String> = menu.iter().filter(|s| poisons(s)).map(name).collect();
+        (!skills.is_empty()).then(|| format!("{} ({})", unit.rsplit_once(' ').map_or("", |n| n.0), skills.join(", ")))
+    }).collect();
+    all.sort();
+    all.dedup();
+    all
 }
 
 /// These objectives, and no skill that poisons.
@@ -1066,6 +1080,7 @@ impl Session {
                     if order.plan {
                         println!("{name}");
                         outlook(&goals, &kept_menus()).iter().for_each(|l| println!("- {l}"));
+                        self.poison_of(&goals).iter().for_each(|l| println!("- {l}"));
                         return name;
                     }
                     let read: Vec<Goal> = goals.iter().map(|g| goal(g)).collect();
@@ -1175,6 +1190,19 @@ impl Session {
         let mut quest = Quest::new("the exploration", Vec::new());
         quest.walk.won = true;
         self.one(&Order::default(), &[], Some(quest));
+    }
+
+    /// Whether poison works on the enemies that have to fall in a certain way. A quest does not tell which version of them comes.
+    fn poison_of(&self, goals: &[String]) -> Vec<String> {
+        let wants = Quest::new("", goals.to_vec()).wants;
+        if kills(&wants).next().is_none() || self.dev.other().is_none() {
+            return Vec::new();
+        }
+        let of = |who: &String| {
+            let hardest = self.monster(who, None).filter(|m| plain(&m.name) == *who)?;
+            Some(format!("{who}, in its hardest version: {}", self.poison(&hardest)?))
+        };
+        kills(&wants).filter_map(|(who, _)| of(who)).collect()
     }
 
     /// A step that may fail without an end to `play`; says whether it did what it should.
@@ -2330,6 +2358,18 @@ mod tests {
         let page = items(&["return", "Party 3", "mini_arrow_l", "Edgar lv 60", "mini_arrow_r"]);
         assert_eq!([2, 3, 10].map(|n| turn_party(&page, n)), [Ok(Some("mini_arrow_l")), Ok(None), Ok(Some("mini_arrow_r"))]);
         assert!(turn_party(&items(&["return"]), 2).is_err());
+    }
+
+    #[test]
+    fn a_plan_tells_of_poison_for_who_has_to_fall_in_a_certain_way() {
+        std::fs::write(cached("monsters"), "#ochu\n7 monster Ochu\nL1 hp90 def1 spr1\nL9 hp9000 def1 spr1\n#golem\n8 monster Iron Golem\nL1 hp90 def1 spr1\n").unwrap();
+        std::fs::write(cached("skill-lists"), "").unwrap();
+        let goals = ["defeat ochu with a limit burst", "defeat golem with magic", "use magic"].map(String::from);
+        let (mut s, _) = crate::fake::game("", |_| panic!("it knows them"));
+        assert!(s.poison_of(&goals).is_empty(), "only in FFBE ReVision");
+        s.dev = crate::fake::beside(|_| panic!("it knows them"), crate::fake::game("", |_| String::new()).0.dev);
+        let told = ["ochu, in its hardest version: poison: takes 900 a turn, a tenth of its HP. By nobody whose skills are known"];
+        assert_eq!(s.poison_of(&goals), told, "the other one is not the golem that is asked for");
     }
 
     #[test]

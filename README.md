@@ -63,7 +63,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               although an objective or the HP speaks against it. No lapis or continues, an item only for
               an objective; stops at any question that it does not know. `play` alone goes on with what
               has begun. Takes the rest of the line
- play QUEST plan   only show the open objectives and which known units can do them
+ play QUEST plan   only show the open objectives and which known units can do them; for FFBE ReVision also whether
+              poison works on who has to fall in a certain way
  turn PLACE=SKILL[@FRAME][>ALLY] ..   one turn of a battle as you planned it: turn 1=Chainsaw 2=atk
               '3=Cura>1' 4=def '5=finish Rockbreaker'. PLACE = 1-6 as the units stand on the screen, also ALLY;
               SKILL = the start of its row in the menu, lb, esper, atk, def, or item NAME; quote what has a
@@ -92,7 +93,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               as 'id kind name'; the name of a stage shows its quest with only the stages of that
               name; /TEXT = only lines with that text, of a quest whole missions (/from, /chain, /drop;
               /new = quest objectives with this reward that you have not met yet, /new all;
-              /ai = the rules a monster follows, /hp9000 = its version with that HP;
+              /ai = the rules a monster follows, /hp9000 = its version with that HP; for FFBE
+              ReVision a last line tells when poison works on it;
               /board = the way to the killers on an esper's board, /board atk+ = to other nodes)
               KIND = unit gear materia card esper item key magic abi lb recipe quest shop
               banner event monster; takes the rest of the line, like own
@@ -105,6 +107,16 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               damage multipliers;
               `finish C +200` = C has to land on the top of the chain, its chaincap is 200;
               `C @566` = its first hit comes 566 frames after the tap (from `hits`), for a `~`
+ sim ENEMY [hp=N] [def=-20] [spr=-20] / UNIT ATK [L80] SKILL [killer=50] / finish UNIT ..   what a turn takes
+              from an enemy, before it is played: frames, damage of each with the chain, and what is left.
+              ATK = the ATK or MAG on the unit's page, whichever the skill uses; L60 if left out, it also
+              tells whose form's burst `lb` is; SKILL =
+              its name, lb or atk. def=-20 = after a break, def=30 = the stat itself, for an enemy that the
+              tables lack. Then, for FFBE ReVision, whether poison works on it. sim real 66000 = what it took: later sums are
+              corrected by the last five; `turn` notes that itself for units whose page was open since
+              their gear changed.
+              SKILL x2 = with a weapon in each hand (at most: each strike has less ATK);
+              212/71 = ATK/MAG for a hybrid skill; ? = not in the sum
  opt RACES UNIT / UNIT / ...   burst setups and gear from inventory for 5-6 maxed units (opt help)
  st           effective stats and gear of the active party, one line per unit
  st UNIT      all totals of an owned unit: party slot 1-6, name part, or NAME#2 for the second
@@ -129,17 +141,17 @@ T = id from the last printed screen | x,y | label text (case-insensitive; exact,
 ```
 
 A command that plays or looks at the game first launches it if it is not running, and starts or
-replaces the agent when needed. Lookups (`i`, `own`, `st`, `opt`, `chain`) never start the Windows version: without it they
+replaces the agent when needed. Lookups (`i`, `own`, `st`, `opt`, `chain`, `sim`) never start the Windows version: without it they
 read its files. In the emulator they need the running game. Errors print one `!message` line and exit with status 1. When the run fetched a
 live screen (for example after earlier steps, or while looking up a text target), that
-screen follows and becomes the one ids refer to. `i`, `own`, `st`, `opt`, `chain`, `mon`, `hits`,
+screen follows and becomes the one ids refer to. `i`, `own`, `st`, `opt`, `chain`, `sim`, `mon`, `hits`,
 `map`, `raw` and `pull` print other output and
 end the run; if steps ran before them, the screen comes first.
 
 `mon` starts nothing either: when it cannot see Home, it tells its last reading, in which only the orbs go on by the clock (an
 emulator has to run).
 
-Several calls can run at the same time: lookups (`i`, `own`, `st`, `opt`, `chain`, `mon`) and looks at the game (`s`, `map`,
+Several calls can run at the same time: lookups (`i`, `own`, `st`, `opt`, `chain`, `sim`, `mon`) and looks at the game (`s`, `map`,
 `hits`, `raw`, `tour plan`) never wait for a call that plays, and do not slow it down. Calls that touch the game go one after the other:
 a second one waits up to 20 seconds, then it ends with an error that names the call that holds the game.
 
@@ -251,6 +263,28 @@ then the lines of `hits` and the screen, that of the next turn when all who can 
 something of which the tables do not tell enough, like a companion who was chosen by hand or a skill for every third turn:
 it acts at once, outside the chain. When a
 command cannot be set, nobody acts.
+
+`ffbe sim hp=66000 def=25 spr=25 / Edgar 212 lb / Shantotto 136 lb / Edgar 126 lb / finish Kefka 168 L80 lb` tells before a turn what it takes:
+
+```
+enemy 66,000 HP, DEF 25, SPR 25
+Edgar 212: 1@251 ~206000304 lb King of Machines 22,829
+Shantotto 136: 2@224 ~211000104 lb Ruin Impulse 10,512
+Edgar 126: 3@251 ~206000304 lb King of Machines 8,540
+Kefka 168: 4@0 ~206001705 lb Wings of Ruin 22,556
+expected 64,437 of 66,000: 1,563 left, 2% (x1.20 from notes)
+```
+
+With the name of an enemy (`ffbe sim Tot Aevis / ..`) its stats and resistances come from the tables, and for FFBE ReVision a last line tells
+of poison: `poison: takes 4,700 a turn, a tenth of its HP. By Edgar (bio blaster)`.
+
+Damage = ATK² / DEF (MAG² / SPR for magic) x skill x (1 + level / 100) x killer x resistance x chain, at a mean roll, and
+times what the last five turns took more than such a sum with this enemy, or else the middle one of the last nine notes about others, and before the first note 1.2. As `turn` cannot know a killer, its notes about an enemy have it in them: a `sim` with `killer=` goes by its own notes. Limit bursts count at their first level. The element of a weapon is not in it, nor is a break within the turn:
+give `def=-20`. Of an enemy with several versions the one with this `hp=` counts, or else the hardest. `turn` tells the same
+sum before it acts, and after it what came of it if the enemy still stands, when the target is marked or alone, no unit has a `@FRAME`, the tables have the enemy, and the ATK of all who
+attack is known: a battle does not show that, so the CLI keeps it from each unit page that was open and, for a companion, from the list of companions.
+Open the page again after a change of gear, or of the party, as each party has its own gear.
+It learns only from a turn whose sum has everything: not with an esper, a break or a boost, a late tap or a second strike, a companion whose level the list does not show (FFBE ReVision), or when the enemy fell.
 
 Lookup: `i` searches every kind of thing by English name (exact, then prefix, then
 substring) or id. An owned form of a unit wins, else its highest form. `recipe`, `banner`,

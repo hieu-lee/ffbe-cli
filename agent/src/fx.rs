@@ -661,23 +661,51 @@ pub fn skill(db: &Db, id: &str, depth: u8, refs: &mut Vec<String>) -> String {
     o + &weaker + &only
 }
 
-/// How many times ATK²/DEF (or MAG²/SPR) a skill deals, from its line: 1.87 for "enemies: phys x1.4 7hit ignore 25% DEF".
-/// A limit burst counts as at its first level, as nobody knows here how far it is; where the line does not tell that, as about
-/// two thirds.
-pub fn power(line: &str) -> f32 {
+/// One effect of a skill that deals damage: how many times ATK²/DEF, and how many times MAG²/SPR; its elements. `other`: it
+/// comes from DEF or SPR of the unit instead of ATK or MAG.
+#[derive(Debug, PartialEq)]
+pub struct Blow { pub atk: f32, pub mag: f32, pub elems: Vec<usize>, pub other: bool }
+
+impl Blow {
+    /// About how many times ATK²/DEF. Of a hybrid the two halves are not alike, so it counts as one of them, which is careful.
+    pub fn times(&self) -> f32 {
+        if self.atk > 0.0 && self.mag > 0.0 { (self.atk + self.mag) / 2.0 } else { self.atk + self.mag }
+    }
+}
+
+/// What a skill deals, from its line: 1.87 times ATK²/DEF for "enemies: phys x1.4 7hit ignore 25% DEF". A limit burst counts as
+/// at its first level, as nobody knows here how far it is; where the line does not tell that, as about two thirds.
+pub fn blows(line: &str) -> Vec<Blow> {
     let number = |s: &str| s[..s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len())].parse::<f32>().ok();
     let (line, levels) = line.split_once("; L1:").unwrap_or((line, ""));
     let first = levels.split(' ').find_map(|w| number(w.strip_prefix('x')?));
+    let element = |e: &str| ELEM.iter().position(|n| *n == e);
     let one = |effect: &str| {
         let after = |word: &str| number(effect.split_once(word)?.1);
-        let hybrid = || Some((after(" ATK x")? + after("/MAG x")?) / 2.0);
-        let deals = ["phys x", "mag x", "hybrid x"].iter().find_map(|k| after(k)).or_else(hybrid)?;
+        // The number that stands first, and what it is of ATK and of MAG: half of "hybrid x2" each, and "ATK x1/MAG x1" is halved already.
+        let hybrid = || after("hybrid x").map(|x| (x, x / 2.0, x / 2.0)).or_else(|| Some((after(" ATK x")?, after(" ATK x")?, after("/MAG x")?)));
+        let (told, atk, mag) = after("phys x").map(|x| (x, x, 0.0)).or_else(|| after("mag x").map(|x| (x, 0.0, x))).or_else(hybrid)?;
+        let other = ["DEF phys", "SPR mag", "DEF-based", "SPR-based"].iter().any(|w| effect.contains(w));
+        // "phys x1 each, 4 attacks", "4-6 attacks"
+        let count = effect.split_once(" each, ").and_then(|e| e.1.split(' ').next()).map_or(1.0, |n| {
+            let (least, most) = n.split_once('-').unwrap_or((n, n));
+            number(least).zip(number(most)).map_or(1.0, |(a, b)| (a + b) / 2.0)
+        });
         let ignored = effect.split_once(" ignore ").and_then(|i| number(i.1)).unwrap_or(0.0).min(99.0);
-        Some((deals, deals / (1.0 - ignored / 100.0)))
+        let elems = effect.split(' ').find_map(|w| w.split('/').map(element).collect::<Option<Vec<_>>>()).unwrap_or_default();
+        Some((told, Blow { atk: atk * count / (1.0 - ignored / 100.0), mag: mag * count / (1.0 - ignored / 100.0), elems, other }))
     };
-    let all: Vec<(f32, f32)> = line.split("; ").filter_map(one).collect();
+    // What it unlocks can stand there with its whole line ("unlock 3t: 20MP; enemies: ..") or only by its name, and what comes in
+    // a later turn with its line.
+    let whole = |e: &str| e.split_once("unlock ").and_then(|u| u.1.split_once(": ")).is_some_and(|(_, skill)| {
+        let cost = skill.trim_start_matches(|c: char| c.is_ascii_digit());
+        skill.contains(": ") || cost != skill && ["MP", "LB"].iter().any(|k| cost.starts_with(k))
+    });
+    let now = line.split("; ").take_while(|e| !whole(e) && !e.contains("after "));
+    let mut all: Vec<(f32, Blow)> = now.filter_map(one).collect();
     let grown = first.zip(all.first()).map_or(if levels.contains("other effects") { 0.65 } else { 1.0 }, |(first, now)| first / now.0);
-    all.iter().map(|d| d.1).sum::<f32>() * grown
+    all.iter_mut().for_each(|b| (b.1.atk, b.1.mag) = (b.1.atk * grown, b.1.mag * grown));
+    all.into_iter().map(|b| b.1).collect()
 }
 
 /// "; L1: 12900LB x150, L40: x150" = cost and damage of a limit burst at the levels (level, cost,
@@ -773,15 +801,27 @@ mod tests {
 
     #[test]
     fn the_power_of_a_skill_is_read_from_its_line() {
-        let round = |line| (power(line) * 100.0).round() / 100.0;
+        let round = |line| (blows(line).iter().map(|b| b.atk + b.mag).sum::<f32>() * 100.0).round() / 100.0;
         assert_eq!(round("3MP; enemies: phys x1.3 5hit"), 1.3);
         assert_eq!(round("12MP; enemies: phys x1.4 7hit ignore 25% DEF"), 1.87);
         assert_eq!(round("1200LB; 1 enemy: phys x2.9 12hit; L1: x2.2"), 2.2);
         assert_eq!(round("1400LB; enemies: phys x3.35 12hit; inflict poison+59%; L1: 1300LB x2.4 poison+40%"), 2.4);
         assert_eq!(round("9MP; 1 enemy: phys x1 fire; mag x2 ice"), 3.0);
-        assert_eq!(round("900LB; 1 enemy: hybrid 9hit ATK x2/MAG x3"), 2.5);
+        assert_eq!(blows("9MP; 1 enemy: hybrid 9hit ATK x0.6/MAG x0.6"), [Blow { atk: 0.6, mag: 0.6, elems: vec![], other: false }], "120% in the tables");
+        assert_eq!(blows("900LB; 1 enemy: hybrid ATK x2/MAG x3; L1: x1/MAG x1.5"), [Blow { atk: 1.0, mag: 1.5, elems: vec![], other: false }]);
+        assert_eq!(blows("9MP; 1 enemy: hybrid x2"), [Blow { atk: 1.0, mag: 1.0, elems: vec![], other: false }]);
         assert_eq!(round("900LB; 1 enemy: phys x2 9hit; L1: other effects"), 1.3);
         assert_eq!(round("7MP; allies: HP+600"), 0.0);
+        let burst = blows("1200LB; enemies: mag x3 ice/lightning; fire-20% res 3t; L1: x2");
+        assert_eq!(burst, [Blow { atk: 0.0, mag: 2.0, elems: vec![1, 2], other: false }]);
+        assert_eq!([round("16MP; enemies: phys x1 each, 4 attacks"), round("16MP; enemies: phys x1.2 each, 4-6 attacks")], [4.0, 6.0]);
+        assert_eq!(blows("9MP; 1 enemy: DEF phys x3"), [Blow { atk: 3.0, mag: 0.0, elems: vec![], other: true }]);
+        assert_eq!(blows("9MP; 1 enemy: fixed 9999 fixed"), []);
+        assert_eq!(blows("9MP; 1 enemy: phys x1.5 3hit"), [Blow { atk: 1.5, mag: 0.0, elems: vec![], other: false }]);
+        assert_eq!(round("9MP; enemies: phys x3; self: unlock 3t: 20MP; enemies: phys x10"), 3.0);
+        assert_eq!(round("9MP; enemies: phys x3; self: unlock 3t: enemies: phys x10"), 3.0);
+        assert_eq!(round("9MP; self: unlock 3t: Secret Edge; 1 enemy: phys x5"), 5.0);
+        assert_eq!([Blow { atk: 1.5, mag: 1.5, elems: vec![], other: false }, Blow { atk: 0.0, mag: 2.0, elems: vec![], other: false }].map(|b| b.times()), [1.5, 2.0]);
     }
 
     #[test]

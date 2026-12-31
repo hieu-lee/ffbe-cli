@@ -8,6 +8,7 @@ mod mon;
 mod pc;
 mod phone;
 mod play;
+mod sim;
 mod tour;
 
 use std::collections::HashMap;
@@ -54,7 +55,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               although an objective or the HP speaks against it. No lapis or continues, an item only for
               an objective; stops at any question that it does not know. `play` alone goes on with what
               has begun. Takes the rest of the line
- play QUEST plan   only show the open objectives and which known units can do them
+ play QUEST plan   only show the open objectives and which known units can do them; for FFBE ReVision also whether
+              poison works on who has to fall in a certain way
  turn PLACE=SKILL[@FRAME][>ALLY] ..   one turn of a battle as you planned it: turn 1=Chainsaw 2=atk
               '3=Cura>1' 4=def '5=finish Rockbreaker'. PLACE = 1-6 as the units stand on the screen, also ALLY;
               SKILL = the start of its row in the menu, lb, esper, atk, def, or item NAME; quote what has a
@@ -83,7 +85,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               as 'id kind name'; the name of a stage shows its quest with only the stages of that
               name; /TEXT = only lines with that text, of a quest whole missions (/from, /chain, /drop;
               /new = quest objectives with this reward that you have not met yet, /new all;
-              /ai = the rules a monster follows, /hp9000 = its version with that HP;
+              /ai = the rules a monster follows, /hp9000 = its version with that HP; for FFBE
+              ReVision a last line tells when poison works on it;
               /board = the way to the killers on an esper's board, /board atk+ = to other nodes)
               KIND = unit gear materia card esper item key magic abi lb recipe quest shop
               banner event monster; takes the rest of the line, like own
@@ -103,6 +106,16 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               damage multipliers;
               `finish C +200` = C has to land on the top of the chain, its chaincap is 200;
               `C @566` = its first hit comes 566 frames after the tap (from `hits`), for a `~`
+ sim ENEMY [hp=N] [def=-20] [spr=-20] / UNIT ATK [L80] SKILL [killer=50] / finish UNIT ..   what a turn takes
+              from an enemy, before it is played: frames, damage of each with the chain, and what is left.
+              ATK = the ATK or MAG on the unit's page, whichever the skill uses; L60 if left out, it also
+              tells whose form's burst `lb` is; SKILL =
+              its name, lb or atk. def=-20 = after a break, def=30 = the stat itself, for an enemy that the
+              tables lack. Then, for FFBE ReVision, whether poison works on it. sim real 66000 = what it took: later sums are
+              corrected by the last five; `turn` notes that itself for units whose page was open since
+              their gear changed.
+              SKILL x2 = with a weapon in each hand (at most: each strike has less ATK);
+              212/71 = ATK/MAG for a hybrid skill; ? = not in the sum
  map [R]      exploration map around you, radius R tiles (default 10; no screen, last)
  mv u3 r5 .. walk tiles on a map: up/down/left/right N (stops early at walls)
  go X,Y|NAME  walk to a map tile, or to the nearest thing named so (item shop, chest, harvest, goal, npc); a blocked target (NPC, object):
@@ -115,7 +128,7 @@ T = id from the last printed screen | x,y | label text (case-insensitive; exact,
     in a list type whole words: a part of a word is slow, it searches the whole list first
 -c  show item centers (x y); the screen counts as 900 wide at any size,
     or 1800 in the wide picture of the PC version
-Lookups (i own st opt chain) never start the game; only in the emulator they need it. They, mon and looks (s map hits raw, tour plan)
+Lookups (i own st opt chain sim) never start the game; only in the emulator they need it. They, mon and looks (s map hits raw, tour plan)
 may run beside a call that plays; of two that touch the game the second one waits up to 20 s.
 Output: scene, then 'id label' top-to-bottom; '~' disabled, '»' dialog, '?x,y' unlabeled
 button, [name] picture/sprite, LBn% limit gauge, +word panel state, (on)/(off) a mark to tap.";
@@ -156,10 +169,11 @@ fn cache_of(game: &str) -> PathBuf {
 
 /// A file that this program keeps between runs.
 fn cached(name: &str) -> PathBuf {
+    #[cfg(not(test))]
     let dir = std::env::var_os("FFBE_CACHE").map_or_else(|| cache_of(&var("FFBE_PC", "")), PathBuf::from);
-    // Tests run beside each other: each has its own files.
+    // Tests run beside each other: each has its own files, and never those of the player.
     #[cfg(test)]
-    let dir = dir.join(std::thread::current().name().unwrap_or("test").replace("::", "."));
+    let dir = std::env::current_exe().unwrap().with_file_name("ffbe-test-cache").join(std::thread::current().name().unwrap_or("test").replace("::", "."));
     let _ = std::fs::create_dir_all(&dir);
     dir.join(name)
 }
@@ -530,7 +544,7 @@ fn is_move(m: &str) -> bool {
 }
 
 /// All commands but `to`, which names hold too, and `pull`.
-const COMMANDS: [&str; 24] = ["s", "play", "turn", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
+const COMMANDS: [&str; 25] = ["sim", "s", "play", "turn", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
 
 /// The words of a name, up to the next command; a quoted name may hold any word.
 fn name<'a>(cmd: &str, a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
@@ -625,6 +639,9 @@ impl Session {
             // A unit can learn a skill between two fights.
             if !screen.split(' ').next().is_some_and(|scene| scene.contains("Battle")) {
                 let _ = std::fs::remove_file(cached(LISTS));
+            }
+            if screen.starts_with("UnitDetailScene ") {
+                sim::note_unit(screen);
             }
             *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.screen.clone(), self.coords, cached("screen")));
         }
@@ -999,7 +1016,7 @@ fn of_tour(word: &str) -> bool {
 
 fn use_of(args: &[String]) -> Use {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["i" | "own" | "st" | "opt" | "chain" | "mon", ..] => Use::Data,
+        ["i" | "own" | "st" | "opt" | "chain" | "sim" | "mon", ..] => Use::Data,
         [] | ["s"] | ["hits" | "map" | "raw", ..] => Use::Look,
         ["tour", ref words @ ..] if words.contains(&"plan") && words.iter().all(|w| of_tour(w)) => Use::Look,
         _ => Use::Act,
@@ -1027,7 +1044,11 @@ fn look_up(dev: &dyn Host, cmd: &str, q: &str) -> String {
     let r = other.lookup(&request);
     // For a name that it does not have it tells of one that is only like it.
     if monster(&r).is_some_and(|m| m.0 == wanted.0 || m.1 == wanted.1) {
-        format!("from Exvius Offline, FFBE ReVision may differ:\n{r}")
+        // Its skills can poison, too.
+        let stats = |l: &&str| l.strip_prefix('L').is_some_and(|l| l.starts_with(|c: char| c.is_ascii_digit()));
+        let works = r.lines().any(|l| stats(&l)) && !r.lines().filter(stats).any(|l| l.contains("poison+100%"));
+        let poison = if works { "poison works: it takes a tenth of its HP each turn in FFBE ReVision\n" } else { "" };
+        format!("from Exvius Offline, FFBE ReVision may differ:\n{r}{poison}")
     } else {
         own
     }
@@ -1196,6 +1217,12 @@ fn main() {
                 }
                 print!("{r}");
                 exit(i32::from(r.starts_with('!')));
+            }
+            "sim" => {
+                let q = a.by_ref().collect::<Vec<_>>().join(" ").replace(';', " ");
+                s.settle_pending();
+                s.sim(q.trim()).unwrap_or_else(|e| die(&e)).iter().for_each(|l| println!("{l}"));
+                return;
             }
             "n" => s.go_on(),
             "play" => {
@@ -1529,6 +1556,9 @@ mod tests {
         }
         assert_eq!(["hornet /new", "hornet /ai"].map(|q| both(q, if q.ends_with("new") { hornet } else { "!no match\n" }, full)), ["!on its server\n"; 2]);
         assert_eq!(both("rain", "1 unit Rain\n", "1 unit Rain\nof Exvius\n"), "1 unit Rain\n");
+        let works = "poison works: it takes a tenth of its HP each turn in FFBE ReVision\n";
+        let ends = |stats: &'static str| both("hornet", hornet, stats).ends_with(works);
+        assert_eq!(["7 monster Hornet\nL9 hp120 res poison+30%\nLeaf Venom: inflict poison+100%\n", "7 monster Hornet\nL9 hp120 res fire+50% poison+100%\n", full].map(ends), [true, false, false], "only when it is known");
     }
 
     #[test]

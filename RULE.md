@@ -301,6 +301,7 @@ equal: in many limit bursts the last ones carry a third or more, and those have 
 
 ### Read a boss
 
+`ffbe sim NAME / UNIT ATK SKILL / ..` tells what a turn takes from it, and in FFBE ReVision whether poison works.
 `ffbe i monster NAME` lists each version (find yours by its HP), then its skills. In them
 "enemies" are your units. A monster with several versions has the skills of all of them there:
 `ffbe i monster NAME /hp306000000` shows only yours, with all its rules.

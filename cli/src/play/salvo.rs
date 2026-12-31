@@ -13,7 +13,7 @@ pub(super) struct Solved { frames: Vec<u32>, deals: Vec<f32>, helper: Option<usi
 
 /// Whether the reply of `hits` ("@76-95 1064, 2 hit frames, most 889 @95") has hits of a second strike: about 50 frames after
 /// the last one that was expected. Later ones are counters, or poison.
-fn twice(reply: &str, last: u32) -> bool {
+pub(super) fn twice(reply: &str, last: u32) -> bool {
     let mut ends = reply.lines().filter_map(|l| l.split(' ').find_map(|w| w.strip_prefix('@')?.split_once('-')?.1.parse::<u32>().ok()));
     ends.any(|end| (last + 15..last + 90).contains(&end))
 }
@@ -70,16 +70,15 @@ impl Quest {
 }
 
 /// The name of an enemy without the letter that tells it from others of its kind: "golem a".
-fn kind(enemy: &str) -> &str {
+pub(super) fn kind(enemy: &str) -> &str {
     enemy.rsplit_once(' ').filter(|n| n.1.len() == 1).map_or(enemy, |n| n.0)
 }
 
 /// The HP for one time ATK²/DEF of the companion, half of what the formula gives: own units took so little of it (2026-12-30),
-/// and what is not sure must not be tried. `told`: its ATK, MAG and level; `monster`: the lines of `i monster`, of which
+/// and what is not sure must not be tried. `told`: its level, ATK and MAG; `monster`: the lines of `i monster`, of which
 /// those with this HP count, if there are any.
-fn helper_rate(told: &str, monster: &str, hp: u32) -> Option<f32> {
-    let told: Vec<f32> = told.split(' ').map(|n| n.parse().ok()).collect::<Option<_>>()?;
-    let [atk, mag, level] = told[..] else { return None };
+fn helper_rate(told: [u32; 3], monster: &str, hp: u32) -> Option<f32> {
+    let [level, atk, mag] = told.map(|n| n as f32);
     let all: Vec<&str> = monster.lines().filter(|l| l.starts_with('L')).collect();
     let same: Vec<&str> = all.iter().copied().filter(|l| l.contains(&format!(" hp{hp} "))).collect();
     let most = |stat: &str| if same.is_empty() { &all } else { &same }.iter().filter_map(|l| l.split(' ').find_map(|w| w.strip_prefix(stat)?.parse::<f32>().ok())).max_by(f32::total_cmp).filter(|s| *s > 0.0);
@@ -87,11 +86,23 @@ fn helper_rate(told: &str, monster: &str, hp: u32) -> Option<f32> {
 }
 
 /// ATK, MAG and level of the companion in this row of the list, for `helper_rate`; its name stands over it, in one of the games
-/// with its level. Else a careful guess has to do.
+/// with its level.
 pub(super) fn strength(rows: &Items, row: &str) -> Option<String> {
     let after = |text: &str, word: &str| text.split_once(word)?.1.split(' ').next()?.parse::<u32>().ok();
     let above = &rows.windows(2).find(|w| w[1].3 == row)?[0].3;
-    Some(format!("{} {} {}", after(row, " atk ")?, after(row, " mag ")?, above.split(' ').find_map(|w| w.parse::<u32>().ok()).unwrap_or(60)))
+    let level = above.split(' ').find_map(|w| w.parse::<u32>().ok()).map_or(String::new(), |level| format!(" {level}"));
+    Some(format!("{} {}{level}", after(row, " atk ")?, after(row, " mag ")?))
+}
+
+/// Level, ATK and MAG of the companion that was chosen last; and whether that is sure: FFBE ReVision does not show the level, for which
+/// a careful guess has to do.
+pub(super) fn companion_strength() -> Option<([u32; 3], bool)> {
+    let told = std::fs::read_to_string(cached("strength")).ok()?;
+    match told.split(' ').filter_map(|n| n.trim().parse().ok()).collect::<Vec<u32>>()[..] {
+        [atk, mag, level] => Some(([level, atk, mag], true)),
+        [atk, mag] => Some(([60, atk, mag], false)),
+        _ => None,
+    }
 }
 
 /// How the solver is asked about what a unit does: its skill, or its normal attack. "" for an esper: the tables have
@@ -160,7 +171,7 @@ impl Session {
         let shots = shots(&full, &q.menus, &q.goals);
         if q.helper.is_none() && helper_now(team).is_some_and(|h| shots.iter().any(|s| s.0 == h)) {
             let monster = look_up(&*self.dev, "i", &format!("monster {}", kind(&prey.name)));
-            q.helper = Some(helper_rate(&std::fs::read_to_string(cached("strength")).unwrap_or_default(), &monster, prey.most).unwrap_or(0.0));
+            q.helper = Some(companion_strength().and_then(|told| helper_rate(told.0, &monster, prey.most)).unwrap_or(0.0));
         }
         let own = shots.iter().any(|s| helper_now(team) != Some(s.0));
         let known = if own { q.rate > 0.0 } else { q.helper.is_some_and(|h| h > 0.0) };
@@ -231,9 +242,13 @@ mod tests {
         assert_eq!(strength(&rows, row).as_deref(), Some("400 90 80"));
         let row = "Dude Bro 127 friendpoint +5 hp 2289 mp 157 atk 534 def 217 mag 210 spr 175";
         let rows = [(8, 0.0, 0.0, "Miyuki".to_string()), (9, 0.0, 0.0, row.into())].to_vec();
-        assert_eq!(strength(&rows, row).as_deref(), Some("534 210 60"), "FFBE ReVision does not show the level");
+        assert_eq!(strength(&rows, row).as_deref(), Some("534 210"), "FFBE ReVision does not show the level");
+        for (kept, known) in [("400 90 80", Some(([80, 400, 90], true))), ("534 210", Some(([60, 534, 210], false))), ("", None)] {
+            std::fs::write(cached("strength"), kept).unwrap();
+            assert_eq!(companion_strength(), known);
+        }
         let monster = "307001000 monster Brachiosaur\nL65 hp230000 mp400 atk300 def25 mag245 spr25 res ice-50%\nL70 hp250000 mp400 atk300 def40 mag245 spr25\n";
-        assert_eq!([1, 230_000].map(|hp| helper_rate("400 90 80", monster, hp).map(f32::round)), [Some(3600.0), Some(5760.0)], "the harder one of two, or the one with this HP");
-        assert_eq!([helper_rate("", monster, 1), helper_rate("400 90 80", "!no match\n", 1)], [None, None]);
+        assert_eq!([1, 230_000].map(|hp| helper_rate([80, 400, 90], monster, hp).map(f32::round)), [Some(3600.0), Some(5760.0)], "the harder one of two, or the one with this HP");
+        assert_eq!(helper_rate([80, 400, 90], "!no match\n", 1), None);
     }
 }

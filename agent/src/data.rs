@@ -2,7 +2,7 @@
 //! keys) and the offline server's save. Tables are streamed: a query keeps only row offsets.
 
 use crate::host::package_dir;
-use crate::fx::{names, percents, skill, strip};
+use crate::fx::{names, percents, skill, strip, Blow};
 use crate::esper::{self, Gives};
 use crate::{monster, summon};
 use std::cell::{OnceCell, RefCell};
@@ -1492,7 +1492,7 @@ fn unearned(db: &Db, num: &str, ids: &[String], all: bool) -> Vec<String> {
 /// "unit Lightning" is only the unit, as there is an ability of that name. "row Fira Fire damage to all enemies mp 9" is
 /// the skill whose name begins this row of a menu in battle.
 pub fn attack<T>(q: &str, decode: impl Fn(&str) -> Option<T>) -> Option<(String, T)> {
-    attack_in(&package_dir(), q, decode)
+    attack_in(&root(), q, decode)
 }
 
 fn attack_in<T>(root: &str, q: &str, decode: impl Fn(&str) -> Option<T>) -> Option<(String, T)> {
@@ -1500,20 +1500,50 @@ fn attack_in<T>(root: &str, q: &str, decode: impl Fn(&str) -> Option<T>) -> Opti
     let mut found: Vec<Match> = if let Some(row) = q.strip_prefix("row ") {
         in_row(&db, row, &roster).into_iter().collect()
     } else {
-        let (tags, q): (&[&str], &str) = q.strip_prefix("unit ").map_or((&["abi", "lb", "magic", "unit"], q), |q| (&["unit"], q));
+        // A unit and its limit burst can have one number.
+        let (tags, q): (&[&str], &str) = match q.split_once(' ') {
+            Some(("unit", q)) => (&["unit"], q),
+            Some(("lb", q)) => (&["lb"], q),
+            _ => (&["abi", "lb", "magic", "unit"], q),
+        };
         tags.iter().flat_map(|tag| search(&db, q, kind(tag), &|id| roster.contains(id), fit)).collect()
     };
     found.sort_by_key(|m| m.rank.0); // stable: the better match first, then the kinds in this order
     found.iter().find_map(|m| Some((format!("{} {} {}", m.id, m.kind.tag, m.name), decode(&db.mst(m.kind.mst.0, m.kind.mst.1).get(&m.id))?)))
 }
 
-/// See `fx::power`, for what `attack` found: "201420 abi Auto Crossbow". The normal attack of a unit has 1.
-pub fn power(found: &str) -> f32 {
-    match found.split(' ').collect::<Vec<_>>()[..] {
-        [_, "unit", ..] => 1.0,
-        [id, ..] => crate::fx::power(&skill(&Db::kept(&package_dir()), id, 0, &mut Vec::new())),
-        _ => 0.0,
+/// Where the tables are; a test has its own.
+fn root() -> String {
+    #[cfg(test)]
+    if let Some(root) = Some(tests::ROOT.with_borrow(String::clone)).filter(|r| !r.is_empty()) {
+        return root;
     }
+    package_dir()
+}
+
+/// See `fx::blows`, for what `attack` found: "201420 abi Auto Crossbow". The normal attack of a unit is one time ATK²/DEF.
+pub fn blows(found: &str) -> Vec<Blow> {
+    match found.split(' ').collect::<Vec<_>>()[..] {
+        [_, "unit", ..] => vec![Blow { atk: 1.0, mag: 0.0, elems: Vec::new(), other: false }],
+        [id, ..] => crate::fx::blows(&skill(&Db::kept(&root()), id, 0, &mut Vec::new())),
+        _ => Vec::new(),
+    }
+}
+
+/// The number of the limit burst that a unit of this name has at this level: that of the owned form which reaches it, else of
+/// the lowest one, as in FFBE ReVision, whose save is not here.
+pub fn burst(name: &str, level: u32) -> Option<String> {
+    burst_in(&Db::kept(&root()), &owned_units(&root()), name, level)
+}
+
+fn burst_in(db: &Db, roster: &HashSet<String>, name: &str, level: u32) -> Option<String> {
+    let units = search(db, name, kind("unit"), &|_| false, fit);
+    let best = units.iter().min_by_key(|m| m.rank)?;
+    let form = |m: &Match| {
+        let row = db.mst(m.kind.mst.0, m.kind.mst.1).get(&m.id);
+        Some((!roster.contains(&m.id), field(&row, "aU3o2D4t")?.parse::<u32>().ok().filter(|most| *most >= level)?, field(&row, "PR2HIc71")?))
+    };
+    units.iter().filter(|m| m.name == best.name).filter_map(form).min().map(|f| f.2)
 }
 
 /// The skill in this row of a menu in battle: "blizzard ice damage to one enemy mp 3 black 1", ".. +lb". The one with this
@@ -1954,6 +1984,8 @@ pub mod tests {
         }
     }
 
+    thread_local!(pub static ROOT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+
     /// Tables and save of a small game under a temporary directory.
     pub fn game(test: &str) -> Game {
         let root = std::env::temp_dir().join(format!("ffbe-{test}-{}", std::process::id()));
@@ -2247,10 +2279,25 @@ pub mod tests {
     }
 
     #[test]
+    fn the_limit_burst_of_a_unit_is_that_of_the_form_at_its_level() {
+        let g = game("burst");
+        let units = [("206001705", "Kefka", 80, "5"), ("206001706", "Kefka", 100, "6"), ("206001704", "Kefka", 60, "4"), ("206002307", "Archmage Kefka", 60, "9")];
+        g.write("data/static/text_decoded/F_TEXT_UNITS_NAME.ndjson", &units.map(|u| format!("{{\"key\":\"MST_UNIT_NAME_{}\",\"v\":[\"{}\"]}}\n", u.0, u.1)).concat());
+        g.write("data/static/mst_decoded/F_UNIT_MST.ndjson", &units.map(|u| format!("{{\"3HriTp6B\":\"{}\",\"aU3o2D4t\":\"{}\",\"PR2HIc71\":\"{}\"}}\n", u.0, u.2, u.3)).concat());
+        let burst_of = |owned: &[&str], level| burst_in(&Db::new(g.to_string()), &owned.iter().map(|o| o.to_string()).collect(), "kefka", level);
+        let burst = |level| burst_of(&[], level);
+        assert_eq!([1, 60, 61, 80, 100, 101].map(|l| burst(l).unwrap_or_default()), ["4", "4", "5", "5", "6", ""]);
+        assert_eq!([60, 80, 100].map(|l| burst_of(&["206001705"], l).unwrap()), ["5", "5", "6"], "an owned form counts, as far as it goes");
+    }
+
+    #[test]
     fn attacks_of_a_unit_are_those_of_its_owned_form() {
         let g = game("attack");
         assert_eq!(attack_in(&g, "lasswell", |row| field(row, "9fW0TePj")), Some(("100000202 unit Lasswell".into(), "2".into())));
         g.write("data/static/text_decoded/F_TEXT_ABILITY_NAME.ndjson", "{\"key\":\"MST_ABILITY_NAME_13\",\"v\":[\"Lasswell\"]}\n");
+        // A unit and its limit burst have one number: what does not strike is not looked for in the other table.
+        assert_eq!(attack_in(&g, "lb 100000202", |_| Some(())), None);
+        assert!(attack_in(&g, "100000202", |_| Some(())).is_some());
         let name = |q: &str| attack_in(&g, q, |row| Some(row.len())).map(|a| a.0);
         assert_eq!([name("lasswell"), name("unit lasswell")], [Some("13 abi Lasswell".into()), Some("100000202 unit Lasswell".into())]);
         let texts = |file: &str, rows: &[(&str, &str)]| g.write(&format!("data/static/text_decoded/F_TEXT_{file}.ndjson"), &rows.iter().map(|(key, v)| format!("{{\"key\":\"MST_{key}\",\"v\":[\"{v}\"]}}\n")).collect::<String>());

@@ -2394,6 +2394,7 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         ("chain", _) => {
             chain::command(cmd[5..].trim(), battle_speed())
         }
+        ("sim", _) => chain::sim(cmd[3..].trim(), battle_speed()),
         ("taps", _) => chain::turn(cmd[4..].trim(), battle_speed()),
         ("opt", _) => stats::opt::optimize(&host::package_dir(), cmd[3..].trim()),
         ("st", _) => stats::stats(cmd[2..].trim()),
@@ -2477,7 +2478,7 @@ fn way(line: &str) -> Way {
         let words: Vec<&str> = cmd.split_whitespace().collect();
         match words[..] {
             ["q"] => Way::Quit,
-            ["i" | "own" | "st" | "opt" | "chain" | "taps", ..] => Way::Data,
+            ["i" | "own" | "st" | "opt" | "chain" | "taps" | "sim", ..] => Way::Data,
             ["goals" | "ahead", ..] => Way::Plan,
             // With a third number `d` waits for the effect of an input.
             ["d", ..] if words.len() > 3 => Way::Act,

@@ -1,7 +1,7 @@
 //! `turn`: one turn of a battle as it was planned by hand. Every command is set and checked before the first unit acts,
 //! and a unit that is not named does not act: the game may still hold its command of an earlier turn.
 
-use super::salvo::spoken;
+use super::salvo::{companion_strength, kind, spoken, twice};
 use super::*;
 
 /// How long the attacks of the enemies may take until the next turn.
@@ -92,6 +92,18 @@ fn said(what: &What) -> String {
     }
 }
 
+/// The damage to this enemy in the reply of `hits`: "@76-95 1064, 2 hit frames ..", with its name before it when there are
+/// several. What begins after this frame is a counter, or poison in the turn of the enemy.
+fn dealt(hits: &str, enemy: &str, until: u32) -> f32 {
+    let one = |l: &str| {
+        let (name, rest) = l.split_once('@')?;
+        let begins: u32 = rest.split('-').next()?.parse().ok()?;
+        ((name.is_empty() || plain(name.trim()) == enemy) && begins <= until).then_some(())?;
+        rest.split_once(' ')?.1.split(',').next()?.parse::<f32>().ok()
+    };
+    hits.lines().filter_map(one).sum()
+}
+
 /// The skill of a unit that is meant by the start of its row.
 fn meant(name: &str, menu: &[Skill]) -> Result<Skill, String> {
     let starts = |text: &str| text.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
@@ -129,7 +141,11 @@ impl Session {
             return Err("turn: no battle waits for commands".into());
         }
         let parts = parts(words, &team)?;
-        let foe = enemies(&items).into_iter().find(|e| e.target).map(|e| e.at);
+        let foes = enemies(&items);
+        let alone = foes.len() == 1;
+        let foe = foes.iter().find(|e| e.target).map(|e| e.at);
+        // An attack without a target goes to the only one.
+        let enemy = foes.into_iter().find(|e| alone || e.target);
         let mut skills = Vec::new();
         for p in &parts {
             match self.order(q, p, &team, foe) {
@@ -140,15 +156,32 @@ impl Session {
                 }
             }
         }
-        let frames = self.frames_of(&parts, &skills, &team)?;
+        let (frames, asked, last) = self.frames_of(&parts, &skills, &team)?;
+        let expected = enemy.as_ref().and_then(|e| self.expected(e, alone, &parts, &skills, &asked, &team));
+        if let (Some((expected, whole, _)), Some(e)) = (expected, &enemy) {
+            println!("expected {} of {} HP{}", sim::thousands(expected), sim::thousands(e.hp as f32), if whole { "" } else { ", roughly: not everything about this turn is known" });
+        }
         let taps: String = parts.iter().zip(frames).map(|(p, f)| format!(" {} {} {f}", team[p.place - 1].at.0, team[p.place - 1].at.1)).collect();
         self.push(Step::Agent(format!("x{taps}")));
         self.flush();
         self.close_libra();
-        print!("{}", self.dev.agent("hits"));
+        let hits = self.dev.agent("hits");
+        print!("{hits}");
         // Without the others the turn is not over.
         if team.iter().enumerate().all(|(i, f)| !f.ready || parts.iter().any(|p| p.place == i + 1)) {
             self.next_turn();
+        }
+        // What it had left hides how much more a blow would have taken. The next wave can have one of the same name and HP.
+        let left = enemy.and_then(|e| Some((enemies(&parse_screen(&self.screen)).into_iter().find(|now| now.name == e.name && now.most == e.most)?.hp, e)));
+        if let (Some((expected, whole, sure)), Some((hp, e))) = (expected, left) {
+            let twice = twice(&hits, last);
+            let took = dealt(&hits, &e.name, last + if twice { 90 } else { 15 });
+            println!("took {} of {} expected{}", sim::thousands(took), sim::thousands(expected), if twice { ": there were later hits than expected, like those of a second weapon" } else { "" });
+            // Several bosses do not go past 49% or 9% of their HP in one blow.
+            let stopped = took < expected && [9, 49].contains(&(u64::from(hp) * 100 / u64::from(e.most)));
+            if whole && !stopped && took > 0.0 && took < e.hp as f32 && !hits.contains(" frames late") && !twice && (sure || dealt(&hits, &e.name, u32::MAX) == took) {
+                sim::calibrate(kind(&e.name), took, expected, sim::calibration(kind(&e.name)).0);
+            }
         }
         Ok(())
     }
@@ -243,8 +276,39 @@ impl Session {
         Err("its row does not come into view".into())
     }
 
-    /// When each of them is tapped: as it was said, else as the attacks chain best.
-    fn frames_of(&self, parts: &[Part], skills: &[Option<Skill>], team: &[Fighter]) -> Result<Vec<u32>, String> {
+    /// What this turn takes from its target, and whether that is all of it: no esper, item or unknown skill, no break or boost, and
+    /// the very version of the enemy; and whether it is known when all hits come. `alone`: there is no other enemy. None when a frame was given by hand, or when the ATK of a unit is not known
+    /// (`sim::note_unit`), or the DEF of the enemy.
+    fn expected(&self, enemy: &Enemy, alone: bool, parts: &[Part], skills: &[Option<Skill>], asked: &[(usize, String)], team: &[Fighter]) -> Option<(f32, bool, bool)> {
+        if asked.is_empty() || parts.iter().any(|p| p.frame.is_some()) {
+            return None;
+        }
+        let helper = helper_now(team);
+        let stats = |n: usize| {
+            let known = match parts[n].place - 1 {
+                place if helper == Some(place) => companion_strength(),
+                place => sim::strength(&team[place].name, team[place].mp, team.iter().filter(|f| f.name == team[place].name).count() > 1),
+            };
+            // Who heals or helps needs none.
+            known.or_else(|| skills[n].as_ref().is_some_and(|s| !hits(s)).then_some(([1, 0, 0], false)))
+        };
+        let stats: Vec<([u32; 3], bool)> = asked.iter().map(|a| stats(a.0)).collect::<Option<_>>()?;
+        let actions: Vec<String> = asked.iter().zip(&stats).map(|((n, what), s)| sim::part(parts[*n].finish, s.0, what.trim_start_matches("finish "))).collect();
+        let monster = self.monster(kind(&enemy.name), Some(enemy.most.into())).filter(|m| plain(&m.name) == kind(&enemy.name))?;
+        let (lines, sum) = self.summed(&monster, sim::calibration(kind(&enemy.name)).0, &actions).ok()?;
+        let changes = |s: &Skill| ["reduce", "lower", "boost", "raise", "increase"].iter().any(|w| s.text.contains(w)) || !alone && s.text.contains("random");
+        let counts = |((line, (n, _)), (_, sure)): ((&String, &(usize, String)), &([u32; 3], bool))| {
+            let strikes = line.split(' ').nth(1) != Some("-");
+            (!strikes || *sure && !line.contains(" ? ")) && !skills[*n].as_ref().is_some_and(changes)
+        };
+        let all = parts.iter().filter(|p| p.what != What::Guard).count() == asked.len();
+        let whole = all && monster.hp == u64::from(enemy.most) && lines.iter().zip(asked).zip(&stats).all(counts);
+        (sum > 0.0).then_some((sum, whole, !lines.iter().any(|l| l.contains(" ~"))))
+    }
+
+    /// When each of them is tapped: as it was said, else as the attacks chain best. Also how the solver was asked for whom, and when the
+    /// last hit comes.
+    fn frames_of(&self, parts: &[Part], skills: &[Option<Skill>], team: &[Fighter]) -> Result<(Vec<u32>, Vec<(usize, String)>, u32), String> {
         let companion = std::fs::read_to_string(cached("companion")).unwrap_or_default();
         let names = units(&team.iter().collect::<Vec<_>>(), &companion);
         let (mut all, mut asked) = (vec![0; parts.len()], Vec::new());
@@ -261,7 +325,7 @@ impl Session {
             }
         }
         let mut names: Vec<String> = parts.iter().map(|p| said(&p.what)).collect();
-        let mut told = String::new();
+        let (mut told, mut last) = (String::new(), 0);
         if !asked.is_empty() {
             let reply = self.dev.agent(&format!("ahead;taps {}", asked.iter().map(|a| a.1.as_str()).collect::<Vec<_>>().join(" / ")));
             let known = reply.split_once('\n').and_then(|(_, taps)| tap_frames(taps)).filter(|t| t.0.len() == asked.len());
@@ -269,13 +333,14 @@ impl Session {
             asked.iter().zip(frames).for_each(|((n, _), f)| all[*n] = f);
             asked.iter().zip(reply.lines().next().unwrap_or("").split(" / ")).for_each(|((n, _), name)| names[*n] = name.into());
             told = format!(" | {chain}");
+            last = reply.rsplit_once(" last @").and_then(|l| l.1.trim().parse().ok()).unwrap_or(0);
         }
         // What cannot land on the top would come first.
         if let Some((p, _)) = parts.iter().zip(&names).find(|(p, name)| p.finish && p.frame.is_none() && (["-", "?"].contains(&name.as_str()) || asked.iter().all(|a| parts[a.0].place != p.place))) {
             return Err(format!("turn: {}: no attack whose hits are known, so it cannot finish the chain: give each unit its @FRAME. Nobody has acted", called(team, p.place)));
         }
         println!("{}{told}", parts.iter().zip(all.iter().zip(&names)).map(|(p, (f, name))| format!("{}@{f} {name}", p.place)).collect::<Vec<_>>().join(" | "));
-        Ok(all)
+        Ok((all, asked, last))
     }
 
     /// Wait until the units have commands again, or the battle is over or tells something.
@@ -299,13 +364,23 @@ mod tests {
     use super::*;
 
     const TEAM: [&str; 4] = ["Edgar LB9% 670/670 30 cmd=attack", "Edgar LB100% 670/670 30 cmd=ability", "Rosa LB9% 800/800 40 cmd=attack", "Cecil LB9% 0/900 9"];
-    const MENU: &str = "BattleAbilityMenuScene 900 1600\n0 450 200 mp 60\n1 450 400 Fire Fire damage to one enemy mp 3 black 1\n2 450 500 Fire Breath Fire damage to all enemies mp 9\n3 450 600 Royal Shock Damage all enemies +LB\n4 450 700 Cura Restore HP for one ally mp 7 white 3\n5 450 800 ~Raise Revive one ally mp 90 white 4 (MP low)\n6 450 900 Hellfire Deal fire damage to all Ifrit enemies\n7 450 1000 Thunder Lightning damage to one enemy mp 3 black 1\n8 450 1100 Curaja Restore HP for all allies mp 20 white 6\n9 450 1140 Rally Damage to one enemy and boost ATK for all allies mp 8\n10 450 1180 Share Restore HP for one ally and MP for all allies mp 9\n11 90 1500 list_return\n";
+    const MENU: &str = "BattleAbilityMenuScene 900 1600\n0 450 200 mp 60\n1 450 400 Fire Fire damage to one enemy mp 3 black 1\n2 450 500 Fire Breath Fire damage to all enemies mp 9\n3 450 600 Royal Shock Damage all enemies +LB\n4 450 700 Cura Restore HP for one ally mp 7 white 3\n5 450 800 ~Raise Revive one ally mp 90 white 4 (MP low)\n6 450 900 Hellfire Deal fire damage to all Ifrit enemies\n7 450 1000 Thunder Lightning damage to one enemy mp 3 black 1\n8 450 1100 Curaja Restore HP for all allies mp 20 white 6\n9 450 1140 Rally Damage to one enemy and boost ATK for all allies mp 8\n10 450 1180 Share Restore HP for one ally and MP for all allies mp 9\n11 450 1220 Barrage Attack four enemies chosen at random mp 16\n12 90 1500 list_return\n";
     const ITEMS: &str = "BattleItemMenuScene 900 1600\n0 450 200 mp 60\n1 450 450 Potion x 6\n2 90 1500 list_return\n";
 
     fn battle(units: &[String]) -> String {
         let rows: String = units.iter().enumerate().map(|(n, u)| format!("{} {} 1200 {u}\n", n + 1, 100 * (n + 1))).collect();
-        format!("RbBattleScene 900 1600\n0 450 300 Golem 900/900 +target\n{rows}9 700 1540 auto\n")
+        format!("RbBattleScene 900 1600\n0 450 300 Golem {} +target\n{rows}9 700 1540 auto\n", HP.get())
     }
+
+    const ONCE: &str = "@30-40 500, 3 hit frames, most 200 @30\n";
+    // What the last blow did, for `hits`.
+    thread_local!(static HITS: std::cell::Cell<&'static str> = const { std::cell::Cell::new(ONCE) });
+
+    // "~" when the frames of an attack are not measured.
+    thread_local!(static SURE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") });
+
+    // The HP of the enemy.
+    thread_local!(static HP: std::cell::Cell<&'static str> = const { std::cell::Cell::new("900/900") });
 
     /// A battle; `slow`: so many looks go by until the units have commands again.
     fn game(slow: usize) -> (Session, crate::fake::Asked) {
@@ -319,9 +394,10 @@ mod tests {
             match cmd.split(&[' ', ';']).collect::<Vec<_>>()[..] {
                 ["ahead", "taps", ..] => {
                     let names = cmd.split(" / ").map(|n| if n.contains("cura") { "-" } else { "1 abi A" }).collect::<Vec<_>>();
-                    return format!("{}\nx{}: 9 hits\n", names.join(" / "), " @5".repeat(names.len()));
+                    return format!("{}\nx{}: 9 hits\ndeals 1 last @40\n", names.join(" / "), " @5".repeat(names.len()));
                 }
-                ["hits"] => return "@30-40 500, 3 hit frames, most 200 @30\n".into(),
+                ["lookup:", "sim", ..] => return (0..cmd.split(" / ").count() - 1).map(|n| if cmd.split(" / ").nth(n + 1).unwrap().contains("cura") { format!("{}@0 - cura 0\n", n + 1) } else { format!("{}@0 {}7 abi A 500\n", n + 1, SURE.get()) }).collect(),
+                ["hits"] => return HITS.get().into(),
                 ["s", x, "1200", tx, ty, ..] => {
                     *open = x.parse::<usize>().unwrap() / 100 - 1;
                     match (tx.parse::<i32>().unwrap() - x.parse::<i32>().unwrap(), ty) {
@@ -390,6 +466,76 @@ mod tests {
         let (mut s, asked) = crate::fake::game(&first, move |_| next.clone());
         s.next_turn();
         assert_eq!(asked.borrow().len(), 2, "a second look that shows the same");
+    }
+
+    #[test]
+    fn a_turn_tells_what_it_takes_and_learns_from_what_it_took() {
+        let turn = |words: &[&str], units: &str| {
+            let _ = std::fs::remove_file(cached("calibration"));
+            std::fs::write(cached("units"), units).unwrap();
+            std::fs::write(cached("monsters"), "#golem\n7 monster Golem\nL9 hp900 mp1 atk1 def30 mag1 spr20\n").unwrap();
+            let (mut s, asked) = game(0);
+            s.do_turn(&mut known(), words).unwrap();
+            let sim = asked.borrow().iter().find(|a| a.starts_with("lookup: sim")).cloned();
+            (sim, std::fs::read_to_string(cached("calibration")).unwrap_or_default())
+        };
+        let (sim, noted) = turn(&["1=finish fire breath", "2=atk"], "Edgar 670 40: 60 212 71\n");
+        assert_eq!(sim.as_deref(), Some("lookup: sim def=30 spr=20 res= cal=1.2 / finish level=60 atk=212 mag=71 row fire breath fire damage to all enemies mp 9 / level=60 atk=212 mag=71 unit Edgar"));
+        assert_eq!(noted, "golem 0.600\n", "500 instead of 1,000");
+        // With an esper beside them, or a break, the sum has not everything.
+        let all = "Edgar 670 40: 60 212 71\nRosa 800 90: 60 9 9\n";
+        for words in [["1=fire breath", "3=esper"], ["1=fire breath", "3=rally"]] {
+            let (sim, noted) = turn(&words, all);
+            assert!(sim.is_some() && noted.is_empty(), "{words:?}");
+        }
+        assert_eq!(turn(&["1=fire breath", "3=cura>1"], all).1, "golem 1.200\n", "a heal takes nothing");
+        // Some attacks do not have the word damage in their row; the page of this unit was never open.
+        assert_eq!(turn(&["1=fire breath", "3=barrage"], "Edgar 670 40: 60 212 71\n").1, "");
+        // A late tap has broken the chain; a second strike is not in the sum.
+        for told in ["the tap for @5 came 9 frames late\n@30-40 500, 3 hit frames, most 200 @30\n", "@30-40 500, 3 hit frames, most 200 @30\n@70-90 400, 3 hit frames, most 200 @70\n"] {
+            HITS.set(told);
+            assert_eq!(turn(&["1=fire breath"], all).1, "", "{told}");
+        }
+        HITS.set(ONCE);
+        // Nobody has to know the strength of a healer.
+        assert_eq!(turn(&["1=fire breath", "3=cura>1"], "Edgar 670 40: 60 212 71\n").1, "golem 1.200\n");
+        // Hits that come late may be of a burst whose frames nobody measured.
+        HITS.set("@30-40 500, 3 hit frames, most 200 @30\n@200-220 400, 3 hit frames, most 200 @200\n");
+        SURE.set("");
+        assert_eq!(turn(&["1=fire breath"], all).1, "golem 1.200\n");
+        SURE.set("~");
+        assert_eq!(turn(&["1=fire breath"], all).1, "");
+        HITS.set(ONCE);
+        assert_eq!(turn(&["1=fire breath"], all).1, "golem 1.200\n");
+        SURE.set("");
+        // A boss that stops at 49% has not shown what the blow would have taken.
+        std::fs::write(cached("monsters"), "#golem\n7 monster Golem\nL9 hp2000 def30 spr20\nL9 hp10000 def30 spr20\n").unwrap();
+        let learns = |hp: &'static str| {
+            let _ = std::fs::remove_file(cached("calibration"));
+            HP.set(hp);
+            game(0).0.do_turn(&mut known(), &["1=fire breath", "2=atk"]).unwrap();
+            HP.set("900/900");
+            cached("calibration").exists()
+        };
+        assert_eq!(["980/2000", "999/2000", "950/10000", "1000/2000", "5100/10000", "1000/2001"].map(learns), [false, false, false, true, true, false], "nor has one of a version that the tables lack");
+        // It fell, and the next wave has another one like it.
+        let _ = std::fs::remove_file(cached("calibration"));
+        let mut s = game(0).0;
+        s.keep(&s.screen.replace("900/900", "400/900"));
+        s.do_turn(&mut known(), &["1=fire breath"]).unwrap();
+        assert!(!cached("calibration").exists());
+        // The companion is known from the list.
+        std::fs::write(cached("companion"), "Rosa\nMiyuki").unwrap();
+        std::fs::write(cached("strength"), "534 210 60").unwrap();
+        let (sim, noted) = turn(&["1=fire breath", "3=atk"], "Edgar 670 40: 60 212 71\n");
+        assert!(sim.as_ref().unwrap().ends_with("level=60 atk=534 mag=210 unit Miyuki") && noted == "golem 0.600\n", "{sim:?} {noted}");
+        std::fs::write(cached("strength"), "534 210").unwrap();
+        assert_eq!(turn(&["1=fire breath", "3=atk"], "Edgar 670 40: 60 212 71\n").1, "", "its level is a guess");
+        std::fs::remove_file(cached("companion")).unwrap();
+        // Rosa's page was never open; and frames by hand are another chain.
+        assert_eq!(turn(&["1=fire breath", "3=atk"], "Edgar 670 40: 60 212 71\n"), (None, String::new()));
+        assert_eq!(turn(&["1=fire breath@0", "2=atk@9"], "Edgar 670 40: 60 212 71\n"), (None, String::new()));
+        assert_eq!(dealt("golem a @1-9 100, 2 hit frames\nGolem B @1-9 70, 2 hit frames\nGolem B @50-60 5, 1 hit frames\nGolem B @300-300 90000, 1 hit frames\n", "golem b", 60), 75.0, "poison comes later");
     }
 
     #[test]
@@ -467,7 +613,7 @@ mod tests {
             let team = fighters(&parse_screen(&s.screen));
             let mut q = Quest { menus, ..known() };
             assert_eq!(s.order(&mut q, &part("1=fire breath").unwrap(), &team, None), Ok(Some(skill("Fire Breath Fire damage to all enemies mp 9").unwrap())));
-            assert_eq!(q.menus["Edgar 670"].len(), 10);
+            assert_eq!(q.menus["Edgar 670"].len(), 11);
         }
     }
 

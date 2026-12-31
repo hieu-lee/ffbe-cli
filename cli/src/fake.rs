@@ -38,8 +38,6 @@ impl Host for Fake {
 
 /// A session with a game that answers like this, and the requests that it gets. `screen` is open.
 pub fn game(screen: &str, answer: impl Fn(&str) -> String + 'static) -> (Session, Asked) {
-    // Not the files of the player: a folder beside this program, in `target`.
-    std::env::set_var("FFBE_CACHE", std::env::current_exe().unwrap().with_file_name("ffbe-test-cache"));
     let asked = Asked::default();
     let dev = Box::new(Fake { answer: Box::new(answer), asked: asked.clone(), other: Cell::default() });
     (Session { dev, printed: Vec::new(), screen: screen.into(), live: !screen.is_empty(), queue: Vec::new(), coords: false, ran: false, waiting: None, opened: None, solved: Default::default() }, asked)
