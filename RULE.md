@@ -349,15 +349,18 @@ Cheapest first:
 
 1. **Gear**: on `Unit`, `t UNIT t equip t equipment t strongest` opens "Optimize"; select the slots
    and the stat (each shows `+selected`), then `t decide`. Or look for the best single piece:
-   `st UNIT +atk`. `ffbe gear 2 1=atk 3=mag` does it for several units of a party in one go.
+   `st UNIT +atk`. `ffbe gear 2 1=atk 3=mag` does it for several units of a party in one go, and `ffbe party 2 1=Rain`
+   puts units and espers there first.
    **Each party keeps its own gear**, so a unit that is new in a party has other gear there, or none. Changes are
    saved when you go Home. A question about the Brave Shift form means that the other form is still bare: equip it too.
 2. **Esper** in the slot below each unit (`no esper` on the Unit page), and a **vision card**
-   (`visioncard` tab of the unit).
+   (`visioncard` tab of the unit). For FFBE ReVision `ffbe esper` lists yours, `esper feed` raises one, and `esper board`
+   finds the way to a killer.
 3. **Leader**: its leader skill counts for all units that match. `st` marks the leader; the unit
    menu has `leaderchange`. A leader skill of +500% ATK is more than any gear.
 4. **Level**: experience units and quests. Spend them on the units that you keep, damage dealers
-   first. `awaken to` in `i UNIT` lists what the next step needs.
+   first. `ffbe level UNIT` tells the EXP that is missing, and spends it with `go`. `awaken to` in `i UNIT` lists what the
+   next step needs; for FFBE ReVision `ffbe awaken UNIT` also counts what is there, and does it with `go`.
 5. **Trust rewards** (TMR, STMR): `own trust TEXT` lists those of your units by what they do. A trust moogle of 100%
    gives one at once, whatever the rarity of the unit; a super trust moogle needs an NV or 7* unit. The shops of
    series events sell both for the certificates of 3 or 4 runs. Fuse them at `Enhance/Awaken`, `Awaken Unit/Obtain`.

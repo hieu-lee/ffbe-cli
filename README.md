@@ -30,159 +30,19 @@ WaveBattle
 
 ## Usage
 
-```
-ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
- s            screen (default)        t T          tap
- h T [ms]     hold (default 800)      sw T D [ms]  swipe from T, 300ms (200 on the field of a battle); D = u|d|l|r[N] (400) or T
- x T@F ..     tap several targets at exact game frames (60/s) from now, for chaining: x 3@0 4@22;
-              in battle it waits until the attacks are over, and leaves out taps once all foes are down
- hits         when the last `x` hit and for how much; taps that came too late come first; a gap that
-              ends a chain starts a new line, of several foes each with its name (last)
- k KEY        key (back|home|menu|enter|N; on the PC back|enter)   w ms   wait (up to 600000)
- num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
- n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a
-              summon up to the list of its results; from that list, closes it; from the results
-              of a quest, Arena, a lost battle, or a fight on a map, taps through their pages (answers
-              no question, only yes to skipping a scene);
-              ends the show of an awakening; closes picture hints
- to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
-              world, or vortex event by name or id; stops where its quests are listed (a quest: at
-              its start page); tells of a place that is not open what opens it.
-              KIND = dungeon town quest area land world. Also the game's pages:
-              home, unit, item, shop, gacha, friend, craft, espers, equipment, expedition, arena;
-              banner NAME|ID = the page of a summon banner;
-              the scene at the first visit of a town is gone through as with n, it may end in a fight;
-              other commands may follow; quote a name that holds a command word (map)
- play [QUEST] [all] [anyway] [steal] [party N]   play a quest from the open list (the lowest without all
-              its stars) or a named one up to its reward, with its objectives: picks the strongest
-              companion, casts and evokes what they ask for, attacks in chains, revives, cures
-              petrify and confusion and heals where a unit can (a heal for all allies); tough enemies
-              meet the best skills, several weak ones on a map cheap skills on all enemies; keeps the
-              last wave alive while something is still to be done; stops when an ally stays down;
-              walks an exploration and takes what lies there, also with keys. all = one after the
-              other; steal = steal once in each wave; party N = with this page of the party (without it the open one, or when that
-              does not fit an objective like Party of 3 or less the strongest page that does;
-              the next quest has the open one again); anyway =
-              although an objective or the HP speaks against it. No lapis or continues, an item only for
-              an objective; stops at any question that it does not know. `play` alone goes on with what
-              has begun. Takes the rest of the line
- play QUEST plan   only show the open objectives and which known units can do them; for FFBE ReVision also whether
-              poison works on who has to fall in a certain way
- auto QUEST N [party P]   play a quest N times (1 to 99) with the repeat of the game itself, which does each time what was done
-              in it by hand the last time: units without that only attack. Goes to the quest, takes the strongest companion,
-              waits until the runs are over, and tells what they gave; tells too why it stopped before. No lapis (last)
- raid N [QUEST [party P] [with=UNIT ..] [atk=A] TURN]   N raid fights with a companion who is one of these units and has A ATK or
-              more: the strongest one of the first list that has any, favorites first (without
-              with= and atk=: the strongest one of the open list). TURN = the words of `turn`
-              (1=Chainsaw '2=finish Rockbreaker'), done in each turn; who has none defends. It stops when a command cannot be
-              given or somebody is down. Several, with / between them: the first one whose conditions hold: 'foe>700' (somebody
-              has more HP), most=2800 (somebody has so much at full HP), turn=1. The word play in place of a TURN: by itself,
-              as `play`, which stops when it gets too hard. Without words after N: as the last time. Stops when the rank rises, as that fills the orbs of the arena (last)
- arena [N|plan] [TURN]   arena fights until the orbs are out or one is lost: against the opponent who is worth most by his points
-              and the fights with him before, one orb each until the bonus for wins in a row is 100%, then all at once. A command
-              that cannot be given becomes an attack of all. plan = only look at the opponents. Without a TURN: as the last time,
-              or by itself when there was none. A line of its own: names can hold the word arena
- colo N [max=HP] [TURN]   colosseum fights, one orb of the arena each, up to enemies with HP at most (3000). TURN as for the arena. None
-              of these three goes on without orbs, as the game would sell them for lapis (last)
- turn PLACE=SKILL[@FRAME][>ALLY] ..   one turn of a battle as you planned it: turn 1=Chainsaw 2=atk
-              '3=Cura>1' 4=def '5=finish Rockbreaker'. PLACE = 1-6 as the units stand on the screen, also ALLY;
-              SKILL = the start of its row in the menu, lb, esper, atk, def, or item NAME; quote what has a
-              space or >; not a skill with several picks (Dualcast): set those by hand. Sets and checks
-              every command before the first unit acts; skills of the last time come back with one tap on reload,
-              so the same turn in the next wave is quick; who is not named does not act. FRAME = when the
-              unit is tapped, as for x: for all who do not defend, or for none.
-              Then the attacks chain: what deals no damage comes first, the attack with the fewest hits
-              (or the one with finish) lands on the top. Prints the taps, the `hits`, and the screen: that
-              of the next turn when all who can act were named. Other commands may follow, also the next
-              turn
- tour [plan] [keys] [boss] [story] [skip X,Y ..]   take everything on the open town or exploration on the
-              shortest way, which is known before the first step: chests, harvest points, and people with a quest that
-              begins or can be finished, or who open a way in a talk (says Yes to them, never for
-              lapis; gives no rare things or gear). Fights on the way as `play` does; does not
-              touch the goal, walks around the bosses, and names them (but fights one that a begun quest wants). Prints what each thing gave, then
-              what is left and why. keys = locked chests too; boss = then fight the bosses, take what lies
-              behind them, and leave the exploration by its goal (it does not look after objectives, also
-              not what they forbid: `play` does, or fight by hand before); story = then walk to where the story goes on, with
-              its talks and fights (with boss it does not leave while such a scene is left); plan = only print the way; skip = leave out what is on these tiles
- esper        FFBE ReVision: your espers with stars, level and CP, and the stones that you have (last, like the next two)
- esper feed NAME [STONE] [N]   raise its level with stones of its colour (x1.5), Megacites, then Magicites, no more
-              than the highest level takes; STONE = only this kind (a Supercite is never taken by itself); N = so many
-              of one kind (an ore, which gives CP, needs it). NAME is the whole name, here and for board
- esper board NAME [NODE] [go]   its CP, and the cheapest ways to killers, its main stat, and all else; NODE = a
-              name or a place as 0,1: the way to it. go = learn it and what stands before it; a name must then be whole and
-              the only one. The CP of Lakshmi only with the word allowed too: when the user has said so
- awaken NAME [go]   FFBE ReVision: what the next awakening of a unit takes, as own/needed; go = do it when all is there.
-              Only materials, never a unit. NAME = its whole name, or Edgar lv 40 for one of several: without the
-              level it is the one whose page is open, else the only one in the list to enhance (last)
- level NAME [N] [go]   the EXP that a unit needs to level N (its highest one if left out), and how much is there; go = spend it.
-              After a name with its level, or that ends with a number, N has to stand: level Edgar lv 40 60 (last)
- gear N [PLACE=HOW [SLOT=NAME ..]] ..   the gear of party N (arena = that of the arena): 3=atk puts the best free gear for ATK
-              (atk def mag spr hp mp) on place 3 of its page, counted from the left; bare = take all off, also materia, vision card, and skin;
-              keep = leave it as it is, and let nobody take a piece from it. Then single pieces: head=Red Cap
-              (rhand lhand head body acc1 acc2, and materia by the first words of its name: one that is on already counts), also from
-              another unit. Name who shall have the best first: but
-              what another unit of the party wears is not free, it has to be named, as rhand=Last Server.
-              Without places: show all. The search for the best takes no materia and no vision card (last)
- party N [PLACE=UNIT ..] [esper PLACE=ESPER ..]   put units and espers on the places of party N, or arena: 1=Rain '3=Edgar lv 40'; without
-              a level who has that name there stays, else the highest one of the list comes, which has only units that are not in
-              this party. The esper of a place stays. A unit that is new in a party has other gear there, or none: then gear.
-              Without places: show it (a line of its own, first and last: names can hold the word party)
- mon          the account and what is due, the greatest waste first, at most 12 lines (last): rank, energy,
-              money, orbs with the time they are full, mail, daily tasks, dates, and in FFBE ReVision unused stock for
-              the units and espers whose page was open before. Only looks: reads Home when
-              it is open, else tells the last reading, with the orbs that came since (to home mon = read
-              it now, also after orbs were spent or something was claimed)
- mon done KEY   a daily task is done; mon date 2027-01-09T20:00 TEXT = remind of something that ends or begins
- i [KIND] NAME|ID [/TEXT]   look up anything: the best match in full, then other matches
-              as 'id kind name'; the name of a stage shows its quest with only the stages of that
-              name; /TEXT = only lines with that text, of a quest whole missions (/from, /chain, /drop;
-              /new = quest objectives with this reward that you have not met yet, /new all;
-              /ai = the rules a monster follows, /hp9000 = its version with that HP; for FFBE
-              ReVision a last line tells when poison works on it;
-              /board = the way to the killers on an esper's board, /board atk+ = to other nodes)
-              KIND = unit gear materia card esper item key magic abi lb recipe quest shop
-              banner event monster; takes the rest of the line, like own
- own [KIND] [NAME]   what the save owns, with counts (worn = in the active party; each party
-              has its own gear)
- own trust TEXT   the trust rewards (TMR, STMR) of your units with TEXT in what they do (evade,
-              provoke, stop, death, chain cap, a name), your progress, and your trust moogles
- chain A / B x2 ..   best tap frames for `x` to chain 2-6 attacks (ability, LB, magic, or a
-              unit's normal attack, `unit A` if an ability has its name; x2 = cast twice), with hits and
-              damage multipliers;
-              `finish C +200` = C has to land on the top of the chain, its chaincap is 200;
-              `C @566` = its first hit comes 566 frames after the tap (from `hits`), for a `~`
- sim ENEMY [hp=N] [def=-20] [spr=-20] / UNIT ATK [L80] SKILL [killer=50] / finish UNIT ..   what a turn takes
-              from an enemy, before it is played: frames, damage of each with the chain, and what is left.
-              ATK = the ATK or MAG on the unit's page, whichever the skill uses; L60 if left out, it also
-              tells whose form's burst `lb` is; SKILL =
-              its name, lb or atk. def=-20 = after a break, def=30 = the stat itself, for an enemy that the
-              tables lack. Then, for FFBE ReVision, whether poison works on it. sim real 66000 = what it took: later sums are
-              corrected by the last five; `turn` notes that itself for units whose page was open since
-              their gear changed.
-              SKILL x2 = with a weapon in each hand (at most: each strike has less ATK);
-              212/71 = ATK/MAG for a hybrid skill; ? = not in the sum
- opt RACES UNIT / UNIT / ...   burst setups and gear from inventory for 5-6 maxed units (opt help)
- st           effective stats and gear of the active party, one line per unit
- st UNIT      all totals of an owned unit: party slot 1-6, name part, or NAME#2 for the second
-              match; `NAME shift` = its Brave Shift form
- st dv ..     the same for the chosen party of Dark Visions, `st dv15 ..` for its party 15
- st UNIT +STAT   owned gear, materia, cards and espers that raise STAT, best first (atk, evade,
-              provoke, dragon, fire ..; a wrong STAT lists all names); takes the rest of the line
- map [R]      exploration map around you, radius R tiles (default 10; no screen, last)
- mv u3 r5 ..  walk tiles on a map: up/down/left/right N (stops early at walls)
- go X,Y|NAME  walk to a map tile, or to the nearest thing named so (item shop, chest, harvest, goal, npc); a blocked target (NPC, object):
-              stop next to it (else within 2 tiles) and tap it to talk/open, or bump into it; avoids
-              exits/goals/spots that are not the target (use mv to cross one); goes on after a
-              fight that ends without a command
- start        launch the game; wake it when it sleeps, relaunch it when it hangs
- raw          debug node dump
- pull DEV LOCAL  copy a file from the game's /data/data/ directory out (to refresh tables)
-T = id from the last printed screen | x,y | label text (case-insensitive; exact, then
-    prefix, then the start of a word in it), looked up on the live screen after earlier steps settle;
-    in a list type whole words: a part of a word is slow, it searches the whole list first
--c  show item centers (x y); the screen counts as 900 wide at any size,
-    or 1800 in the wide picture of the PC version
-```
+`ffbe [-c] [cmd ...]` runs the commands in order and prints the settled screen last. `ffbe help` prints
+[cli/help.txt](cli/help.txt), the one list of all commands with their words and limits. In short:
+
+| for | commands |
+| --- | --- |
+| look and tap | `s` `t` `h` `sw` `k` `w` `num` `n` `start` |
+| go somewhere, walk, and take what lies there | `to` `tour` `map` `mv` `go` |
+| fight | `play` `auto` `raid` `arena` `colo` `turn` `x` `hits` |
+| make units and parties stronger | `gear` `party` `level` `awaken` `esper` |
+| plan an attack | `chain` `sim` `opt` |
+| look something up | `i` `own` `st` |
+| keep an eye on the account | `mon` |
+| work on this program | `raw` `pull` |
 
 A command that plays or looks at the game first launches it if it is not running, and starts or
 replaces the agent when needed. Lookups (`i`, `own`, `st`, `opt`, `chain`, `sim`) never start the Windows version: without it they
@@ -199,7 +59,7 @@ Several calls can run at the same time: lookups (`i`, `own`, `st`, `opt`, `chain
 `hits`, `raw`, `tour plan`) never wait for a call that plays, and do not slow it down. Calls that touch the game go one after the other:
 a second one waits up to 20 seconds, then it ends with an error that names the call that holds the game.
 
-How to read the output:
+### Output
 
 - The first line is the scene, for example `Home`, `WaveBattle`, or `BattleAbilityMenu`.
 - `~` marks a disabled item and `»` marks dialog. Use `n` to skip all dialog, and to tap through
@@ -211,7 +71,7 @@ How to read the output:
 - Decoration is left out: borders, gauges, empty slots, 0% resistances, and disabled buttons
   that only a picture names. The header bar (rank, energy, coins, lapis) shows on `Home` only.
 
-Steps run in order:
+### Steps
 
 - After the last step the CLI waits until the game takes input again: scene changes, server
   calls, sliding layers, and in battle running attacks and the foes' turn. No `w` is needed.
@@ -231,6 +91,8 @@ Steps run in order:
   which can take a minute or more in a long one.
 - A screen without buttons continues with a tap anywhere (`t 450,800`); `n` does that on the
   pages after a battle.
+
+### Shops, options, gear, summons
 
 Shops: each product is one line, `Potion Held 0 coin 100 ..`; tapping it opens the page to buy it:
 `ffbe t Potion t buy_town t yes t ok`. A slider chooses how many: `num 300` sets it, `num max` moves
@@ -252,7 +114,9 @@ button says what it takes (`free 1`, `ticket 1`, `summon 500`). For example, `ff
 t free t free n` takes a free summon and prints the units, and another `n` goes on to the bonus
 items and back. `!.. is used up` means that the limit of the day or week is reached.
 
-Travel: `ffbe to earth shrine`, `ffbe to "Dalnakya Cavern - Exit"` or `ffbe to raids` (a folder
+### Travel
+
+`ffbe to earth shrine`, `ffbe to "Dalnakya Cavern - Exit"` or `ffbe to raids` (a folder
 of vortex events) finds the place on the maps, goes back or Home when it is elsewhere, scrolls,
 and changes vortex tabs; where it does not see the place, it sets their season menu to All Events.
 `to farplane` takes the vortex's button `another`.
@@ -263,7 +127,9 @@ known step of the way is still locked. Behind it stands what opens the place, an
 lies between: `it opens after the scene at 28,45 in Village of Ambel, door (0,36), a fight with Veritas of the Heavens;
 next in the story for that: the quest Whispering Pass - Wicked Temptation`. `to` never leaves a running quest.
 
-Battle: foes are items with their HP; tap one to make it the `+target`. A unit panel reads
+### Battle
+
+Foes are items with their HP; tap one to make it the `+target`. A unit panel reads
 `name LB-gauge hp/max mp cmd=`. Tap the panel to act with its queued command (`cmd=attack` by
 default); no `cmd=` means the unit has acted or cannot act. Ailments follow the HP of units and
 foes: `353/581 sleep 2t`. Swiping only changes the command: down for
@@ -281,7 +147,9 @@ Firaga t Enlightga`. A pick for an ally asks for its target at once, before the 
 Use `i <unit name>` to plan: for example, a companion whose abilities "fill LB gauge for all
 allies" makes LB missions easy.
 
-Chaining: hits of different units on the same foe, at most 20 frames apart, chain for more
+### Chains
+
+Hits of different units on the same foe, at most 20 frames apart, chain for more
 damage (+10% each, +20% per shared element, +30% when they land on the same frame). Queue the
 skills, then tap the units at exact game frames with `x`: `ffbe x Rain@0 Lasswell@0` for the
 same skill, or `x Rain@0 Lasswell@32` when the second one's hits come 32 frames sooner. It
@@ -296,6 +164,8 @@ burst, whose delay is an estimate. `hits` tells when the hits of the last `x` la
 with that attack alone, and give the frame of its first hit to the planner (`Omnibus Omega @82`).
 An attack that takes a share of the HP (Graviga, Heartless Angel) can be planned like any other.
 Chains need Options > Limit Burst Display off, because cutscenes stop the clock.
+
+### Plan a turn
 
 `ffbe turn '1=Auto Crossbow' '2=Auto Crossbow' '3=Auto Crossbow' 4=atk` sets the commands, works out the frames, taps, and
 waits, in one call. It takes no chaincap (`+N`), no second round of a unit with two weapons (`x2`), and no measured first hit:
@@ -333,7 +203,9 @@ attack is known: a battle does not show that, so the CLI keeps it from each unit
 Open the page again after a change of gear, or of the party, as each party has its own gear.
 It learns only from a turn whose sum has everything: not with an esper, a break or a boost, a late tap or a second strike, a companion whose level the list does not show (FFBE ReVision), or when the enemy fell.
 
-Lookup: `i` searches every kind of thing by English name (exact, then prefix, then
+### Lookups
+
+`i` searches every kind of thing by English name (exact, then prefix, then
 substring) or id. An owned form of a unit wins, else its highest form. `recipe`, `banner`,
 and `event` names are searched when their kind is given (banners and events also when nothing
 else matches). For example, `ffbe i excalibur`, `ffbe i 100044937 /stance`, `ffbe i banner
@@ -387,7 +259,9 @@ ellesperis`, `ffbe i life orb /drop`.
 - `only for Mage Unit` after a piece of gear, and `for the fifth slot (NV+) only` after a materia,
   are the game's limits: an NV+ unit has four slots for other materia and one for these.
 
-Exploration (towns, dungeons): on a map screen the last line reads like
+### Towns and dungeons
+
+On a map screen the last line reads like
 `map 83x87 at 10,45: npc 14,41; item shop 33,7; obj 7,47`, which gives your tile, everything that
 the minimap names (shops, inn, chests, stairs, quests), and the nearest other events, unless they
 are already items (see below). A `locked chest` needs a key, a `harvest` point gives materials
@@ -402,6 +276,8 @@ one, tap it to talk or open it; from farther away `go` to it, which walks next t
 (or within 2 tiles if nothing nearer is reachable) and taps it, or bumps into it when the
 tap has no effect. Conversations then show as
 `»` dialog (`n` to advance), and choices as plain items to tap.
+
+### The account
 
 `ffbe mon` tells in at most twelve lines how the account stands and what is due, the greatest waste first:
 
@@ -420,6 +296,8 @@ Monday. What `mon date` noted stands in `mon-dates` beside the last screen (`FFB
 `unused:` lines tell what stands there for nothing in FFBE ReVision while it runs: Megacites for an esper below its highest
 level, and units whose materials and gil for the next awakening are there. The items come from the game, the levels from the
 last page of each unit or esper that was open (`grown` beside the last screen): one that was never open is not named.
+
+### Objectives of a quest
 
 `ffbe play QUEST plan` opens the start page of a quest and shows what its open objectives ask for and who can do it, of the units
 whose menus an earlier battle has shown (companions stand under the name of their player):
@@ -441,6 +319,8 @@ that takes more. While gauges are missing, cheap skills of many hits fill them, 
 three turns with less than a full volley `play` says that it cannot wait any longer, and strikes. When several
 bursts are asked for, they wait for each other in the last wave and come at once, as the first could end it. `play`
 does not poison who has to fall to something else or must not fall yet, unless an objective can be met in no other way.
+
+### Take all of a place
 
 `ffbe tour` takes all of a town or an exploration in one call: the agent reads the rooms, doors, chests, harvest
 points and people of the whole place from the scripts that the game has loaded, with the switches that say what is taken,
