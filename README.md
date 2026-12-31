@@ -68,6 +68,19 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  auto QUEST N [party P]   play a quest N times (1 to 99) with the repeat of the game itself, which does each time what was done
               in it by hand the last time: units without that only attack. Goes to the quest, takes the strongest companion,
               waits until the runs are over, and tells what they gave; tells too why it stopped before. No lapis (last)
+ raid N [QUEST [party P] [with=UNIT ..] [atk=A] TURN]   N raid fights with a companion who is one of these units and has A ATK or
+              more: the strongest one of the first list that has any, favorites first (without
+              with= and atk=: the strongest one of the open list). TURN = the words of `turn`
+              (1=Chainsaw '2=finish Rockbreaker'), done in each turn; who has none defends. It stops when a command cannot be
+              given or somebody is down. Several, with / between them: the first one whose conditions hold: 'foe>700' (somebody
+              has more HP), most=2800 (somebody has so much at full HP), turn=1. The word play in place of a TURN: by itself,
+              as `play`, which stops when it gets too hard. Without words after N: as the last time. Stops when the rank rises, as that fills the orbs of the arena (last)
+ arena [N|plan] [TURN]   arena fights until the orbs are out or one is lost: against the opponent who is worth most by his points
+              and the fights with him before, one orb each until the bonus for wins in a row is 100%, then all at once. A command
+              that cannot be given becomes an attack of all. plan = only look at the opponents. Without a TURN: as the last time,
+              or by itself when there was none. A line of its own: names can hold the word arena
+ colo N [max=HP] [TURN]   colosseum fights, one orb of the arena each, up to enemies with HP at most (3000). TURN as for the arena. None
+              of these three goes on without orbs, as the game would sell them for lapis (last)
  turn PLACE=SKILL[@FRAME][>ALLY] ..   one turn of a battle as you planned it: turn 1=Chainsaw 2=atk
               '3=Cura>1' 4=def '5=finish Rockbreaker'. PLACE = 1-6 as the units stand on the screen, also ALLY;
               SKILL = the start of its row in the menu, lb, esper, atk, def, or item NAME; quote what has a

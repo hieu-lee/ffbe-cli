@@ -45,8 +45,9 @@ const STILL: (u32, u32) = (30, 10);
 const LONG: u32 = 400;
 
 impl Session {
-    /// The whole name of a quest, and the page before its departure is open, with this party and the strongest companion.
-    fn ready(&mut self, stage: &str, party: Option<u32>) -> Result<String, String> {
+    /// The whole name of a quest, and the page before its departure is open, with this party and the strongest companion, or
+    /// the strongest one of these units with so much ATK (see `companion_of`).
+    pub(super) fn ready(&mut self, stage: &str, party: Option<u32>, with: &[&str], atk: u32) -> Result<String, String> {
         self.refresh();
         // The page of another quest may be open: only its list, or the way to it, leads to the right one.
         if named(&quests(&self.all_rows()), stage).is_none() {
@@ -69,6 +70,9 @@ impl Session {
             } else if self.screen.starts_with("MissionChallenge") {
                 name = whole(name, page_name(&items))?;
                 self.press("Next");
+            } else if self.screen.starts_with("SupportSelect") && !(with.is_empty() && atk == 0) {
+                let at = self.companion_of(with, atk).ok_or("no such companion with so much ATK in any of the lists: nothing has begun")?;
+                self.tap(at);
             } else if let Some(at) = self.screen.starts_with("SupportSelect").then(|| self.companion(None).or_else(|| self.show("Depart without companion"))).flatten() {
                 self.tap(at);
             } else if self.screen.starts_with("ReadyForMission") {
@@ -94,6 +98,28 @@ impl Session {
         Err(format!("the way to {stage} ends here: see the screen"))
     }
 
+    /// The strongest companion of these units (none: of any) with at least so much ATK, of the first list that has one. The own
+    /// favorites come first.
+    fn companion_of(&mut self, units: &[&str], atk: u32) -> Option<(f32, f32)> {
+        let listed = |s: &str| s.contains(" spr ").then_some(());
+        self.until(listed);
+        for list in ["favorite", "enemy1st", "enemy2nd", "event1st", "event2nd"] {
+            if parse_screen(&self.screen).iter().any(|i| i.3 == list) {
+                self.press(list);
+            }
+            if listed(&self.screen).is_none() {
+                self.look_again(); // it still loads, or nobody is there
+            }
+            let rows = self.all_rows();
+            let fits = |row: &str| helper(&rows, row).is_some_and(|(_, unit)| units.is_empty() || units.iter().any(|u| plain(&unit) == plain(u)));
+            let best = rows.iter().filter(|i| i.3.contains(" spr ") && fits(&i.3)).filter_map(|i| Some((attack(&i.3)?, &i.3))).filter(|c| c.0 >= atk).max_by_key(|c| c.0);
+            if let Some((_, row)) = best {
+                return self.noted_companion(&rows, row);
+            }
+        }
+        None
+    }
+
     /// `auto STAGE N [party P]`
     pub fn auto(&mut self, words: &[&str]) -> Result<(), String> {
         let mut words: Vec<&str> = words.iter().flat_map(|w| w.split_whitespace()).collect();
@@ -101,7 +127,7 @@ impl Session {
         let runs = words.pop_if(|w| w.parse::<u32>().is_ok()).and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..100).contains(n));
         let (Some(runs), false) = (runs, words.is_empty()) else { return Err("auto STAGE N: a quest and 1 to 99 runs expected".into()) };
         let stage = words.join(" ").replace(';', " "); // ';' separates agent commands
-        let stage = self.ready(&stage, party)?;
+        let stage = self.ready(&stage, party, &[], 0)?;
         self.press("repeatsetting");
         let settings = |s: &str| s.starts_with("MissionRepeatSetting").then_some(());
         self.until(settings).ok_or("the settings of the repeat do not open")?;
@@ -160,7 +186,7 @@ impl Session {
     }
 
     /// Go through the pages of the results and collect what they tell.
-    fn gained(&mut self, stage: &str) -> Vec<String> {
+    pub(super) fn gained(&mut self, stage: &str) -> Vec<String> {
         let mut all: Vec<String> = Vec::new();
         for _ in 0..12 {
             let Some(at) = past_results(&self.screen).filter(|_| results(&self.screen) && !self.screen.starts_with("BattleGameOver")) else { break };

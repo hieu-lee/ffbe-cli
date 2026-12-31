@@ -360,7 +360,7 @@ impl Session {
 
     /// Until this shows. A question that has one of these words is answered with yes. Any other one is for the player, above
     /// all about lapis, or about a vision card when not everything was to be taken off.
-    fn answer<T>(&mut self, about: &[&str], shows: impl Fn(&str) -> Option<T>) -> Result<T, String> {
+    pub fn answer<T>(&mut self, about: &[&str], shows: impl Fn(&str) -> Option<T>) -> Result<T, String> {
         for _ in 0..12 {
             if let Some(it) = shows(&self.screen) {
                 return Ok(it);

@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 mod auto;
+mod orbs;
 mod salvo;
 pub mod turn;
 
@@ -762,10 +763,14 @@ fn esper(wants: &[Want]) -> Option<&str> {
     Some(if let Need::Evoke(who) = &want.need { who } else { "" })
 }
 
+/// The ATK in the row of a companion.
+fn attack(row: &str) -> Option<u32> {
+    row.split_once(" atk ")?.1.split_whitespace().next()?.parse().ok()
+}
+
 /// The companion with the most attack, of those whose whole row shows; of those with this esper ("" any),
 /// if there are any. The esper stands behind the row: "Ifrit 21 lv".
 fn companion<'a>(items: &'a Items, esper: Option<&str>) -> Option<&'a (usize, f32, f32, String)> {
-    let attack = |l: &str| l.split_once(" atk ")?.1.split_whitespace().next()?.parse::<u32>().ok();
     let carries = |at: usize| esper.is_some_and(|e| items.get(at + 1).is_some_and(|i| i.3.ends_with(" lv") && plain(&i.3).starts_with(e)));
     items.iter().enumerate().filter(|(_, i)| i.3.contains(" spr ")).filter_map(|(at, i)| Some(((carries(at), attack(&i.3)?), i))).max_by_key(|x| x.0).map(|(_, i)| i)
 }
@@ -1260,9 +1265,14 @@ impl Session {
         let esper = quest.and_then(|q| esper(&q.wants));
         let rows = self.all_rows();
         let label = &companion(&rows, esper)?.3;
-        if let Some((player, unit)) = helper(&rows, label) {
+        self.noted_companion(&rows, label)
+    }
+
+    /// Bring the row of this companion into view, and keep who it is: in the battle it has another name.
+    fn noted_companion(&mut self, rows: &Items, label: &str) -> Option<(f32, f32)> {
+        if let Some((player, unit)) = helper(rows, label) {
             let _ = std::fs::write(cached("companion"), format!("{player}\n{unit}"));
-            let _ = std::fs::write(cached("strength"), salvo::strength(&rows, label).unwrap_or_default());
+            let _ = std::fs::write(cached("strength"), salvo::strength(rows, label).unwrap_or_default());
         }
         self.show(label)
     }
@@ -1857,7 +1867,8 @@ impl Session {
     }
 
     pub fn fights(&self) -> bool {
-        BATTLES.iter().any(|b| self.screen.starts_with(b))
+        // Those of the arena and the colosseum have results that `play` does not know: only `arena` and `colo` begin them.
+        BATTLES.iter().chain(&["ColosseumBattle", "RbBattle"]).any(|b| self.screen.starts_with(b))
     }
 
     /// A turn against the enemy that has to fall in a certain way. Who can, does it, the companion first, who is

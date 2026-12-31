@@ -18,11 +18,27 @@ enum What {
 
 /// What one unit does: "3=finish Rockbreaker@22", "2=Cura>4". Places count from 1, in the order of the screen.
 #[derive(Clone, Debug, PartialEq)]
-struct Part { place: usize, what: What, frame: Option<u32>, ally: Option<usize>, finish: bool }
+pub(super) struct Part { place: usize, what: What, frame: Option<u32>, ally: Option<usize>, finish: bool }
 
 /// Whether a word of the command line belongs to `turn`.
 pub fn is_part(word: &str) -> bool {
     word.split_once('=').is_some_and(|(place, _)| place.parse::<usize>().is_ok())
+}
+
+/// The parts of a turn, checked as far as that goes without a team.
+pub(super) fn read(words: &[&str]) -> Result<Vec<Part>, String> {
+    let all: Vec<Part> = words.iter().map(|w| part(w)).collect::<Result<_, _>>()?;
+    if let Some(p) = all.iter().enumerate().find(|(n, p)| all[..*n].iter().any(|b| b.place == p.place)) {
+        return Err(format!("turn: place {} stands there twice", p.1.place));
+    }
+    let free = |p: &Part| p.frame.is_none() && p.what != What::Guard;
+    if all.iter().any(|p| p.frame.is_some()) && all.iter().any(free) {
+        return Err("turn: give a @FRAME to every unit that does not defend, or to none".into());
+    }
+    if all.iter().filter(|p| p.finish).count() > 1 {
+        return Err("turn: only one attack can land on the top of the chain (finish)".into());
+    }
+    Ok(all)
 }
 
 fn part(word: &str) -> Result<Part, String> {
@@ -53,26 +69,16 @@ fn part(word: &str) -> Result<Part, String> {
 
 /// The whole turn, checked as far as that goes without a tap.
 fn parts(words: &[&str], team: &[Fighter]) -> Result<Vec<Part>, String> {
-    let all: Vec<Part> = words.iter().map(|w| part(w)).collect::<Result<_, _>>()?;
+    let all = read(words)?;
     if all.is_empty() {
         return Err("turn: what does each unit do? For example turn 1=Chainsaw 2=atk '3=Cura>1' 4=def".into());
     }
-    for (n, p) in all.iter().enumerate() {
+    for p in &all {
         let there = |place: usize| team.get(place - 1).ok_or(format!("turn: there is no unit at place {place}"));
         if !there(p.place)?.ready {
             return Err(format!("turn: {} cannot act now", called(team, p.place)));
         }
         p.ally.map_or(Ok(()), |a| there(a).map(|_| ()))?;
-        if all[..n].iter().any(|b| b.place == p.place) {
-            return Err(format!("turn: place {} stands there twice", p.place));
-        }
-    }
-    let free = |p: &&Part| p.frame.is_none() && p.what != What::Guard;
-    if all.iter().any(|p| p.frame.is_some()) && all.iter().any(|p| free(&p)) {
-        return Err("turn: give a @FRAME to every unit that does not defend, or to none".into());
-    }
-    if all.iter().filter(|p| p.finish).count() > 1 {
-        return Err("turn: only one attack can land on the top of the chain (finish)".into());
     }
     Ok(all)
 }
@@ -120,6 +126,12 @@ fn meant(name: &str, menu: &[Skill]) -> Result<Skill, String> {
     }
 }
 
+/// Whether the battle is over: its results are open, or something else that is no page of a battle. A menu is one, and what
+/// Libra tells. The page of the results can say "Battle" too.
+pub(super) fn over(screen: &str) -> bool {
+    !screen.split(' ').next().is_some_and(|scene| scene.contains("Battle")) || results(screen)
+}
+
 /// The command that a unit holds: "attack", "defense", "ability" ..
 fn command(items: &Items, at: (f32, f32)) -> Option<&str> {
     items.iter().find(|i| (i.1, i.2) == at)?.3.rsplit_once(" cmd=").map(|c| c.1)
@@ -132,7 +144,7 @@ impl Session {
     }
 
     /// `q`: with the menus that are known. After an error nobody has acted.
-    fn do_turn(&mut self, q: &mut Quest, words: &[&str]) -> Result<(), String> {
+    pub(super) fn do_turn(&mut self, q: &mut Quest, words: &[&str]) -> Result<(), String> {
         self.refresh();
         self.back_to_field();
         let items = parse_screen(&self.screen);
@@ -187,7 +199,7 @@ impl Session {
     }
 
     /// Close a menu, or the choice of a target.
-    fn back_to_field(&mut self) {
+    pub(super) fn back_to_field(&mut self) {
         for _ in 0..3 {
             if !asks_whom(&self.screen) && !unit_menu(&self.screen) {
                 return;
@@ -350,7 +362,7 @@ impl Session {
             let team = fighters(&parse_screen(&self.screen));
             // One that is in the air gets no command: then nothing changes any more.
             let due = team.iter().any(|f| f.ready) && (whole(&team) || self.screen == before);
-            if due || !self.screen.contains("Battle") || self.screen.contains('»') || results(&self.screen) || fight_over(&self.screen) {
+            if due || over(&self.screen) || self.screen.contains('»') {
                 return;
             }
             before = self.screen.clone();
@@ -452,11 +464,17 @@ mod tests {
     #[test]
     fn a_battle_that_is_over_or_tells_something_is_not_waited_for() {
         let talk = battle(&["Edgar LB9% 670/670 30".into()]) + "10 450 900 »You!\n";
-        for screen in ["ResultSummaryScene 900 1600\n0 450 90 Results\n", "RbResultScene 900 1600\n0 450 90 WIN\n", "EncountBattleScene 900 1600\n0 450 90 battle_result\n", "MapScene 900 1600\n0 450 90 exit\n", &talk] {
+        for screen in ["ResultSummaryScene 900 1600\n0 450 90 Results\n", "RbResultScene 900 1600\n0 450 90 WIN\n", "EncountBattleScene 900 1600\n0 450 90 battle_result\n", "ClsmVsCpuResultScene 900 1600\n0 450 90 Battle Results\n", "MapScene 900 1600\n0 450 90 exit\n", &talk] {
             let (mut s, asked) = crate::fake::game(screen, |_| panic!("it does not wait"));
             s.next_turn();
             assert!(asked.borrow().is_empty());
+            assert_eq!(over(screen), !screen.contains('»'));
         }
+    }
+
+    #[test]
+    fn what_lies_over_a_battle_does_not_end_it() {
+        assert!(["BattleLibraDetailScene 900 1600\n", "BattleAbilityMenuScene 900 1600\n", "BattleMagicTargetSelectScene 900 1600\n"].iter().all(|s| !over(s)));
     }
 
     #[test]

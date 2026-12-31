@@ -375,6 +375,8 @@ Azure Pearls (awakening to NV+). EX units in the party add points; the first cle
 Let the game repeat it by itself: on the start page `t repeatsetting t ON num max t OK t departure` (the far end of
 the slider means no limit). In a battle `t repeatswitch` ends it, `t auto` finishes the run. `ffbe auto QUEST N` does the
 start, waits for the end, and sums up the drops; to stop it before, end that call first, then `t repeatswitch`.
+Orbs come back one an hour and are lost when they are full: `ffbe arena`, `ffbe raid N QUEST ..`, and `ffbe colo N` (the
+colosseum, which takes those of the arena) use them up. Give each its turn once (`ffbe help`); it is kept for the next time.
 `Gil Snapper Tower` from these shops is an item that sells for 500,000 gil (`to item t Items t sell`).
 Point rewards also pay Obnixus Drops and Xenostone Shards. Their pages, always open, sell killer and evasion
 materia, units and moogles: `to shop t "Clash of Wills Exchange Shops"`, then `t arrow_large_r` until your currency

@@ -82,10 +82,19 @@ fn orbs(items: &Items, tile: &str, now: Time, last: Option<Orbs>) -> Option<Orbs
     Some(Orbs { have, most, next })
 }
 
+/// The items of Home, also those with '~': something lies over them.
+fn items_of(screen: &str) -> Items {
+    parse_screen(screen).into_iter().map(|i| (i.0, i.1, i.2, i.3.trim_start_matches('~').into())).collect()
+}
+
+/// How many orbs a tile of the open Home shows.
+pub fn orbs_on(screen: &str, tile: &str) -> Option<u32> {
+    u32::try_from(orbs(&items_of(screen), tile, 0, None)?.have).ok()
+}
+
 /// `last`: the reading before.
 fn home(screen: &str, now: Time, last: Option<&Home>) -> Option<Home> {
-    // '~': something lies over it.
-    let items: Items = parse_screen(screen).into_iter().map(|i| (i.0, i.1, i.2, i.3.trim_start_matches('~').into())).collect();
+    let items = items_of(screen);
     let after = |word: &str| items.iter().find_map(|i| i.3.strip_prefix(word)?.strip_prefix(' ').map(String::from));
     // "2 mission", or only "mission".
     let count = |word: &str, before: Option<u64>| {
