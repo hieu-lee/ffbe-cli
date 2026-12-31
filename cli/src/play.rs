@@ -3,7 +3,7 @@
 //! only for an objective, and stops at any question that it does not know.
 
 use super::*;
-use crate::tour::Tries;
+use crate::tour::{places, Tries};
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -1097,13 +1097,13 @@ impl Session {
             let scene = self.screen.split([' ', '\n']).next().unwrap_or("").trim_end_matches("Scene").to_string();
             // Only a fight was asked for: any other page is for whoever asked.
             if quest.as_ref().is_some_and(|q| q.fight) && !scene.contains("Battle") && !results(&self.screen) && (scene == "Map" || !talks(&items) && only_tells(&items).is_none()) {
-                if scene != "Map" && quests(&items).is_empty() && idle.elapsed() < Duration::from_secs(3) {
+                if scene != "Map" && !places(&self.screen) && quests(&items).is_empty() && idle.elapsed() < Duration::from_secs(3) {
                     self.wait(); // on the way to it
                     continue;
                 }
                 return String::new();
             }
-            if let Some(q) = quest.as_ref().filter(|_| !quests(&items).is_empty() || ["Area", "Land", "World"].contains(&scene.as_str()) || at("townmenu").is_some()) {
+            if let Some(q) = quest.as_ref().filter(|_| !quests(&items).is_empty() || places(&self.screen) || at("townmenu").is_some()) {
                 let missed: Vec<String> = q.wants.iter().filter(|w| w.left > 0).map(|w| format!("{:?}", w.need)).collect();
                 let missed = if missed.is_empty() { String::new() } else { format!("; not done: {}", missed.join(", ")) };
                 println!("played {}: {} turns, {} s{missed}", q.name, q.turns, q.since.elapsed().as_secs());

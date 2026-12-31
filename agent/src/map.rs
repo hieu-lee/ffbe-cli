@@ -1,7 +1,8 @@
 //! Exploration maps (towns, dungeons): the live collision grid, the player's tile and the
 //! map events, read from the game's MapManager.
 
-use crate::{game_base, p, rd};
+use crate::data::Db;
+use crate::{game_base, p, rd, tour};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -29,7 +30,7 @@ pub struct Map {
     shut: Vec<(i32, i32)>,
     /// The tiles of each door to step on, also of hidden ones; a wide exit has several.
     doors: Vec<Vec<(i32, i32)>>,
-    /// The tiles where a boss asks for a fight.
+    /// The tiles where a boss asks for a fight, or the story begins one.
     bosses: Vec<Vec<(i32, i32)>>,
 }
 
@@ -128,6 +129,9 @@ pub fn read(grid: bool) -> Option<Map> {
     let ground = if grid { (0..w * h).map(ground).collect() } else { Vec::new() };
     let (player, next) = player(pl)?;
     let (mut events, mut signs, mut shut, mut doors, mut bosses) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // Read only for a script that depends on them.
+    let switches = std::cell::OnceCell::new();
+    let on = |s: i32| switches.get_or_init(|| tour::switches(&Db::new(crate::host::package_dir())).unwrap_or_default()).contains(&s);
     let list = p(p(data + 0x48) + 0x30);
     let (n, arr) = (p(list).min(2000), p(list + 0x10));
     for i in 0..n {
@@ -145,13 +149,19 @@ pub fn read(grid: bool) -> Option<Map> {
         // position; NPC sprites are drawn off their tile).
         let hits @ [ox, oy, cw, ch]: [i32; 4] = rd(e + 0xe0).unwrap_or([0, 0, TILE as i32, TILE as i32]);
         let at = under([x, y], hits);
-        if grid && carries(e, t) {
-            doors.push(covered([x, y], rd(e + 0xd8).unwrap_or([0; 2])).collect());
-        } else if grid && crate::tour::bytes(p(p(e + 0x140) + 0x80)).is_some_and(|script| crate::tour::boss(&script).is_some()) {
+        let term = rd::<i32>(p(e + 0x140) + 0x74).unwrap_or(0);
+        // The player starts it by stepping on it, or by tapping it or walking against it: as `tour::Page`.
+        let stepped = matches!(term, 1 | 2);
+        if grid && (stepped || matches!(term, 3 | 6 | 7)) {
+            let (script, labels) = tour::page(p(e + 0x140)).unwrap_or_default();
+            let now = tour::now(&script, &labels, &on);
             // One that is stepped on takes the whole event, one that is walked against its box.
-            let stepped = matches!(rd::<i32>(p(e + 0x140) + 0x74), Some(1 | 2));
             let (corner, size) = if stepped { ([x, y], rd(e + 0xd8).unwrap_or([0; 2])) } else { ([x + ox as f32, y + oy as f32], [cw, ch]) };
-            bosses.push(covered(corner, size).collect());
+            if stepped && (t == 15 || tour::leads(&now).is_some()) {
+                doors.push(covered(corner, size).collect());
+            } else if tour::fights(&now) {
+                bosses.push(covered(corner, size).collect());
+            }
         }
         let solid = rd::<u8>(e + 0x7c) == Some(1);
         if solid && (kind(t).is_none() || cw.max(ch) > TILE as i32) {
@@ -179,15 +189,6 @@ pub fn read(grid: bool) -> Option<Map> {
 pub fn under([x, y]: [f32; 2], [ox, oy, w, h]: [i32; 4]) -> (i32, i32) {
     let tile = |v: f32, o: i32, s: i32| ((v + o as f32 + s as f32 / 2.0) / TILE).floor() as i32;
     (tile(x, ox, w), tile(y, oy, h))
-}
-
-/// Whether this event of a type is a door to step on, though it may be a hidden one.
-fn carries(event: u64, t: i32) -> bool {
-    let page = p(event + 0x140);
-    if !matches!(rd::<i32>(page + 0x74), Some(1 | 2)) {
-        return false;
-    }
-    t == 15 || crate::tour::bytes(p(page + 0x80)).is_some_and(|script| crate::tour::leads(&script).is_some())
 }
 
 /// The tile of the player (a MapCharacter) and the one to which a step is under way.
@@ -339,7 +340,7 @@ impl Map {
         WAYS.into_iter().filter(|d| self.step(self.player, *d)).map(|d| (x + d.0, y + d.1)).find(|to| !self.starts(*to))
     }
 
-    /// Lead around the tiles where a boss asks for a fight, as around doors.
+    /// Lead around the tiles where a fight waits, as around doors.
     pub fn calm(&mut self) {
         self.doors.append(&mut self.bosses);
     }

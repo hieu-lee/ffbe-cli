@@ -121,10 +121,10 @@ impl Tries {
         *n += 1;
         *n <= 3
     }
-    /// How many of the things that were tried do not stay. A talk that opened a way ("o.."), a boss and the
-    /// goal are none.
+    /// How many of the things that were tried do not stay. A talk that opened a way ("o.."), a boss, a scene of the
+    /// story ("m..") and the goal are none.
     fn taken(&self, left: &[Left]) -> usize {
-        self.of.keys().filter(|id| !id.starts_with(['o', 'b', 'g']) && !left.iter().any(|l| l.id == **id)).count()
+        self.of.keys().filter(|id| !id.starts_with(['o', 'b', 'm', 'g']) && !left.iter().any(|l| l.id == **id)).count()
     }
     /// The words of `tour` that leave out what was tried.
     pub fn skip(&self) -> String {
@@ -141,8 +141,13 @@ fn line(said: &[String], off: bool) -> Option<String> {
 }
 
 const STILL: &str = "still there after several tries";
-/// The word for the agent.
-const BOSS: &str = " boss";
+/// The words for the agent that ask for what comes after all the rest, in this order: after the bosses comes the goal.
+const LAST: [&str; 2] = [" story", " boss"];
+
+/// Whether a map of places is open.
+pub fn places(screen: &str) -> bool {
+    ["AreaScene ", "LandScene ", "WorldScene "].iter().any(|s| screen.starts_with(s))
+}
 
 impl Session {
     /// `flags`: words for the `tour` of the agent, each after a space.
@@ -163,9 +168,9 @@ impl Session {
         let (mut now, mut silent): (Option<Stop>, Option<(Stop, bool, bool)>) = (None, None);
         // What was tried, by its id, and what stays when the player leaves by the goal.
         let (mut names, mut stays): (HashMap<String, String>, Vec<Left>) = (HashMap::new(), Vec::new());
-        // The bosses come after a round without them, and then the goal.
-        let mut boss = flags.contains(BOSS);
-        let mut flags = flags.replace(BOSS, "");
+        // The bosses and then the goal, or the story, come after a round without them.
+        let mut later: Vec<&str> = LAST.into_iter().filter(|w| flags.contains(w)).collect();
+        let mut flags = later.iter().fold(flags.to_string(), |f, w| f.replace(w, ""));
         // What is open now may be a talk. A question in it was not raised by `tour`: it stays open.
         let mut reply = read(&self.dev.agent(&format!("visit ask ask;tour{flags}")));
         self.ran = true;
@@ -185,10 +190,16 @@ impl Session {
                 say(format!("tour: {} taken, {} s, the exploration is over", tries.taken(&stays), start.elapsed().as_secs()));
                 return;
             }
-            if reply.plan.is_some() {
+            let story = tries.of.keys().any(|id| id.starts_with('m'));
+            let spoke = !reply.said.is_empty();
+            let mut elsewhere = story && places(&reply.screen);
+            if elsewhere {
+                self.accept(reply.screen.clone());
+            } else if reply.plan.is_some() {
                 others = 0;
             } else {
-                fought = self.clear(&mut reply, &mut others, !tries.of.is_empty());
+                fought = self.clear(&mut reply, &mut others, !tries.of.is_empty(), story);
+                elsewhere = story && places(&self.screen);
             }
             if late {
                 let said = std::mem::take(&mut reply.said);
@@ -196,9 +207,9 @@ impl Session {
             }
             gives(&reply.before).iter().for_each(|g| say(format!("  also {g}")));
             if let Some(stop) = stop {
-                // A fight on the way is no try, nor is a page that opened before it. But when a boss has asked, the
-                // fight was with it.
-                let asked = stop.id.starts_with('b') && reply.said.iter().any(|l| l.ends_with('?'));
+                // A fight on the way is no try, nor is a page that opened before it. But when a boss has asked, or a
+                // scene of the story spoke, the fight was with it.
+                let asked = stop.id.starts_with('b') && reply.said.iter().any(|l| l.ends_with('?')) || stop.id.starts_with('m') && fought && spoke;
                 let off = fought && !asked || late;
                 if off {
                     tries.undo(&stop.id);
@@ -213,13 +224,18 @@ impl Session {
             // Only a plan tells whether a thing that said nothing is still there.
             if let Some((thing, off, there)) = silent.take_if(|_| reply.plan.is_some()) {
                 if !reply.has(&thing.id) {
-                    say(format!("{}: {}", thing.what, if thing.id.starts_with('b') { "beaten" } else { "taken" }));
+                    say(format!("{}: {}", thing.what, match &thing.id[..1] { "b" => "beaten", "m" => "seen", _ => "taken" }));
                 } else if !off && !there && tries.vain(&thing.id) {
                     tries.undo(&thing.id);
                     reply.plan = None; // it was made without this thing
                 } else if !off {
                     say(format!("{}: nothing happened", thing.what));
                 }
+            }
+            if elsewhere {
+                say(format!("tour: {} taken, {} s, the story goes on elsewhere", tries.taken(&stays), start.elapsed().as_secs()));
+                stays.iter().for_each(|l| say(format!("left: {}", self.named(&l.id, &l.why))));
+                return;
             }
             let next = match reply.plan.take() {
                 None => "visit no no;".to_string(),
@@ -239,20 +255,19 @@ impl Session {
                         let go = format!("visit no {there} {};", stop.way);
                         // A walk that a fight broke off begins again without these lines.
                         let new = names.insert(stop.id.clone(), stop.what.clone()).is_none();
-                        if new && stop.id.starts_with(['b', 'g']) {
+                        if new && stop.id.starts_with(['b', 'm', 'g']) {
                             say(format!("next: {}", self.named(&stop.id, &stop.what)));
                         }
-                        if stop.id.starts_with('g') {
+                        if stop.id.starts_with(['g', 'm']) {
                             let still = reply.still.iter().filter_map(|id| Some(Left { id: id.clone(), why: format!("{}: {STILL}", names.get(id)?) }));
                             stays = left.into_iter().chain(still).collect();
-                            stays.iter().filter(|_| new).for_each(|l| say(format!("left: {}", l.why)));
+                            stays.iter().filter(|_| new && stop.id.starts_with('g')).for_each(|l| say(format!("left: {}", l.why)));
                         }
                         now = Some(stop);
                         go
                     }
-                    None if (tries.again || tries.of.is_empty()) && boss => {
-                        boss = false;
-                        flags += BOSS;
+                    None if (tries.again || tries.of.is_empty()) && !later.is_empty() => {
+                        flags += later.remove(0);
                         String::new()
                     }
                     None if tries.again || tries.of.is_empty() => break left,
@@ -308,14 +323,17 @@ impl Session {
 
     /// Something else than the map is open: fight, or close a page. Before `tour` has `begun` only one that just
     /// tells something (a report, a page with nothing but an "ok", help). What a page says is added to the reply.
-    /// `times`: how often that was so without a plan between. Whether it was a fight.
-    fn clear(&mut self, reply: &mut Reply, times: &mut u32, begun: bool) -> bool {
+    /// `times`: how often that was so without a plan between; `story`: a scene of the story has begun. Whether it was a fight.
+    fn clear(&mut self, reply: &mut Reply, times: &mut u32, begun: bool, story: bool) -> bool {
         self.live = false;
         self.keep(&reply.screen);
         match reply.error.as_deref() {
             Some("asks") => die("tour: this needs a decision"),
             Some(e) if !e.starts_with("no map to walk on") => self.accept(format!("!{e}\n{}", reply.screen)),
             _ => self.wait(), // it may still open
+        }
+        if story && places(&self.screen) {
+            return false; // it led out of the place
         }
         // A page that tells what the last thing gave can still be open.
         let items = parse_screen(&self.screen);
@@ -330,7 +348,7 @@ impl Session {
         }
         if results(&self.screen) || self.fights() {
             self.fight();
-            if !self.screen.starts_with("MapScene ") {
+            if !self.screen.starts_with("MapScene ") && !(story && places(&self.screen)) {
                 die("tour: the fight did not lead back to the map");
             }
             return true;
@@ -428,6 +446,79 @@ mod tests {
         assert!(asked[3].contains("t 450 1280"), "the result is tapped on: {asked:?}");
         assert_eq!(said(), ["chest at 61,41: Potion obtained."], "only after the fight");
         assert_eq!(asked[5..], ["visit no no;tour", "visit no no 61,41;tour c1", "tour", "tour"], "no try was used up");
+    }
+
+    #[test]
+    fn the_story_comes_last_and_can_lead_elsewhere() {
+        const AREA: &str = "AreaScene 900 1600\n0 90 90 return\n1 450 400 Windy Heights (East)\n";
+        const SCENE: &str = "stop m10051002 yes 9 0,36>2:3,3 28,45 | the next scene of the story at 28,45 in 49x77\nleft c9 locked chest at 1,1: 0 keys\n";
+        let next = "next: the next scene of the story at 28,45 in 49x77";
+        let (mut s, asked) = script("", &[
+            "left c9 locked chest at 1,1: 0 keys\nleft m10051002 the next scene of the story at 28,45 in 49x77: tour story goes there\n",
+            SCENE,
+            "> reward: Potion\n!no map to walk on is open\nAreaScene 900 1600\n0 90 90 return\n",
+        ]);
+        s.tour(" story", false);
+        let all = SAID.take();
+        assert_eq!(all[..2], [next, "the next scene of the story at 28,45 in 49x77: reward: Potion"]);
+        assert!(all[2].starts_with("tour: 0 taken, ") && all[2].ends_with(", the story goes on elsewhere") && all[3..] == ["left: locked chest at 1,1: 0 keys"], "{all:?}");
+        assert_eq!(asked.borrow()[..3], ["visit ask ask;tour", "tour story", "visit no yes 0,36>2:3,3 28,45;tour story m10051002"]);
+        // A fight of the story ends on the map of places.
+        const WON: &str = "ResultSummaryScene 900 1600\n0 450 90 Results\n1 450 1400 Next\n";
+        let after = std::cell::Cell::new(0);
+        let (mut s, _) = crate::fake::game("", move |cmd| match (cmd, after.get()) {
+            (c, _) if c.starts_with("visit ask") => "nothing\n".into(),
+            ("tour story", _) => SCENE.into(),
+            (c, 0) if c.starts_with("visit no yes") => format!("!no map to walk on is open\n{WON}"),
+            (c, n) => {
+                after.set(n + u32::from(c.contains("t 450 1400"))); // on from the results
+                match (c.contains("tour"), after.get()) {
+                    (true, _) => format!("!no map to walk on is open\n{AREA}"),
+                    (false, 0) => WON.into(),
+                    _ => AREA.into(),
+                }
+            }
+        });
+        s.tour(" story", false);
+        let all = SAID.take();
+        assert!(all[0] == next && all[1].ends_with(", the story goes on elsewhere"), "{all:?}");
+        // The map of places can open late.
+        let (mut s, asked) = script("", &["nothing\n", SCENE, "> Hello.\n!no map to walk on is open\nMapScene 900 1600\n", AREA]);
+        s.tour(" story", false);
+        let all = SAID.take();
+        assert!(all[1].ends_with(": Hello.") && all[2].ends_with(", the story goes on elsewhere"), "{all:?}");
+        assert_eq!(asked.borrow().len(), 4, "nothing is tapped: {asked:?}");
+        // Or it is only a talk.
+        let (mut s, _) = script("", &["nothing\n", SCENE, "> Hello.\nnothing\n", "nothing\n", "nothing\n"]);
+        s.tour(" story", false);
+        assert_eq!(said(), [next, "the next scene of the story at 28,45 in 49x77: Hello."]);
+        // Its own fight is a try: one that stays is not fought without end.
+        let (fight, map) = ("EncountBattleScene 900 1600\n0 450 200 battle_result\n", "MapScene 900 1600\n0 98 1510 menu\nmap 9x9 at 1,1\n");
+        let (met, visits) = (std::cell::Cell::new(false), std::rc::Rc::new(std::cell::Cell::new(0)));
+        let counted = visits.clone();
+        let (mut s, _) = crate::fake::game("", move |cmd| {
+            if cmd.starts_with("visit no yes") {
+                visits.set(visits.get() + 1);
+                met.set(true);
+                return format!("> Halt!\n!no map to walk on is open\n{fight}");
+            }
+            if cmd.starts_with("visit ask") {
+                return "nothing\n".into();
+            }
+            match (met.replace(false), cmd.contains("tour")) {
+                (true, _) => fight.into(),
+                // Left out once it was tried.
+                (_, true) => if cmd.contains(" m10051002") { "still m10051002\n".into() } else { SCENE.into() },
+                _ => map.into(),
+            }
+        });
+        s.tour(" story", false);
+        let nothing = "the next scene of the story at 28,45 in 49x77: nothing happened".to_string();
+        assert_eq!((said(), counted.get()), (vec![next.to_string(), nothing.clone(), nothing], 2), "and once more at the end");
+        // The bosses, and with them the goal, come after it, in whatever order the words stand.
+        let (mut s, asked) = script("", &["nothing\n"; 4]);
+        s.tour(" boss story", false);
+        assert_eq!(asked.borrow()[..3], ["visit ask ask;tour", "tour story", "tour story boss"]);
     }
 
     #[test]

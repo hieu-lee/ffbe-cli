@@ -9,6 +9,7 @@ mod esper;
 mod fx;
 mod map;
 mod monster;
+mod opens;
 #[cfg(windows)]
 pub mod pc;
 #[cfg(not(windows))]

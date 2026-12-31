@@ -49,8 +49,9 @@ file tells how to use them to play well. Read it once in full, then act.
 | What do I have? | `ffbe own unit`, `own gear`, `own card`, `own esper`, `own item NAME` |
 | How strong is my party? | `ffbe st` |
 
-`!X is not open (way: ..)` names the last known step that is locked: play the story quests marked
-`NEW` before it. `!finish or leave this quest first` means that a battle or exploration is still
+`!X is not open (way: ..)` tells, where the game knows it, what opens X (a quest, a scene, a talk) and what comes next in the
+story for that: `ffbe to` that quest or town. In a town `ffbe tour story` goes to a scene to which you have to walk. When it
+tells nothing, play the story quests marked `NEW` before it. `!finish or leave this quest first` means that a battle or exploration is still
 running: finish it, or give it up (`t menu t escape`; what it gave so far is lost).
 
 A quest row reads `★2/3 .. energy 5 battles 3 difficulty 10`: two of three objectives are done.

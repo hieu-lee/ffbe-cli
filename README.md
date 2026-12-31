@@ -47,7 +47,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               ends the show of an awakening; closes picture hints
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
               world, or vortex event by name or id; stops where its quests are listed (a quest: at
-              its start page). KIND = dungeon town quest area land world. Also the game's pages:
+              its start page); tells of a place that is not open what opens it.
+              KIND = dungeon town quest area land world. Also the game's pages:
               home, unit, item, shop, gacha, friend, craft, espers, equipment, expedition, arena;
               banner NAME|ID = the page of a summon banner;
               the scene at the first visit of a town is gone through as with n, it may end in a fight;
@@ -93,15 +94,15 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               (or the one with finish) lands on the top. Prints the taps, the `hits`, and the screen: that
               of the next turn when all who can act were named. Other commands may follow, also the next
               turn
- tour [plan] [keys] [boss] [skip X,Y ..]   take everything on the open town or exploration on the
+ tour [plan] [keys] [boss] [story] [skip X,Y ..]   take everything on the open town or exploration on the
               shortest way, which is known before the first step: chests, harvest points, and people with a quest that
               begins or can be finished, or who open a way in a talk (says Yes to them, never for
               lapis; gives no rare things or gear). Fights on the way as `play` does; does not
               touch the goal, walks around the bosses, and names them (but fights one that a begun quest wants). Prints what each thing gave, then
               what is left and why. keys = locked chests too; boss = then fight the bosses, take what lies
               behind them, and leave the exploration by its goal (it does not look after objectives, also
-              not what they forbid: `play` does, or fight by hand before); plan = only print the way; skip = leave
-              out what is on these tiles
+              not what they forbid: `play` does, or fight by hand before); story = then walk to where the story goes on, with
+              its talks and fights (with boss it does not leave while such a scene is left); plan = only print the way; skip = leave out what is on these tiles
  esper        FFBE ReVision: your espers with stars, level and CP, and the stones that you have (last, like the next two)
  esper feed NAME [STONE] [N]   raise its level with stones of its colour (x1.5), Megacites, then Magicites, no more
               than the highest level takes; STONE = only this kind (a Supercite is never taken by itself); N = so many
@@ -257,7 +258,9 @@ and changes vortex tabs; where it does not see the place, it sets their season m
 The vortex lists the folder Awakening Quest only while its page is new; `to` then opens another
 folder and comes back.
 Story places win over their copies in the vortex. `!X is not open (way: ..)` means that the last
-known step of the way is still locked. `to` never leaves a running quest.
+known step of the way is still locked. Behind it stands what opens the place, and what you can do now for that when more
+lies between: `it opens after the scene at 28,45 in Village of Ambel, door (0,36), a fight with Veritas of the Heavens;
+next in the story for that: the quest Whispering Pass - Wicked Temptation`. `to` never leaves a running quest.
 
 Battle: foes are items with their HP; tap one to make it the `+target`. A unit panel reads
 `name LB-gauge hp/max mp cmd=`. Tap the panel to act with its queued command (`cmd=attack` by
@@ -463,9 +466,15 @@ or in `tour plan`, with its name and HP: `boss Frost Dragon 34,000 HP at 36,78: 
 which keeps them on its server, the tables of Exvius Offline tell them, where they know the fight. Heal and choose, then
 `ffbe tour boss` takes what is left, says yes to the boss, fights it as `play` fights, goes on exploring for what the
 boss kept, and when nothing more can be taken it goes to the goal and says yes to leaving. It does not leave while a
-boss is still there. It does not look after the objectives of the quest: it does nothing for "use a limit burst", and may
+boss is still there, or with the word `story` too a scene of the story: without that word it does. It does not look after the objectives of the quest: it does nothing for "use a limit burst", and may
 do what "no magic" forbids, as it knows them only when `play` began the quest within the last hour. Play such a quest with
 `play`, or fight the boss by hand and let `tour boss` do the rest.
+
+Where the story goes on in a town by a step or a talk, `left` tells the tile: `the next scene of the story at 28,45 in 49x77:
+tour story goes there`. A walk to something else leads around a fight of the story. `ffbe tour story` takes what is left
+and then goes there; it says yes, reads the talk, and fights as `play` fights: heal before. When the story leads out of the
+place, it ends there. A lift is a door that is there only while it stands on your floor: the plan knows how all of them stand
+after each ride.
 
 `play` walks explorations by the same plan, but begins and ends no quests and takes no way that a talk opens. Then it goes
 to the goal.

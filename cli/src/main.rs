@@ -42,7 +42,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  start        launch the game; wake it when it sleeps, relaunch it when it hangs
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land,
               world, or vortex event by name or id; stops where its quests are listed (a quest: at
-              its start page). KIND = dungeon town quest area land world. Also the game's pages:
+              its start page); tells of a place that is not open what opens it.
+              KIND = dungeon town quest area land world. Also the game's pages:
               home, unit, item, shop, gacha, friend, craft, espers, equipment, expedition, arena;
               banner NAME|ID = the page of a summon banner;
               the scene at the first visit of a town is gone through as with n, it may end in a fight;
@@ -88,15 +89,15 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               (or the one with finish) lands on the top. Prints the taps, the `hits`, and the screen: that
               of the next turn when all who can act were named. Other commands may follow, also the next
               turn
- tour [plan] [keys] [boss] [skip X,Y ..]   take everything on the open town or exploration on the
+ tour [plan] [keys] [boss] [story] [skip X,Y ..]   take everything on the open town or exploration on the
               shortest way, which is known before the first step: chests, harvest points, and people with a quest that
               begins or can be finished, or who open a way in a talk (says Yes to them, never for
               lapis; gives no rare things or gear). Fights on the way as `play` does; does not
               touch the goal, walks around the bosses, and names them (but fights one that a begun quest wants). Prints what each thing gave, then
               what is left and why. keys = locked chests too; boss = then fight the bosses, take what lies
               behind them, and leave the exploration by its goal (it does not look after objectives, also
-              not what they forbid: `play` does, or fight by hand before); plan = only print the way; skip = leave
-              out what is on these tiles
+              not what they forbid: `play` does, or fight by hand before); story = then walk to where the story goes on, with
+              its talks and fights (with boss it does not leave while such a scene is left); plan = only print the way; skip = leave out what is on these tiles
  esper        FFBE ReVision: your espers with stars, level and CP, and the stones that you have (last, like the next two)
  esper feed NAME [STONE] [N]   raise its level with stones of its colour (x1.5), Megacites, then Magicites, no more
               than the highest level takes; STONE = only this kind (a Supercite is never taken by itself); N = so many
@@ -1088,7 +1089,7 @@ enum Use {
 
 /// A word that belongs to `tour`; "40,23" after `skip` is a tile.
 fn of_tour(word: &str) -> bool {
-    ["plan", "keys", "boss", "skip"].contains(&word) || word.split_once(',').is_some_and(|(x, y)| [x, y].iter().all(|n| n.parse::<u16>().is_ok()))
+    ["plan", "keys", "boss", "story", "skip"].contains(&word) || word.split_once(',').is_some_and(|(x, y)| [x, y].iter().all(|n| n.parse::<u16>().is_ok()))
 }
 
 fn use_of(args: &[String]) -> Use {
@@ -1683,7 +1684,7 @@ mod tests {
     fn calls_that_touch_the_game_go_one_after_the_other() {
         let of = |s: &str| use_of(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
         assert_eq!(["mon", "mon done dailies", "to home mon"].map(of), [Use::Data, Use::Data, Use::Act]);
-        assert_eq!(["i rain", "chain a / b", "", "s", "hits", "tour plan", "tour keys plan", "tour plan boss skip 40,23"].map(of), [Use::Data, Use::Data, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look]);
+        assert_eq!(["i rain", "chain a / b", "", "s", "hits", "tour plan", "tour keys plan", "tour plan boss story skip 40,23"].map(of), [Use::Data, Use::Data, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look]);
         assert_eq!(["tour skip 40,23", "t 4", "s t 4", "tour boss", "tour plan t 4", "play", "n"].map(of), [Use::Act, Use::Act, Use::Act, Use::Act, Use::Act, Use::Act, Use::Act]);
         let _game = fake::script("", &[]); // its own folder for files
         let first = alone("play all", Duration::ZERO).unwrap();

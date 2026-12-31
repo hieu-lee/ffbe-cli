@@ -4,7 +4,7 @@
 use crate::host::{package_dir, Finger};
 use crate::data::{cached_name, elements, field, fit, members, part, plain, top, Db};
 use crate::summon::{self, rule_text};
-use crate::{class, game_base, p, rd, scan, scene, El, Kind, View};
+use crate::{class, game_base, opens, p, rd, scan, scene, tour, El, Kind, View};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -93,7 +93,7 @@ pub struct Step {
     pub id: String,
     pub name: String,
     /// A folder of the vortex: its tile has the number of a dungeon or area in it.
-    folder: bool,
+    pub folder: bool,
 }
 
 /// A tile in a folder of the vortex: a dungeon, or a further folder.
@@ -197,8 +197,13 @@ pub fn clear() {
     *FOLDERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-fn name(db: &Db, kind: &str, id: &str) -> String {
+pub fn name(db: &Db, kind: &str, id: &str) -> String {
     PLACES.iter().find(|p| p.0 == kind).map_or(String::new(), |p| db.text(p.3, p.4, id))
+}
+
+/// The row of a place in its table.
+pub fn row(db: &Db, kind: &str, id: &str) -> String {
+    PLACES.iter().find(|p| p.0 == kind).map_or(String::new(), |p| db.mst(p.1, p.2).get(id))
 }
 
 /// The way to the best match of "[KIND] NAME|ID", from the world down.
@@ -447,9 +452,11 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
     let (menu, footer) = (menu.is_some(), menu.is_some_and(|t| FOOTER.contains(t)));
     let Some(goal) = way.last() else { return format!("!no place '{}'\n", q.trim()) };
     let locked = || {
-        let way = way.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(" > ");
+        let names = way.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(" > ");
+        let db = Db::new(package_dir());
+        let opens = opens::told(&db, tour::switches(&db).as_ref(), &way);
         // One line: the rest of the answer is the screen.
-        format!("!{} is not open (way: {way}){}\n", goal.name, hidden(&way))
+        format!("!{} is not open (way: {names}){opens}\n", goal.name)
     };
     let vortex = way[0].id == VORTEX;
     let old_home = crate::host::online();
