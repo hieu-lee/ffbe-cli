@@ -462,6 +462,14 @@ fn drawn(reply: &str) -> (Items, Option<f32>) {
     (parse_screen(&reply.replace(" @", " ")), top)
 }
 
+/// A row of the menu of a unit without what tells that it cannot be used now.
+fn row_of(label: &str) -> String {
+    [" (LB gauge low)", " (MP low)", " (can't evoke)"].iter().fold(label.trim_start_matches('~').to_string(), |l, why| l.replace(why, ""))
+}
+
+/// The whole lists of skills that were read in the fight that is on.
+const LISTS: &str = "lists";
+
 /// Where the choices begin in the menu of a unit: over them stand the enemy, the unit and its MP.
 fn choices(items: &Items) -> Option<usize> {
     items.iter().position(|i| i.3.starts_with("mp ")).map(|i| i + 1)
@@ -603,6 +611,8 @@ struct Session {
     ran: bool,
     /// Since when `play` only waits.
     waiting: Option<std::time::Instant>,
+    /// The unit on the field that was swiped last: its menu may be open.
+    opened: Option<(f32, f32)>,
     /// What the solver answered in this turn of `play`, by the question.
     solved: std::cell::RefCell<HashMap<String, String>>,
 }
@@ -612,6 +622,10 @@ impl Session {
     fn keep(&mut self, screen: &str) {
         if frame(screen).is_some() {
             (self.screen, self.live) = (screen.to_string(), true);
+            // A unit can learn a skill between two fights.
+            if !screen.split(' ').next().is_some_and(|scene| scene.contains("Battle")) {
+                let _ = std::fs::remove_file(cached(LISTS));
+            }
             *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.screen.clone(), self.coords, cached("screen")));
         }
     }
@@ -795,10 +809,10 @@ impl Session {
     /// Page through a list that draws only the rows near the screen, down and then up; then
     /// down again for a part of a word, if one was seen.
     fn page_to(&mut self, t: &str) -> Option<(f32, f32)> {
-        if !self.lists() {
+        if !self.lists() || self.lacks(t) {
             return None;
         }
-        let mut seen = false;
+        let (mut seen, mut labels) = (false, Vec::new());
         for (sure, page) in [(true, "page 1"), (true, "page -1"), (false, "page 1")] {
             if !sure && !seen {
                 break;
@@ -810,6 +824,7 @@ impl Session {
                     return Some(p);
                 }
                 seen |= find_label(&items, t, false).is_some();
+                labels.extend(items.into_iter().map(|i| i.3));
                 // Timers tick, so only the words count.
                 let words = |s: &str| s.replace(|c: char| c.is_ascii_digit(), "");
                 let before = words(&self.screen);
@@ -819,7 +834,34 @@ impl Session {
                 }
             }
         }
+        if !seen {
+            self.know(&labels);
+        }
         None
+    }
+    /// Whose list of skills is open: the unit's place on the field, when it was opened in this call, and its name.
+    fn whose(&self) -> Option<String> {
+        let ((x, y), items) = (self.opened?, parse_screen(&self.screen));
+        let head = &items[..choices(&items).filter(|_| self.screen.starts_with("BattleAbilityMenu"))? - 1];
+        Some(format!("#{x},{y} {}", head.iter().rfind(|i| !i.3.starts_with("res "))?.3))
+    }
+    /// Keep the whole list of skills that is open for the rest of this fight, as to page through it takes seconds.
+    fn know(&self, labels: &[String]) {
+        if let Some(whose) = self.whose() {
+            let rows = labels.iter().map(|l| format!("{}\n", row_of(l))).collect::<String>();
+            // The newest one stands first, and counts.
+            let _ = std::fs::write(cached(LISTS), format!("{whose}\n{rows}{}", std::fs::read_to_string(cached(LISTS)).unwrap_or_default()));
+        }
+    }
+    /// Whether the open list of skills is known and has nothing like this. It is another one when it shows a row that the
+    /// known one lacks: after a Brave Shift, or when a skill lets several others be chosen.
+    fn lacks(&self, t: &str) -> bool {
+        let known = std::fs::read_to_string(cached(LISTS)).unwrap_or_default();
+        let Some(whose) = self.whose() else { return false };
+        let rows: Vec<&str> = known.lines().skip_while(|l| *l != whose).skip(1).take_while(|l| !l.starts_with('#')).collect();
+        let items = parse_screen(&self.screen);
+        let shown = &items[choices(&items).unwrap_or(0)..];
+        shown.iter().all(|i| rows.contains(&&*row_of(&i.3))) && find_label(&rows.iter().map(|l| (0, 0.0, 0.0, l.to_string())).collect(), t, false).is_none()
     }
     fn scroll(&mut self, how: &str) {
         let out = self.dev.agent(&format!("m;{how};d 200 3000 400"));
@@ -1043,7 +1085,7 @@ fn main() {
         dev.start();
     }
     let fresh = connected(&*dev, needs, &hold);
-    let mut s = Session { dev, printed: parse_screen(&last), screen: last, live: false, queue: Vec::new(), coords, ran: false, waiting: None, solved: Default::default() };
+    let mut s = Session { dev, printed: parse_screen(&last), screen: last, live: false, queue: Vec::new(), coords, ran: false, waiting: None, opened: None, solved: Default::default() };
     if let Some(live) = fresh {
         s.accept(live);
     }
@@ -1220,6 +1262,7 @@ fn main() {
                 let (x, y) = s.target(need(cmd, a.next()));
                 let d = need(cmd, a.next());
                 let (ex, ey) = direction(x, y, d).unwrap_or_else(|| s.target(d));
+                s.opened = Some((x, y));
                 let ms = opt_ms(&mut a, if field(&s.screen) { 200.0 } else { 300.0 });
                 s.push(Step::Agent(format!("s {x} {y} {ex} {ey} {ms}")));
             }
@@ -1486,6 +1529,38 @@ mod tests {
         }
         assert_eq!(["hornet /new", "hornet /ai"].map(|q| both(q, if q.ends_with("new") { hornet } else { "!no match\n" }, full)), ["!on its server\n"; 2]);
         assert_eq!(both("rain", "1 unit Rain\n", "1 unit Rain\nof Exvius\n"), "1 unit Rain\n");
+    }
+
+    #[test]
+    fn a_skill_that_a_unit_does_not_have_is_looked_for_once_in_a_fight() {
+        const PAGES: [&str; 2] = ["1 450 400 Auto Crossbow Damage all enemies mp 3\n", "1 450 400 Chainsaw Damage all enemies mp 12\n"];
+        let page = std::cell::Cell::new(0);
+        let shifted = std::rc::Rc::new(std::cell::Cell::new(false));
+        let other = shifted.clone();
+        let (mut s, asked) = fake::game("BattleAbilityMenuScene 900 1600\n", move |cmd| {
+            page.set(if cmd.contains("page 1") { 1 } else if cmd.contains("page -1") { 0 } else { page.get() });
+            let head = if cmd == "a" { "BattleAbilityMenuScene 900 1600 list 300 1500" } else { "BattleAbilityMenuScene 900 1600" };
+            format!("{head}\n0 60 90 Golem 900/900\n0 600 90 Edgar\n0 60 130 res Fire 50%\n0 450 200 mp 30\n{}", if other.get() { "1 450 400 Kick Damage one enemy mp 3\n" } else { PAGES[page.get()] })
+        });
+        let tries = |s: &mut Session, at: (f32, f32), skill: &str| {
+            s.opened = Some(at);
+            s.refresh();
+            asked.borrow_mut().clear();
+            let found = s.page_to(skill).is_some();
+            (found, asked.borrow().iter().any(|a| a.contains("page")))
+        };
+        s.keep("MapScene 900 1600\n"); // a test before may have left its lists
+        s.live = false;
+        assert_eq!(tries(&mut s, (670.0, 1071.0), "Drill"), (false, true));
+        assert_eq!(tries(&mut s, (670.0, 1071.0), "Drill"), (false, false), "at once");
+        assert_eq!(tries(&mut s, (670.0, 1071.0), "chainsaw"), (true, true), "it has this one");
+        assert_eq!(tries(&mut s, (225.0, 1394.0), "Drill"), (false, true), "another Edgar can have it");
+        shifted.set(true);
+        s.live = false;
+        assert_eq!(tries(&mut s, (670.0, 1071.0), "Drill"), (false, true), "another list after a Brave Shift");
+        s.keep("MapScene 900 1600\n");
+        s.live = false;
+        assert_eq!(tries(&mut s, (670.0, 1071.0), "Drill"), (false, true), "after the fight it may have learned it");
     }
 
     #[test]

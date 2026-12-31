@@ -230,15 +230,20 @@ fn skills(items: &Items) -> Vec<Skill> {
 /// "Biora Dark damage and poison all enemies mp 12", "black 5".
 fn entries(items: &Items) -> Vec<(&str, Skill)> {
     let from = choices(items).unwrap_or(items.len());
-    let kind = |at: usize| items.get(at + 1).map(|i| i.3.as_str()).filter(|l| l.split_once(' ').is_some_and(|(k, n)| ["black", "white", "green"].contains(&k) && n.parse::<u32>().is_ok()));
+    // Where the list goes over its edge, the kind of a spell can stand there without its row: not the kind of the one above.
+    let kind = |at: usize| items.get(at + 1).filter(|k| (k.2 - items[at].2).abs() < 75.0).map(|i| i.3.as_str()).filter(|l| l.split_once(' ').is_some_and(|(k, n)| ["black", "white", "green"].contains(&k) && n.parse::<u32>().is_ok()));
+    // The MP of the unit, over which a row lies there, can stand in the middle of it: "Water 147 Water damage .. mp 3".
+    let own = items[..from].last().map_or(String::new(), |mp| mp.3.replacen("mp", "", 1) + " ");
     (from..items.len()).filter_map(|at| {
         let label = items[at].3.as_str();
-        Some((label, skill(&kind(at).map_or(label.to_string(), |k| format!("{label} {k}")))?))
+        let end = label.rfind(" mp ").or(label.rfind("+LB")).unwrap_or(0);
+        let clean = label[..end].replacen(&own, " ", 1) + &label[end..];
+        Some((label, skill(&kind(at).map_or(clean.clone(), |k| format!("{clean} {k}")))?))
     }).collect()
 }
 
 fn skill(label: &str) -> Option<Skill> {
-    let text = plain(&label.trim_start_matches('~').replace(" (LB gauge low)", "").replace(" (MP low)", "").replace(" (can't evoke)", ""));
+    let text = plain(&row_of(label));
     let (lb, cost) = (text.ends_with("+lb"), text.rsplit_once(" mp ").map_or("", |c| c.1).to_string());
     let mut cost = cost.split_whitespace();
     let mp = cost.next().and_then(|n| n.parse().ok()).unwrap_or(0);
@@ -260,8 +265,8 @@ fn menus_kept(text: &str) -> HashMap<String, Vec<Skill>> {
     text.split('#').filter_map(one).collect()
 }
 
-/// Where they are kept. An older file "menus" has only the first page of each.
-const KEPT: &str = "skills";
+/// Where they are kept. An older file "menus" has only the first page of each, and "skills" some with the kind of another spell.
+const KEPT: &str = "skill-lists";
 
 fn kept_menus() -> HashMap<String, Vec<Skill>> {
     menus_kept(&std::fs::read_to_string(cached(KEPT)).unwrap_or_default())
@@ -1936,6 +1941,7 @@ impl Session {
     }
 
     fn menu(&mut self, (x, y): (f32, f32)) {
+        self.opened = Some((x, y));
         self.push(Step::Agent(format!("s {x} {y} {} {y} 200", x + 250.0)));
         self.flush();
     }
@@ -2265,6 +2271,11 @@ mod tests {
             asked.borrow_mut().clear();
             assert!(s.prepare(&mut q, &team[0], skill) && [tap, page].iter().all(|what| asked.borrow().iter().any(|a| a.contains(what))), "{page} to {tap}");
         }
+        // At the edge of the list: the kind of a row that is cut off, and the MP of the unit in the middle of one.
+        let edge = |rows: &str| skills(&parse_screen(&format!("BattleAbilityMenuScene 900 1600\n0 450 200 mp 147\n{rows}"))).into_iter().map(|s| (s.text, s.magic)).collect::<Vec<_>>();
+        assert_eq!(edge("1 450 400 Auto Crossbow Damage all enemies mp 3\n2 180 520 green 3\n"), [("auto crossbow damage all enemies mp 3".into(), "".into())]);
+        assert_eq!(edge("1 450 400 Water 147 Water damage to one enemy mp 3\n2 180 440 black 1\n"), [("water water damage to one enemy mp 3 black 1".into(), "black".into())]);
+        assert_eq!(edge("1 450 400 Mugen 147 Damage all enemies +LB\n")[0].0, "mugen damage all enemies +lb");
         let page = |l: &str| skills(&items(&["mp 9", l]));
         for order in [["fira burns mp 9", "fira burns mp 9 black 2"], ["fira burns mp 9 black 2", "fira burns mp 9"]] {
             let mut all = Vec::new();
@@ -2873,7 +2884,7 @@ mod tests {
     fn an_esper_is_evoked_when_its_gauge_is_full() {
         let menu = |l: &[&str]| skills(&items(&[&["Anet 9/9", "Kefka", "mp 99"], l, &["list_return"]].concat()));
         let menus: HashMap<String, Vec<Skill>> = [
-            ("Kefka 1756", menu(&["Wings of Ruin Damage all enemies +LB", "~Lunatic Voice (can't evoke) Deal water damage and put all Siren enemies to sleep", "Biora Dark damage and poison all enemies mp 12", "black 5", "Drain Drain HP from one enemy mp 5 black 4"])),
+            ("Kefka 1756", menu(&["Wings of Ruin Damage all enemies +LB", "~Lunatic Voice (can't evoke) Deal water damage and put all Siren enemies to sleep", "Biora Dark damage and poison all enemies mp 12 black 5", "Drain Drain HP from one enemy mp 5 black 4"])),
             ("Miyuki 1681", menu(&["Mugen Damage all enemies +LB", "Hellfire Deal fire damage to all Ifrit enemies", "Hide Allow caster to escape battle for a set number of turns mp 0"])),
             ("Rain 2200", menu(&["Hellfire Deal fire damage to all Ifrit enemies"])),
         ].map(|(n, m)| (n.to_string(), m)).into();
