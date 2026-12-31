@@ -91,7 +91,7 @@ the slow objective is done. If a hit would kill too soon, let the others `defend
 | Deal fire (ice, ..) damage | A spell or skill of that element. "2 or more times" counts uses. An `En-` spell (`Enfira`) gives the element to normal attacks |
 | Evoke an esper, or a named one | The unit with the esper on it, at `evoke gauge 10/10`: `sw UNIT r250 t ESPER-SKILL t UNIT`. The esper of the companion counts too: the list of companions shows it |
 | Defeat X with a limit burst, magic, an esper | Weaken X with the others until all full bursts together surely end it (one that leaves it alive empties the gauge), then set them all and let them go in one chain (`turn`); for magic or an esper to half, then finish it with that. Keep the rest on `defend`. Skills with many hits, all on one frame, fill the limit gauges best; for the evoke gauge let them hit one after the other |
-| No magic, no items, no limit bursts, no recovery magic | Do not use `auto` with units that would. Plain attacks are safe |
+| No magic, no items, no limit bursts, no recovery magic | Do not use the button `auto` with units that would. Plain attacks are safe |
 | Clear without an ally being KO'd | Heal in time, `defend` before big attacks; units that are too weak stay home |
 | Party of N or less, only units of a kind | Change the party on the start page. With `(companion included)`, and in `5 or less`, the companion counts as one more: `Depart without companion` stands at the end of their list |
 | Clear within N turns | Buff on turn 1, then full damage |
@@ -116,7 +116,7 @@ acted. The turn ends when all have acted; the next screen comes when the foes ar
   out, checks each command before anybody acts, and prints the damage. Tap a foe first to aim (`t Golem turn ..`). A skill that
   hits and breaks DEF is an attack for it: to have it before the others, give all of them frames (`'1=Armor Break@0' 2=atk@40`).
 - **Repeat**: `t reload` queues everybody's commands of the last turn, `t memory` carries them out.
-- `auto` attacks without thought. Use it only for foes that cannot hurt you and when no objective
+- The button `auto` (`t auto`) attacks without thought. Use it only for foes that cannot hurt you and when no objective
   is open. Set `speed x3` once; it stays.
 
 ### Deal damage
@@ -372,7 +372,8 @@ this was written. The highest level pays 100 lapis for each run, points with mor
 the event's shop and box summon. `Exchange Shop` on its page sells pearls, super trust moogles, and
 Azure Pearls (awakening to NV+). EX units in the party add points; the first clear of each level pays 100 lapis.
 Let the game repeat it by itself: on the start page `t repeatsetting t ON num max t OK t departure` (the far end of
-the slider means no limit). In a battle `t repeatswitch` ends it, `t auto` finishes the run.
+the slider means no limit). In a battle `t repeatswitch` ends it, `t auto` finishes the run. `ffbe auto QUEST N` does the
+start, waits for the end, and sums up the drops; to stop it before, end that call first, then `t repeatswitch`.
 `Gil Snapper Tower` from these shops is an item that sells for 500,000 gil (`to item t Items t sell`).
 Point rewards also pay Obnixus Drops and Xenostone Shards. Their pages, always open, sell killer and evasion
 materia, units and moogles: `to shop t "Clash of Wills Exchange Shops"`, then `t arrow_large_r` until your currency

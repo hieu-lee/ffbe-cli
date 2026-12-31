@@ -59,6 +59,9 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               has begun. Takes the rest of the line
  play QUEST plan   only show the open objectives and which known units can do them; for FFBE ReVision also whether
               poison works on who has to fall in a certain way
+ auto QUEST N [party P]   play a quest N times (1 to 99) with the repeat of the game itself, which does each time what was done
+              in it by hand the last time: units without that only attack. Goes to the quest, takes the strongest companion,
+              waits until the runs are over, and tells what they gave; tells too why it stopped before. No lapis (last)
  turn PLACE=SKILL[@FRAME][>ALLY] ..   one turn of a battle as you planned it: turn 1=Chainsaw 2=atk
               '3=Cura>1' 4=def '5=finish Rockbreaker'. PLACE = 1-6 as the units stand on the screen, also ALLY;
               SKILL = the start of its row in the menu, lb, esper, atk, def, or item NAME; quote what has a
@@ -571,7 +574,7 @@ fn is_move(m: &str) -> bool {
 }
 
 /// All commands but `to`, which names hold too, and `pull`.
-const COMMANDS: [&str; 28] = ["sim", "esper", "awaken", "level", "s", "play", "turn", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
+const COMMANDS: [&str; 29] = ["auto", "sim", "esper", "awaken", "level", "s", "play", "turn", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
 
 /// The words of a name, up to the next command; a quoted name may hold any word.
 fn name<'a>(cmd: &str, a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
@@ -1271,10 +1274,10 @@ fn main() {
                 s.sim(q.trim()).unwrap_or_else(|e| die(&e)).iter().for_each(|l| println!("{l}"));
                 return;
             }
-            "esper" | "awaken" | "level" => {
+            "esper" | "awaken" | "level" | "auto" => {
                 s.flush();
                 let words: Vec<&str> = a.by_ref().collect();
-                match cmd { "esper" => s.esper(&words), "awaken" => s.awaken(&words), _ => s.level(&words) }.unwrap_or_else(|e| die(&e));
+                match cmd { "esper" => s.esper(&words), "awaken" => s.awaken(&words), "auto" => s.auto(&words), _ => s.level(&words) }.unwrap_or_else(|e| die(&e));
                 // The game is on another page than the last one that was printed: its ids are no longer good.
                 let _ = std::fs::remove_file(cached("screen"));
                 return;

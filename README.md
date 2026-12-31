@@ -65,6 +65,9 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               has begun. Takes the rest of the line
  play QUEST plan   only show the open objectives and which known units can do them; for FFBE ReVision also whether
               poison works on who has to fall in a certain way
+ auto QUEST N [party P]   play a quest N times (1 to 99) with the repeat of the game itself, which does each time what was done
+              in it by hand the last time: units without that only attack. Goes to the quest, takes the strongest companion,
+              waits until the runs are over, and tells what they gave; tells too why it stopped before. No lapis (last)
  turn PLACE=SKILL[@FRAME][>ALLY] ..   one turn of a battle as you planned it: turn 1=Chainsaw 2=atk
               '3=Cura>1' 4=def '5=finish Rockbreaker'. PLACE = 1-6 as the units stand on the screen, also ALLY;
               SKILL = the start of its row in the menu, lb, esper, atk, def, or item NAME; quote what has a
@@ -208,7 +211,7 @@ to where the handle shall stand, or past the end: `sw "slider 87%" l300` turns t
 
 Options: `(on)` and `(off)` before a line are marks to tap, and `+unselected` is a choice not taken.
 On the start page of a quest, `ffbe t repeatsetting t ON num max t OK t departure` lets the game repeat
-the quest by itself, until `t repeatswitch` in a battle.
+the quest by itself, until `t repeatswitch` in a battle. `ffbe auto QUEST N` does all of that and waits for the end.
 
 Gear: `ffbe t unit t Rain t equip t "lhand Empty" t "Leather Shield"` puts on one piece (`(worn by X)`
 in the list = another unit has it; of the copies on the screen `t` takes a free one first); `st rain +def`
@@ -239,7 +242,7 @@ for abilities, magic, and LB (marked `+LB`), then pick an entry. One with `~` ca
 now; `(unavailable)` and the like say why. `brave shift` is the button that changes the form. What needs a target waits for a tap on a unit or foe. Tap the
 panel afterwards. The turn ends once every unit has acted. One call can do a whole turn, for
 example an LB, a defend, and an attack: `ffbe sw Rain r250 t +LB t Rain sw Lasswell d150 t
-Lasswell t Grim`. `auto` toggles auto battle, `speed` (`speed x1` to `speed x3`) cycles the
+Lasswell t Grim`. The button `auto` (`t auto`) toggles auto battle, `speed` (`speed x1` to `speed x3`) cycles the
 battle speed, and `memory` repeats the last turn's commands. `reload` only loads them, also from
 the last battle of the same party; `x` then plays them. The skill menu also lists the
 target's non-zero resistances (`res Fire -50%`). A skill that casts several times (`Triple

@@ -7,6 +7,7 @@ use crate::tour::Tries;
 use std::collections::HashSet;
 use std::time::Instant;
 
+mod auto;
 mod salvo;
 pub mod turn;
 
