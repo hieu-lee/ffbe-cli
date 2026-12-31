@@ -46,7 +46,8 @@ impl Home {
     }
 }
 
-fn number(s: &str) -> Option<u64> {
+/// "4,820,721"
+pub fn number(s: &str) -> Option<u64> {
     s.replace(',', "").parse().ok()
 }
 

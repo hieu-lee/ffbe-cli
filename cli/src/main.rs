@@ -85,6 +85,11 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
  esper board NAME [NODE] [go]   its CP, and the cheapest ways to killers, its main stat, and all else; NODE = a
               name or a place as 0,1: the way to it. go = learn it and what stands before it; a name must then be whole and
               the only one. The CP of Lakshmi only with the word allowed too: when the user has said so
+ awaken NAME [go]   FFBE ReVision: what the next awakening of a unit takes, as own/needed; go = do it when all is there.
+              Only materials, never a unit. NAME = its whole name, or Edgar lv 40 for one of several: without the
+              level it is the one whose page is open, else the only one in the list to enhance (last)
+ level NAME [N] [go]   the EXP that a unit needs to level N (its highest one if left out), and how much is there; go = spend it.
+              After a name with its level, or that ends with a number, N has to stand: level Edgar lv 40 60 (last)
  mon          the account and what is due, the greatest waste first, at most 12 lines (last): rank, energy,
               money, orbs with the time they are full, mail, daily tasks, dates, and in FFBE ReVision unused stock for
               the units and espers whose page was open before. Only looks: reads Home when
@@ -566,7 +571,7 @@ fn is_move(m: &str) -> bool {
 }
 
 /// All commands but `to`, which names hold too, and `pull`.
-const COMMANDS: [&str; 26] = ["sim", "esper", "s", "play", "turn", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
+const COMMANDS: [&str; 28] = ["sim", "esper", "awaken", "level", "s", "play", "turn", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
 
 /// The words of a name, up to the next command; a quoted name may hold any word.
 fn name<'a>(cmd: &str, a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
@@ -704,6 +709,25 @@ impl Session {
         }
         self.ran = true;
         self.accept(out);
+    }
+    /// Tap what has this label.
+    fn press(&mut self, label: &str) {
+        let at = self.button(label);
+        self.tap(at);
+    }
+    fn look_again(&mut self) {
+        let out = self.dev.agent("d 300 1500");
+        self.accept(out);
+    }
+    /// What the screen shows, as soon as it does: a page can open late.
+    fn until<T>(&mut self, shows: impl Fn(&str) -> Option<T>) -> Option<T> {
+        for _ in 0..8 {
+            if let Some(it) = shows(&self.screen) {
+                return Some(it);
+            }
+            self.look_again();
+        }
+        shows(&self.screen)
     }
     /// Run queued steps in one round trip, then wait for the screen to react and settle.
     fn flush(&mut self) {
@@ -1247,9 +1271,10 @@ fn main() {
                 s.sim(q.trim()).unwrap_or_else(|e| die(&e)).iter().for_each(|l| println!("{l}"));
                 return;
             }
-            "esper" => {
+            "esper" | "awaken" | "level" => {
                 s.flush();
-                s.esper(&a.by_ref().collect::<Vec<_>>()).unwrap_or_else(|e| die(&e));
+                let words: Vec<&str> = a.by_ref().collect();
+                match cmd { "esper" => s.esper(&words), "awaken" => s.awaken(&words), _ => s.level(&words) }.unwrap_or_else(|e| die(&e));
                 // The game is on another page than the last one that was printed: its ids are no longer good.
                 let _ = std::fs::remove_file(cached("screen"));
                 return;

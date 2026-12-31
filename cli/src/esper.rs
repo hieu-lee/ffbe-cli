@@ -356,25 +356,6 @@ impl Session {
         });
         Ok(format!("{name} learned for {cost} CP, {} CP left", cp.ok_or(format!("esper: yes was said to {at} {name}, but the board does not show it as taken: see the screen"))?))
     }
-
-    fn press(&mut self, label: &str) {
-        let at = self.button(label);
-        self.tap(at);
-    }
-    fn look_again(&mut self) {
-        let out = self.dev.agent("d 300 1500");
-        self.accept(out);
-    }
-    /// What the screen shows, as soon as it does: a page can open late.
-    fn until<T>(&mut self, shows: impl Fn(&str) -> Option<T>) -> Option<T> {
-        for _ in 0..8 {
-            if let Some(it) = shows(&self.screen) {
-                return Some(it);
-            }
-            self.look_again();
-        }
-        shows(&self.screen)
-    }
 }
 
 #[cfg(test)]

@@ -91,6 +91,11 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
  esper board NAME [NODE] [go]   its CP, and the cheapest ways to killers, its main stat, and all else; NODE = a
               name or a place as 0,1: the way to it. go = learn it and what stands before it; a name must then be whole and
               the only one. The CP of Lakshmi only with the word allowed too: when the user has said so
+ awaken NAME [go]   FFBE ReVision: what the next awakening of a unit takes, as own/needed; go = do it when all is there.
+              Only materials, never a unit. NAME = its whole name, or Edgar lv 40 for one of several: without the
+              level it is the one whose page is open, else the only one in the list to enhance (last)
+ level NAME [N] [go]   the EXP that a unit needs to level N (its highest one if left out), and how much is there; go = spend it.
+              After a name with its level, or that ends with a number, N has to stand: level Edgar lv 40 60 (last)
  mon          the account and what is due, the greatest waste first, at most 12 lines (last): rank, energy,
               money, orbs with the time they are full, mail, daily tasks, dates, and in FFBE ReVision unused stock for
               the units and espers whose page was open before. Only looks: reads Home when

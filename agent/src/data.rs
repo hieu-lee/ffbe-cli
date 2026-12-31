@@ -1552,15 +1552,19 @@ fn grow_in(root: &str, q: &str, have: &HashMap<i32, i32>) -> String {
     let rows = forms.map(|m| (db.mst("UNIT", "3HriTp6B").get(&m.id), m.id)).filter(|r| esper::number(&r.0, "aU3o2D4t") == most);
     let rows: Vec<(String, String)> = rows.collect();
     let Some((unit, id)) = rows.first() else { return format!("!no unit '{name}' with the highest level {most}\n") };
+    // One with 7 stars and with NV, or two units: "Charlotte" stands for two that take different EXP.
+    let several = format!("!several units or forms of '{name}' have the highest level {most}\n");
     if let Some(to) = to.first() {
+        if rows.iter().any(|r| field(&r.0, "0W7g6YXS") != field(unit, "0W7g6YXS")) {
+            return several;
+        }
         // Each row holds the EXP of one level, not the sum up to it.
         let steps = db.mst("UNIT_EXP_PATTERN", "0W7g6YXS").all(&field(unit, "0W7g6YXS").unwrap_or_default());
         let exp: i64 = steps.iter().filter(|l| (level + 1..=*to).contains(&esper::number(l, "7wV3QZ80"))).map(|l| esper::number(l, "93fnYUJG")).sum();
         return format!("exp {exp}\n");
     }
-    // One with 7 stars and with NV, or two units.
     if rows.len() > 1 {
-        return format!("!several units or forms of '{name}' have the highest level {most}\n");
+        return several;
     }
     let up = db.mst("UNIT_CLASS_UP", "3HriTp6B").get(id);
     if up.is_empty() {
@@ -2276,6 +2280,9 @@ pub mod tests {
         assert_eq!(grow_in(&g, "2 80 / Vaan", &has), "", "no further form");
         assert_eq!(all_grow_in(&g, "2 80 4 / Vaan | 1 99 / Vaan | 80 80 / Vaan", &has), "exp 70\n--\nno unit 'Vaan' with the highest level 99\n--\n");
         g.write("data/static/mst_decoded/F_UNIT_MST.ndjson", &(unit("100000704", 60) + &unit("100000705", 60)));
+        assert_eq!(all_grow_in(&g, "2 60 4 / Vaan", &has), "exp 70\n", "the same for both");
+        g.write("data/static/mst_decoded/F_UNIT_MST.ndjson", &(unit("100000704", 60) + &unit("100000705", 60).replace("\"20\"", "\"15\"")));
+        assert!(all_grow_in(&g, "2 60 4 / Vaan", &has).starts_with("!several"));
         assert_eq!(all_grow_in(&g, "1 60 / Vaan", &has), "!several units or forms of 'Vaan' have the highest level 60\n");
         assert_eq!(all_grow_in(&g, "1 99 / Vaan", &has), "!no unit 'Vaan' with the highest level 99\n");
     }
