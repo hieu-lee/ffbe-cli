@@ -2389,6 +2389,7 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         // What stands behind it is not to wait for the lookups of others (see `way`).
         ("ahead", _) => String::new(),
         ("stock", _) => tour::stock(),
+        ("grow", _) => tour::grow(cmd[4..].trim()),
         ("board", _) => data::board(cmd[5..].trim()),
         ("goals", _) => data::objectives(cmd[5..].trim()),
         ("own", _) => data::own(cmd[3..].trim()),
@@ -2480,7 +2481,7 @@ fn way(line: &str) -> Way {
         let words: Vec<&str> = cmd.split_whitespace().collect();
         match words[..] {
             ["q"] => Way::Quit,
-            ["i" | "own" | "st" | "opt" | "chain" | "taps" | "sim" | "board", ..] => Way::Data,
+            ["i" | "own" | "st" | "opt" | "chain" | "taps" | "sim" | "board" | "grow", ..] => Way::Data,
             ["goals" | "ahead", ..] => Way::Plan,
             // With a third number `d` waits for the effect of an input.
             ["d", ..] if words.len() > 3 => Way::Act,

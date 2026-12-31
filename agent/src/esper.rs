@@ -4,7 +4,7 @@ use crate::data::{field, members, part, Db, ELEM};
 use crate::fx;
 use std::collections::{HashMap, HashSet};
 
-fn number(row: &str, key: &str) -> i64 {
+pub fn number(row: &str, key: &str) -> i64 {
     field(row, key).and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 

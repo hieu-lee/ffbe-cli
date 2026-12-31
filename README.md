@@ -92,7 +92,8 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               name or a place as 0,1: the way to it. go = learn it and what stands before it; a name must then be whole and
               the only one. The CP of Lakshmi only with the word allowed too: when the user has said so
  mon          the account and what is due, the greatest waste first, at most 12 lines (last): rank, energy,
-              money, orbs with the time they are full, mail, daily tasks, dates. Only looks: reads Home when
+              money, orbs with the time they are full, mail, daily tasks, dates, and in FFBE ReVision unused stock for
+              the units and espers whose page was open before. Only looks: reads Home when
               it is open, else tells the last reading, with the orbs that came since (to home mon = read
               it now, also after orbs were spent or something was claimed)
  mon done KEY   a daily task is done; mon date 2027-01-09T20:00 TEXT = remind of something that ends or begins
@@ -376,6 +377,10 @@ NEXT: claim 2 finished daily quests before 01:00, in 5h, or they are lost: Home,
 `read=19:39` at the end of the first line is the time of the reading when Home is not open now. The daily tasks are those of FFBE
 ReVision; the game does not say whether they are done, so tell it with `mon done KEY`. Its day begins at 0:00 UTC (01:00 in the example), its week on
 Monday. What `mon date` noted stands in `mon-dates` beside the last screen (`FFBE_CACHE`), one line each.
+
+`unused:` lines tell what stands there for nothing in FFBE ReVision while it runs: Megacites for an esper below its highest
+level, and units whose materials and gil for the next awakening are there. The items come from the game, the levels from the
+last page of each unit or esper that was open (`grown` beside the last screen): one that was never open is not named.
 
 `ffbe play QUEST plan` opens the start page of a quest and shows what its open objectives ask for and who can do it, of the units
 whose menus an earlier battle has shown (companions stand under the name of their player):

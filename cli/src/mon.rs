@@ -165,8 +165,8 @@ fn span(seconds: u64) -> String {
 }
 
 /// The report: the numbers, what is due with the greatest waste first, dates, and the first thing to do. At most twelve
-/// lines. `done`: when each task was done; `dates`: what ends or begins when.
-fn report(h: &Home, done: &[(String, Time)], dates: &[(Time, String)], now: Time, zone: i64) -> Vec<String> {
+/// lines. `done`: when each task was done; `dates`: what ends or begins when; `unused`: stock that lies there.
+fn report(h: &Home, done: &[(String, Time)], dates: &[(Time, String)], now: Time, zone: i64, unused: &[String]) -> Vec<String> {
     let mut head = format!("{} rank={} nrg={}/{} gil={} lapis={}", clock(now, zone), h.rank, h.energy.0, h.energy.1, h.gil, h.lapis);
     let mut due: Vec<(u8, String)> = Vec::new();
     for (name, orbs, place) in [("arena", h.arena, "arena"), ("raid", h.raid, "vortex")] {
@@ -198,6 +198,7 @@ fn report(h: &Home, done: &[(String, Time)], dates: &[(Time, String)], now: Time
     let mut dates: Vec<&(Time, String)> = dates.iter().filter(|d| d.0 > now).collect();
     dates.sort();
     due.extend(dates.iter().filter(|d| d.0 < now + 2 * DAY).map(|(at, what)| (2, format!("in {}: {what}", span(at - now)))));
+    due.extend(unused.iter().map(|u| (5, format!("unused: {u}"))));
     due.sort_by_key(|d| d.0);
     let later = dates.iter().filter(|d| d.0 >= now + 2 * DAY).map(|(at, what)| format!("in {}: {what}", span(at - now)));
     let next = due.first().map_or("nothing is due".to_string(), |d| d.1.clone());
@@ -214,8 +215,8 @@ fn read_dates(text: &str) -> Vec<(Time, String)> {
     text.lines().filter_map(|l| l.split_once(' ').and_then(|(at, what)| Some((at.parse().ok()?, what.into())))).collect()
 }
 
-/// `mon`, `mon done KEY`, `mon date WHEN TEXT`: what to print, or what is wrong. `screen`: what is open now.
-pub fn mon(words: &[&str], screen: &dyn Fn() -> String) -> Result<String, String> {
+/// `mon`, `mon done KEY`, `mon date WHEN TEXT`: what to print, or what is wrong. `ask`: the agent of the running game, else nothing.
+pub fn mon(words: &[&str], ask: &dyn Fn(&str) -> String) -> Result<String, String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let zone = Command::new("date").arg("+%z").output().map_or(0, |o| zone(&String::from_utf8_lossy(&o.stdout)));
     let file = |name: &str| std::fs::read_to_string(cached(name)).unwrap_or_default();
@@ -224,9 +225,12 @@ pub fn mon(words: &[&str], screen: &dyn Fn() -> String) -> Result<String, String
     match words {
         [] => {
             let last = read_kept(&file("mon"));
-            let home = home(&screen(), now, last.as_ref()).or(last).ok_or("mon: Home was not read yet: ffbe to home mon")?;
+            let open = ask("d");
+            let home = home(&open, now, last.as_ref()).or(last).ok_or("mon: Home was not read yet: ffbe to home mon")?;
             keep("mon", kept(&home))?;
-            Ok(report(&home, &done, &dates, now, zone).join("\n"))
+            // Nothing is open: the game does not run.
+            let unused = if home.revision && !open.is_empty() { grow::unused(ask, home.gil) } else { Vec::new() };
+            Ok(report(&home, &done, &dates, now, zone, &unused).join("\n"))
         }
         ["done", key] if TASKS.iter().any(|t| t.0 == *key) => {
             done.retain(|d| d.0 != *key);
@@ -321,7 +325,7 @@ mod tests {
         let h = home(HOME, NOW, None).unwrap();
         let done = [("freesummon", NOW), ("gilshop", NOW - DAY), ("gilshop50", NOW - DAY), ("dailies", NOW), ("bonus5", NOW)].map(|(k, t)| (k.to_string(), t));
         let dates = [(NOW + 10 * DAY, "raid ends".to_string()), (NOW + DAY, "arena week ends".into()), (NOW - 5, "over".into())];
-        assert_eq!(report(&h, &done, &dates, NOW, 3600), [
+        assert_eq!(report(&h, &done, &dates, NOW, 3600, &[]), [
             "19:39 rank=23 nrg=1086/63 gil=620522 lapis=34490 arena=0/10 arena_full=05:36 raid=7/10 raid_full=22:28 quests=2 mail=0",
             "- claim 2 finished daily quests before 01:00, in 5h, or they are lost: Home, mission",
             "- in 1d 0h: arena week ends",
@@ -329,33 +333,53 @@ mod tests {
             "in 10d 0h: raid ends",
             "NEXT: claim 2 finished daily quests before 01:00, in 5h, or they are lost: Home, mission",
         ]);
-        let later = report(&h, &done, &[], NOW + 3 * HOUR, 3600);
+        let later = report(&h, &done, &[], NOW + 3 * HOUR, 3600, &[]);
         assert!(later[0].contains(" arena=3/10 arena_full=05:36 raid=10/10 quests=2 mail=0 read=19:39"), "{}", later[0]);
         assert_eq!(later.last().unwrap(), "NEXT: raid orbs are full, each hour one is lost: ffbe to vortex");
-        assert!(report(&h, &done, &[], NOW + 2 * HOUR, 3600).contains(&"- raid orbs are full at 22:28: ffbe to vortex".to_string()));
+        assert!(report(&h, &done, &[], NOW + 2 * HOUR, 3600, &[]).contains(&"- raid orbs are full at 22:28: ffbe to vortex".to_string()));
         let many: Vec<(Time, String)> = (0..20).map(|n| (NOW + n * HOUR + 1, "x".into())).collect();
-        assert_eq!(report(&h, &[], &many, NOW, 0).len(), 12);
-        let old = report(&Home { mail: 3, ..h.clone() }, &done, &[], NOW + 26 * HOUR, 3600);
+        assert_eq!(report(&h, &[], &many, NOW, 0, &[]).len(), 12);
+        let stock = report(&h, &done, &[], NOW, 3600, &["8 Red Megacite for Ifrit".into()]);
+        assert_eq!(stock[stock.len() - 2], "- unused: 8 Red Megacite for Ifrit", "after what has a time");
+        let old = report(&Home { mail: 3, ..h.clone() }, &done, &[], NOW + 26 * HOUR, 3600, &[]);
         assert!(old[0].ends_with(" quests=0 mail=3 read=1d_2h_ago") && old.contains(&"- claim 3 mails: Home, mail".to_string()), "{old:?}");
-        assert!(report(&Home { revision: false, ..h.clone() }, &done, &[], NOW + DAY, 3600).contains(&"- claim 2 finished daily quests: Home, mission".to_string()));
+        assert!(report(&Home { revision: false, ..h.clone() }, &done, &[], NOW + DAY, 3600, &[]).contains(&"- claim 2 finished daily quests: Home, mission".to_string()));
         let quiet = Home { quests: 0, revision: false, ..h };
-        assert_eq!(report(&quiet, &[], &[], NOW, 0)[1..], ["NEXT: nothing is due"]);
+        assert_eq!(report(&quiet, &[], &[], NOW, 0, &[])[1..], ["NEXT: nothing is due"]);
+    }
+
+    #[test]
+    fn stock_for_an_esper_that_was_open_is_named_in_its_game() {
+        let (mut s, _) = crate::fake::script("", &[]);
+        let _ = ["mon", "grown"].map(|f| std::fs::remove_file(cached(f)));
+        s.keep("BeastDetailScene 900 1600\n1 450 40 Ifrit\n2 90 140 0 CP\n3 90 200 lv 11/30\n");
+        let game = |home: String| mon(&[], &move |q| match q {
+            "d" => home.clone(),
+            "stock" => "8 Red Megacite\n".into(),
+            "i esper Ifrit" => "2 esper Ifrit\nEXP and CP x1.5 from Red Esper Ore, Red Megacite\n".into(),
+            _ => panic!("{q}"),
+        }).unwrap();
+        let line = "\n- unused: 8 Red Megacite for Ifrit (lv 11/30): ffbe esper feed NAME\n";
+        assert!(!game(HOME.replace("duel", "")).contains("unused"), "not for Exvius Offline");
+        assert!(game(HOME.into()).contains(line));
+        assert!(mon(&[], &|q| if q == "d" { String::new() } else { panic!("the game does not run") }).unwrap().contains("rank=23"));
     }
 
     #[test]
     fn what_is_done_and_what_comes_is_kept() {
         let _game = crate::fake::script("", &[]); // its own folder for files
-        let none = || panic!("it needs no game");
+        let none = |_: &str| panic!("it needs no game");
+        let nothing = |_: &str| String::new();
         let _ = ["mon", "mon-done", "mon-dates"].map(|f| std::fs::remove_file(cached(f)));
-        assert_eq!(mon(&[], &String::new).unwrap_err(), "mon: Home was not read yet: ffbe to home mon");
+        assert_eq!(mon(&[], &nothing).unwrap_err(), "mon: Home was not read yet: ffbe to home mon");
         mon(&["done", "gilshop"], &none).unwrap();
         assert!(mon(&["done", "shop"], &none).unwrap_err().contains("gilshop"));
         assert!(mon(&["date", "2999-01-09T20:00", "the", "end"], &none).is_ok());
         assert!(mon(&["date", "2999-01-08T20:00", "the", "end"], &none).is_ok());
         assert_eq!(read_dates(&std::fs::read_to_string(cached("mon-dates")).unwrap()).len(), 1, "a corrected time");
         assert!(mon(&["date", "2999-01-09T20:00"], &none).is_err() && mon(&["date", "soon", "x"], &none).is_err() && mon(&["date", "2026-01-09", "x"], &none).is_err() && mon(&["x"], &none).is_err());
-        assert!(mon(&[], &|| HOME.into()).unwrap().contains(": the end\nNEXT: "));
-        let shown = mon(&[], &String::new).unwrap();
+        assert!(mon(&[], &|q| if q == "d" { HOME.into() } else { String::new() }).unwrap().contains(": the end\nNEXT: "));
+        let shown = mon(&[], &nothing).unwrap();
         assert!(shown.contains("rank=23 ") && !shown.contains("done gilshop)") && shown.contains("done gilshop50)"), "read again without the game: {shown}");
     }
 }

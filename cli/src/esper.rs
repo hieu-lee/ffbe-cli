@@ -20,6 +20,11 @@ fn own(items: &Items) -> Option<Own> {
     Some(Own { level: level.parse().ok()?, most: most.parse().ok()?, cp: items.iter().find_map(|i| i.3.split_once(" CP")?.0.parse().ok())? })
 }
 
+/// The stones of the colour of an esper, of what `i esper` tells about it.
+pub fn suits(about: &str) -> Vec<String> {
+    about.lines().find_map(|l| l.strip_prefix("EXP and CP x1.5 from ")).unwrap_or_default().split(", ").map(String::from).collect()
+}
+
 /// Whose page of details this is.
 fn whose(screen: &str) -> Option<(String, Own)> {
     let items = parse_screen(screen);
@@ -131,8 +136,7 @@ impl Session {
             let about = self.dev.lookup(&format!("i esper {asked}"));
             let Some((_, name)) = about.lines().next().and_then(|l| l.split_once(" esper ")) else { continue };
             if name.eq_ignore_ascii_case(asked.trim()) {
-                let stones = about.lines().find_map(|l| l.strip_prefix("EXP and CP x1.5 from ")).unwrap_or_default();
-                return Ok((name.into(), stones.split(", ").map(String::from).collect(), &words[n..]));
+                return Ok((name.into(), suits(&about), &words[n..]));
             }
             like = format!(", but {name}");
         }

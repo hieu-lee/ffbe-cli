@@ -860,6 +860,11 @@ fn items(base: u64) -> HashMap<i32, i32> {
     items
 }
 
+/// `grow`: see `data::grow`.
+pub fn grow(q: &str) -> String {
+    game_base().map_or("!nogame\n".into(), |base| crate::data::grow(q, &items(base)))
+}
+
 /// `stock`: the items that the player has: "23 Red Megacite".
 pub fn stock() -> String {
     let Some(base) = game_base() else { return "!nogame\n".into() };

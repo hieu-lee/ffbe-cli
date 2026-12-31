@@ -5,6 +5,7 @@
 mod esper;
 #[cfg(test)]
 mod fake;
+mod grow;
 mod mon;
 mod pc;
 mod phone;
@@ -85,7 +86,8 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               name or a place as 0,1: the way to it. go = learn it and what stands before it; a name must then be whole and
               the only one. The CP of Lakshmi only with the word allowed too: when the user has said so
  mon          the account and what is due, the greatest waste first, at most 12 lines (last): rank, energy,
-              money, orbs with the time they are full, mail, daily tasks, dates. Only looks: reads Home when
+              money, orbs with the time they are full, mail, daily tasks, dates, and in FFBE ReVision unused stock for
+              the units and espers whose page was open before. Only looks: reads Home when
               it is open, else tells the last reading, with the orbs that came since (to home mon = read
               it now, also after orbs were spent or something was claimed)
  mon done KEY   a daily task is done; mon date 2027-01-09T20:00 TEXT = remind of something that ends or begins
@@ -663,6 +665,7 @@ impl Session {
             if screen.starts_with("UnitDetailScene ") {
                 sim::note_unit(screen);
             }
+            grow::note(screen);
             *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.screen.clone(), self.coords, cached("screen")));
         }
     }
@@ -1152,8 +1155,8 @@ fn main() {
             "mon" => {
                 s.settle_pending();
                 // Without this agent the game is not asked: `mon` starts nothing.
-                let screen = || if s.live { s.screen.clone() } else { s.dev.agent("v;d").strip_prefix(AGENT_VER).map_or(String::new(), |d| d.trim_start().into()) };
-                match mon::mon(&a.by_ref().collect::<Vec<_>>(), &screen) {
+                let ask = |q: &str| if q == "d" && s.live { s.screen.clone() } else { s.dev.agent(&format!("v;{q}")).strip_prefix(AGENT_VER).map_or(String::new(), |d| d.trim_start().into()) };
+                match mon::mon(&a.by_ref().collect::<Vec<_>>(), &ask) {
                     Ok(report) => println!("{report}"),
                     Err(e) => die(&e),
                 }

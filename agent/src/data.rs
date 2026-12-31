@@ -1530,6 +1530,52 @@ pub fn board_in(root: &str, q: &str) -> String {
     esper::ways_from(&db, &best.id, &goal.to_lowercase(), Some(esper::Own { rank, cp, taken: &|at, _| taken.contains(at) })).into_iter().map(|l| l + "\n").collect()
 }
 
+/// `grow LEVEL MOST / UNIT`: what the next awakening of a unit takes of what the player has: "gil 2500", "124/15 Crimson Tear".
+/// `grow LEVEL MOST TO / UNIT`: the EXP to that level, "exp 589286". Its highest level tells which form it is. Several units
+/// stand between " | ", and their answers between lines "--".
+pub fn grow(q: &str, have: &HashMap<i32, i32>) -> String {
+    all_grow_in(&root(), q, have)
+}
+
+fn all_grow_in(root: &str, q: &str, have: &HashMap<i32, i32>) -> String {
+    let all: Vec<String> = q.split(" | ").map(|q| grow_in(root, q, have)).collect();
+    // An error is one of its unit only.
+    if let [one] = &all[..] { one.clone() } else { all.iter().map(|a| a.trim_start_matches('!')).collect::<Vec<_>>().join("--\n") }
+}
+
+fn grow_in(root: &str, q: &str, have: &HashMap<i32, i32>) -> String {
+    let Some((levels, name)) = q.split_once(" / ") else { return "!grow LEVEL MOST [TO] / UNIT\n".into() };
+    let levels: Vec<i64> = levels.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+    let [level, most, ref to @ ..] = levels[..] else { return "!grow LEVEL MOST [TO] / UNIT\n".into() };
+    let db = Db::kept(root);
+    let forms = search(&db, name, kind("unit"), &|_| false, fit).into_iter().filter(|m| m.name.eq_ignore_ascii_case(name));
+    let rows = forms.map(|m| (db.mst("UNIT", "3HriTp6B").get(&m.id), m.id)).filter(|r| esper::number(&r.0, "aU3o2D4t") == most);
+    let rows: Vec<(String, String)> = rows.collect();
+    let Some((unit, id)) = rows.first() else { return format!("!no unit '{name}' with the highest level {most}\n") };
+    if let Some(to) = to.first() {
+        // Each row holds the EXP of one level, not the sum up to it.
+        let steps = db.mst("UNIT_EXP_PATTERN", "0W7g6YXS").all(&field(unit, "0W7g6YXS").unwrap_or_default());
+        let exp: i64 = steps.iter().filter(|l| (level + 1..=*to).contains(&esper::number(l, "7wV3QZ80"))).map(|l| esper::number(l, "93fnYUJG")).sum();
+        return format!("exp {exp}\n");
+    }
+    // One with 7 stars and with NV, or two units.
+    if rows.len() > 1 {
+        return format!("!several units or forms of '{name}' have the highest level {most}\n");
+    }
+    let up = db.mst("UNIT_CLASS_UP", "3HriTp6B").get(id);
+    if up.is_empty() {
+        return String::new();
+    }
+    let mut o = format!("gil {}\n", esper::number(&up, "7UR4J2SE"));
+    for goods in field(&up, "KCk8u0am").unwrap_or_default().split(',') {
+        if let [num, item, n, ..] = goods.split(':').collect::<Vec<_>>()[..] {
+            let has = have.get(&item.parse().unwrap_or(0)).filter(|_| num == "20").unwrap_or(&0);
+            o += &format!("{has}/{n} {}\n", db.goods_name(num, item));
+        }
+    }
+    o
+}
+
 /// Where the tables are; a test has its own.
 fn root() -> String {
     #[cfg(test)]
@@ -2215,6 +2261,26 @@ pub mod tests {
     }
 
     #[test]
+    fn what_an_awakening_takes_is_counted_for_the_form_of_that_level() {
+        let g = game("grow");
+        let unit = |id: &str, most: u32| format!("{{\"3HriTp6B\":\"{id}\",\"aU3o2D4t\":\"{most}\",\"0W7g6YXS\":\"20\"}}\n");
+        g.write("data/static/mst_decoded/F_UNIT_MST.ndjson", &(unit("100000703", 40) + &unit("100000704", 60) + &unit("100000705", 80)));
+        g.write("data/static/text_decoded/F_TEXT_UNITS_NAME.ndjson", &["703", "704", "705"].map(|n| format!("{{\"key\":\"MST_UNIT_NAME_100000{n}\",\"v\":[\"Vaan\"]}}\n")).concat());
+        g.write("data/static/text_decoded/F_TEXT_ITEM_NAME.ndjson", "{\"key\":\"MST_ITEM_NAME_290020200\",\"v\":[\"Seed of Life\"]}\n");
+        g.write("data/static/mst_decoded/F_UNIT_CLASS_UP_MST.ndjson", "{\"3HriTp6B\":\"100000704\",\"t74crqAL\":\"100000705\",\"7UR4J2SE\":\"2500\",\"KCk8u0am\":\"20:290020200:20,20:290030400:8\"}\n");
+        g.write("data/static/mst_decoded/F_UNIT_EXP_PATTERN_MST.ndjson", &(1..=4).map(|l| format!("{{\"0W7g6YXS\":\"20\",\"7wV3QZ80\":\"{l}\",\"93fnYUJG\":\"{}\"}}\n", 10 * l)).collect::<String>());
+        let has = HashMap::from([(290020200, 80)]);
+        assert_eq!(grow_in(&g, "60 60 / vaan", &has).lines().take(2).collect::<Vec<_>>(), ["gil 2500", "80/20 Seed of Life"]);
+        assert!(grow_in(&g, "60 60 / Vaan", &has).lines().nth(2).is_some_and(|l| l.starts_with("0/8 ")));
+        assert_eq!(grow_in(&g, "2 80 4 / Vaan", &has), "exp 70\n", "the levels 3 and 4");
+        assert_eq!(grow_in(&g, "2 80 / Vaan", &has), "", "no further form");
+        assert_eq!(all_grow_in(&g, "2 80 4 / Vaan | 1 99 / Vaan | 80 80 / Vaan", &has), "exp 70\n--\nno unit 'Vaan' with the highest level 99\n--\n");
+        g.write("data/static/mst_decoded/F_UNIT_MST.ndjson", &(unit("100000704", 60) + &unit("100000705", 60)));
+        assert_eq!(all_grow_in(&g, "1 60 / Vaan", &has), "!several units or forms of 'Vaan' have the highest level 60\n");
+        assert_eq!(all_grow_in(&g, "1 99 / Vaan", &has), "!no unit 'Vaan' with the highest level 99\n");
+    }
+
+    #[test]
     fn a_stone_says_for_which_espers_it_counts_more() {
         let g = game("stones");
         g.write("data/static/text_decoded/F_TEXT_BEAST_NAME.ndjson", "{\"key\":\"MST_BEAST_NAME_2\",\"v\":[\"Ifrit\"]}\n{\"key\":\"MST_BEAST_NAME_14\",\"v\":[\"Phoenix\"]}\n");
@@ -2479,6 +2545,7 @@ pub mod tests {
                 "opt" => crate::stats::opt::optimize(&root, rest),
                 "st" => crate::stats::stats_in(&root, rest),
                 "board" => board_in(&root, rest),
+                "grow" => grow_in(&root, rest, &HashMap::new()),
                 _ => info_in(&root, rest),
             };
             println!("$ {q}   [{:?}, {} bytes]\n{o}", t.elapsed(), o.len());
