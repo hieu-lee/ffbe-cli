@@ -11,6 +11,7 @@ mod pc;
 mod phone;
 mod play;
 mod sim;
+mod team;
 mod tour;
 
 use std::collections::HashMap;
@@ -93,6 +94,17 @@ const HELP: &str = "ffbe [-c] [cmd ...]   commands run in order; the settled scr
               level it is the one whose page is open, else the only one in the list to enhance (last)
  level NAME [N] [go]   the EXP that a unit needs to level N (its highest one if left out), and how much is there; go = spend it.
               After a name with its level, or that ends with a number, N has to stand: level Edgar lv 40 60 (last)
+ gear N [PLACE=HOW [SLOT=NAME ..]] ..   the gear of party N (arena = that of the arena): 3=atk puts the best free gear for ATK
+              (atk def mag spr hp mp) on place 3 of its page, counted from the left; bare = take all off, also materia, vision card, and skin;
+              keep = leave it as it is, and let nobody take a piece from it. Then single pieces: head=Red Cap
+              (rhand lhand head body acc1 acc2, and materia by the first words of its name: one that is on already counts), also from
+              another unit. Name who shall have the best first: but
+              what another unit of the party wears is not free, it has to be named, as rhand=Last Server.
+              Without places: show all. The search for the best takes no materia and no vision card (last)
+ party N [PLACE=UNIT ..] [esper PLACE=ESPER ..]   put units and espers on the places of party N, or arena: 1=Rain '3=Edgar lv 40'; without
+              a level who has that name there stays, else the highest one of the list comes, which has only units that are not in
+              this party. The esper of a place stays. A unit that is new in a party has other gear there, or none: then gear.
+              Without places: show it (a line of its own, first and last: names can hold the word party)
  mon          the account and what is due, the greatest waste first, at most 12 lines (last): rank, energy,
               money, orbs with the time they are full, mail, daily tasks, dates, and in FFBE ReVision unused stock for
               the units and espers whose page was open before. Only looks: reads Home when
@@ -573,8 +585,8 @@ fn is_move(m: &str) -> bool {
     m.len() > 1 && m.starts_with(['u', 'd', 'l', 'r']) && m[1..].chars().all(|c| c.is_ascii_digit())
 }
 
-/// All commands but `to`, which names hold too, and `pull`.
-const COMMANDS: [&str; 29] = ["auto", "sim", "esper", "awaken", "level", "s", "play", "turn", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
+/// All commands but `to` and `party`, which names hold too ("Edgar lv party 40"), and `pull`.
+const COMMANDS: [&str; 30] = ["auto", "gear", "sim", "esper", "awaken", "level", "s", "play", "turn", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
 
 /// The words of a name, up to the next command; a quoted name may hold any word.
 fn name<'a>(cmd: &str, a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
@@ -1274,10 +1286,10 @@ fn main() {
                 s.sim(q.trim()).unwrap_or_else(|e| die(&e)).iter().for_each(|l| println!("{l}"));
                 return;
             }
-            "esper" | "awaken" | "level" | "auto" => {
+            "esper" | "awaken" | "level" | "gear" | "party" | "auto" => {
                 s.flush();
                 let words: Vec<&str> = a.by_ref().collect();
-                match cmd { "esper" => s.esper(&words), "awaken" => s.awaken(&words), "auto" => s.auto(&words), _ => s.level(&words) }.unwrap_or_else(|e| die(&e));
+                match cmd { "esper" => s.esper(&words), "awaken" => s.awaken(&words), "gear" => s.gear(&words), "party" => s.party(&words), "auto" => s.auto(&words), _ => s.level(&words) }.unwrap_or_else(|e| die(&e));
                 // The game is on another page than the last one that was printed: its ids are no longer good.
                 let _ = std::fs::remove_file(cached("screen"));
                 return;
@@ -1293,7 +1305,7 @@ fn main() {
             "turn" => {
                 let words: Vec<&str> = std::iter::from_fn(|| a.next_if(|w| play::turn::is_part(w))).collect();
                 // "1=Auto Crossbow" without quotes would do half of the turn.
-                if let Some(w) = a.peek().filter(|w| !COMMANDS.contains(w) && !["to", "pull"].contains(w)) {
+                if let Some(w) = a.peek().filter(|w| !COMMANDS.contains(w) && !["to", "party", "pull"].contains(w)) {
                     die(&format!("turn: '{w}' is no PLACE=SKILL: a skill with a space in its name needs quotes, '1=Auto Crossbow'. Nobody has acted"));
                 }
                 s.planned_turn(&words);
@@ -1385,6 +1397,7 @@ mod tests {
         };
         assert_eq!(words("earth|shrine|t|Next"), ("earth shrine".into(), 2));
         assert_eq!(words("the|road|to|terra"), ("the road to terra".into(), 0));
+        assert_eq!(words("Edgar|lv|party|40"), ("Edgar lv party 40".into(), 0));
         assert_eq!(words("home|mon"), ("home".into(), 1));
         assert_eq!(words("quest Route S;x|s"), ("quest Route S x".into(), 1));
     }

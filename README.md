@@ -99,6 +99,17 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
               level it is the one whose page is open, else the only one in the list to enhance (last)
  level NAME [N] [go]   the EXP that a unit needs to level N (its highest one if left out), and how much is there; go = spend it.
               After a name with its level, or that ends with a number, N has to stand: level Edgar lv 40 60 (last)
+ gear N [PLACE=HOW [SLOT=NAME ..]] ..   the gear of party N (arena = that of the arena): 3=atk puts the best free gear for ATK
+              (atk def mag spr hp mp) on place 3 of its page, counted from the left; bare = take all off, also materia, vision card, and skin;
+              keep = leave it as it is, and let nobody take a piece from it. Then single pieces: head=Red Cap
+              (rhand lhand head body acc1 acc2, and materia by the first words of its name: one that is on already counts), also from
+              another unit. Name who shall have the best first: but
+              what another unit of the party wears is not free, it has to be named, as rhand=Last Server.
+              Without places: show all. The search for the best takes no materia and no vision card (last)
+ party N [PLACE=UNIT ..] [esper PLACE=ESPER ..]   put units and espers on the places of party N, or arena: 1=Rain '3=Edgar lv 40'; without
+              a level who has that name there stays, else the highest one of the list comes, which has only units that are not in
+              this party. The esper of a place stays. A unit that is new in a party has other gear there, or none: then gear.
+              Without places: show it (a line of its own, first and last: names can hold the word party)
  mon          the account and what is due, the greatest waste first, at most 12 lines (last): rank, energy,
               money, orbs with the time they are full, mail, daily tasks, dates, and in FFBE ReVision unused stock for
               the units and espers whose page was open before. Only looks: reads Home when

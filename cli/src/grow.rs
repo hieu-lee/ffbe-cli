@@ -10,7 +10,7 @@ struct Known { esper: bool, name: String, level: u32, most: u32 }
 const KNOWN: &str = "grown";
 
 /// "Lvl 60 /60" or "lv 60 /60 hp 1703 ..".
-fn level(label: &str) -> Option<(u32, u32)> {
+pub fn level(label: &str) -> Option<(u32, u32)> {
     let (level, most) = label.strip_prefix("Lvl ").or(label.strip_prefix("lv "))?.split_once('/')?;
     Some((level.trim().parse().ok()?, most.split(' ').next()?.parse().ok()?))
 }
@@ -87,7 +87,7 @@ fn behind(screen: &str, label: &str) -> Option<String> {
 }
 
 /// The name and the level that "Edgar lv party 40" asks for.
-fn wanted(words: &[&str]) -> Result<(String, Option<u32>), String> {
+pub fn wanted(words: &[&str]) -> Result<(String, Option<u32>), String> {
     let words: Vec<&str> = words.iter().flat_map(|w| w.split_whitespace()).collect(); // it may be quoted
     let is = |w: &&str, what: &str| w.eq_ignore_ascii_case(what);
     let end = words.iter().position(|w| is(w, "lv") || is(w, "party")).unwrap_or(words.len());
@@ -101,7 +101,7 @@ fn wanted(words: &[&str]) -> Result<(String, Option<u32>), String> {
 }
 
 /// The level of a unit of this name in a row of the list: "Edgar lv party 40", "Cyan party lv 1". One at the edge lacks it.
-fn row(label: &str, name: &str) -> Option<Option<u32>> {
+pub fn row(label: &str, name: &str) -> Option<Option<u32>> {
     let label = label.trim_start_matches('~');
     let (own, rest) = (label.get(..name.len())?, label.get(name.len()..)?);
     let words: Vec<&str> = rest.split_whitespace().collect();
@@ -161,7 +161,7 @@ impl Session {
     }
 
     /// A row of the open list, on the screen or anywhere else. A long list draws only the rows near the screen.
-    fn find_row(&mut self, find: impl Fn(&Items) -> Option<(f32, f32)>) -> Option<(f32, f32)> {
+    pub fn find_row(&mut self, find: impl Fn(&Items) -> Option<(f32, f32)>) -> Option<(f32, f32)> {
         for how in ["page 1", "page -1"] {
             for _ in 0..100 {
                 if let Some(at) = find(&parse_screen(&self.screen)).or_else(|| self.pan_to(&find)) {
@@ -175,9 +175,14 @@ impl Session {
         None
     }
 
-    /// The units in all rows of the open list, from its top.
-    fn all_units(&mut self) -> Vec<String> {
-        let here = |s: &Session| s.all_rows().into_iter().map(|i| i.3).filter(|l| l.contains(" lv ") && l.ends_with(|c: char| c.is_ascii_digit())).collect::<Vec<_>>();
+    /// The units in all rows of the open list.
+    pub fn all_units(&mut self) -> Vec<String> {
+        self.whole_list(|l| l.contains(" lv ") && l.ends_with(|c: char| c.is_ascii_digit()))
+    }
+
+    /// The labels like this in all rows of the open list, from its top.
+    pub fn whole_list(&mut self, like: impl Fn(&str) -> bool) -> Vec<String> {
+        let here = |s: &Session| s.all_rows().into_iter().map(|i| i.3).filter(|l| like(l)).collect::<Vec<_>>();
         if !self.lists() {
             return here(self);
         }

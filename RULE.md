@@ -348,8 +348,9 @@ Cheapest first:
 
 1. **Gear**: on `Unit`, `t UNIT t equip t equipment t strongest` opens "Optimize"; select the slots
    and the stat (each shows `+selected`), then `t decide`. Or look for the best single piece:
-   `st UNIT +atk`. **Each party keeps its own gear**, and it is saved when you go Home. A question
-   about the Brave Shift form means that the other form is still bare: equip it too.
+   `st UNIT +atk`. `ffbe gear 2 1=atk 3=mag` does it for several units of a party in one go.
+   **Each party keeps its own gear**, so a unit that is new in a party has other gear there, or none. Changes are
+   saved when you go Home. A question about the Brave Shift form means that the other form is still bare: equip it too.
 2. **Esper** in the slot below each unit (`no esper` on the Unit page), and a **vision card**
    (`visioncard` tab of the unit).
 3. **Leader**: its leader skill counts for all units that match. `st` marks the leader; the unit
