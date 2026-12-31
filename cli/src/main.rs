@@ -202,7 +202,7 @@ fn exvius() -> String {
 /// The Windows port when it is there, else the emulator.
 fn host() -> Box<dyn Host> {
     let dir = PathBuf::from(var("FFBE_PC", &exvius()));
-    if pc::game(&dir).is_some() { Box::new(pc::Pc::new(&dir)) } else { Box::new(phone::Phone::new()) }
+    pc::Pc::find(&dir).map_or_else(|| Box::new(phone::Phone::new()) as Box<dyn Host>, |pc| Box::new(pc))
 }
 
 /// Screen items: (id, x, y, label).
@@ -1001,18 +1001,30 @@ fn connected(dev: &dyn Host, needs: Use, hold: &dyn Fn()) -> Option<String> {
     if needs == Use::Data { None } else { dev.ensure_agent(hold) }
 }
 
+const OFFLINE: &str = "from Exvius Offline, FFBE ReVision may differ:\n";
+
 /// Answer a lookup. FFBE ReVision keeps what monsters have and do on its server: the tables of Exvius Offline
 /// tell it, where they have the same monster.
 fn look_up(dev: &dyn Host, cmd: &str, q: &str) -> String {
     let request = format!("{cmd} {q}");
+    let other = dev.other().filter(|_| cmd == "i");
+    if let Some(other) = other.as_ref().filter(|_| ["foe ", "foes "].iter().any(|w| q.starts_with(w))) {
+        let r = other.lookup(&request);
+        // Poison comes first of what works.
+        return if r.lines().all(|l| l.starts_with('!')) { r } else { format!("{OFFLINE}{}", r.replace("works: poison", "works: poison (a tenth of its HP each turn)")) };
+    }
     let own = dev.lookup(&request);
-    let Some(other) = dev.other().filter(|_| cmd == "i") else { return own };
+    let Some(other) = other else { return own };
     // Its id and name, when the answer is one: "109001000 monster Hornet".
     fn monster(r: &str) -> Option<(&str, &str)> {
         r.lines().next()?.split_once(" monster ").filter(|r| !r.0.contains(' '))
     }
     // With a filter that only the server knows, the name alone tells which monster it is.
-    let plain = q.rsplit_once(" /").filter(|q| about_monsters(q.1)).map(|q| dev.lookup(&format!("i {}", q.0)));
+    let mut name = q;
+    while let Some((rest, _)) = name.rsplit_once(" /").filter(|q| about_monsters(q.1)) {
+        name = rest;
+    }
+    let plain = (name != q).then(|| dev.lookup(&format!("i {name}")));
     let Some(wanted) = monster(plain.as_ref().unwrap_or(&own)) else { return own };
     let r = other.lookup(&request);
     // For a name that it does not have it tells of one that is only like it.
@@ -1021,7 +1033,7 @@ fn look_up(dev: &dyn Host, cmd: &str, q: &str) -> String {
         let stats = |l: &&str| l.strip_prefix('L').is_some_and(|l| l.starts_with(|c: char| c.is_ascii_digit()));
         let works = r.lines().any(|l| stats(&l)) && !r.lines().filter(stats).any(|l| l.contains("poison+100%"));
         let poison = if works { "poison works: it takes a tenth of its HP each turn in FFBE ReVision\n" } else { "" };
-        format!("from Exvius Offline, FFBE ReVision may differ:\n{r}{poison}")
+        format!("{OFFLINE}{r}{poison}")
     } else {
         own
     }
@@ -1604,6 +1616,11 @@ mod tests {
         let (hornet, full) = ("7 monster Hornet\n", "7 monster Hornet\nhp120\n");
         let told = "from Exvius Offline, FFBE ReVision may differ:\n7 monster Hornet\nhp120\n";
         assert_eq!(["monster hornet", "7", "7 monster", "hornet /ai", "hornet /drop"].map(|q| both(q, hornet, full)), [told; 5]);
+        assert_eq!(["hornet /hp120 /ai", "hornet /ai /hp120"].map(|q| both(q, hornet, full)), [told; 2]);
+        // A version by its id is only in the tables of Exvius Offline.
+        assert_eq!(both("foe 7", "!on its server\n", "7 Hornet: L9\nworks: poison blind\n"), format!("{OFFLINE}7 Hornet: L9\nworks: poison (a tenth of its HP each turn) blind\n"));
+        assert_eq!(both("foes 1", "!on its server\n", "!no stage '1'\n"), "!no stage '1'\n");
+        assert_eq!(both("foe 1,7", "!on its server\n", "!no monster '1'\n7 Hornet: L9\n"), format!("{OFFLINE}!no monster '1'\n7 Hornet: L9\n"));
         for other in ["!no match\n", "", "8 monster Horn\n"] {
             assert_eq!(["hornet", "hornet /ai"].map(|q| both(q, hornet, other)), [hornet, "!on its server\n"], "Exvius Offline does not have it");
         }

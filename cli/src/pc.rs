@@ -3,6 +3,7 @@
 
 use super::*;
 use std::fs::Permissions;
+use std::hash::{Hash, Hasher};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -15,14 +16,19 @@ const SCHTASKS: &str = "/mnt/c/Windows/System32/schtasks.exe";
 pub struct Pc { dir: PathBuf, program: &'static str }
 
 /// The program in this folder: that of Exvius Offline, or that of FFBE ReVision.
-pub fn game(dir: &Path) -> Option<&'static str> {
+fn game(dir: &Path) -> Option<&'static str> {
     ["Exvius.exe", "ReVision.exe"].into_iter().find(|p| dir.join(p).exists())
 }
 
 impl Pc {
-    pub fn new(dir: &Path) -> Pc {
+    fn new(dir: &Path, program: &'static str) -> Pc {
         // Without a slash at the end, which would hide the quote after it from Windows.
-        Pc { dir: dir.components().collect(), program: game(dir).unwrap_or("Exvius.exe") }
+        Pc { dir: dir.components().collect(), program }
+    }
+
+    /// The game in this folder.
+    pub fn find(dir: &Path) -> Option<Pc> {
+        game(dir).map(|program| Pc::new(dir, program))
     }
 
     fn program(&self) -> PathBuf {
@@ -156,6 +162,60 @@ fn requests(steps: Vec<Step>) -> Vec<(String, u64)> {
     all
 }
 
+impl Pc {
+    /// Where the game keeps its data.
+    fn data(&self) -> PathBuf {
+        let settings = std::fs::read_to_string(self.dir.join("settings.json")).unwrap_or_default();
+        ffbe_agent::top(&settings, "data").map_or_else(|| self.dir.join("data"), |d| wslpath("-u", &d).into())
+    }
+
+    /// What changes when the game gets other tables. FFBE ReVision: the times of those that only the agent can read, after which
+    /// it makes readable ones. Exvius Offline: what it has installed, and its pack.
+    fn version(&self, data: &Path) -> String {
+        let time = |f: &str| format!("{:?}", data.join("files").join(f).metadata().and_then(|m| Ok((m.modified()?, m.len()))).ok());
+        if self.program == "ReVision.exe" {
+            return ffbe_agent::ENCRYPTED.map(time).join("\n");
+        }
+        std::fs::read_to_string(data.join("installed.txt")).unwrap_or_default() + &["../installed.txt", "exvius/data/static/client/game-assets.apk"].map(time).concat()
+    }
+
+    /// `i` from the tables, unless the agent has to make them readable first.
+    fn info(&self, q: &str, data: &Path, version: &str) -> Option<String> {
+        let online = self.program == "ReVision.exe";
+        if online && std::fs::read_to_string(cached("readable")).ok().as_deref() != Some(version) {
+            return None;
+        }
+        let root = data.join("files/exvius");
+        let root = root.to_string_lossy();
+        ffbe_agent::keep_copies(&root, &self.copies(version));
+        Some(ffbe_agent::info_of(&root, online, q)).filter(|r| !r.starts_with("!no game tables"))
+    }
+
+    /// The folder for copies of the tables of this version; those of others are gone after that.
+    fn copies(&self, version: &str) -> PathBuf {
+        let mut hash = std::hash::DefaultHasher::new();
+        version.hash(&mut hash);
+        let of_game = cached("tables").join(self.dir.to_string_lossy().replace('/', "_"));
+        let folder = of_game.join(format!("{:016x}", hash.finish()));
+        if !folder.exists() {
+            let _ = std::fs::remove_dir_all(&of_game);
+        }
+        folder
+    }
+
+    fn ask_or_run(&self, request: &str) -> String {
+        if let Some(r) = self.agent(&format!("v;{request}")).strip_prefix(AGENT_VER) {
+            return r.into();
+        }
+        self.write_agent();
+        match run(Command::new(self.program()).arg("lookup").current_dir(&self.dir), request) {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+            Ok(o) => format!("!the lookup failed ({}): {}\n", o.status, String::from_utf8_lossy(&o.stderr).trim()),
+            Err(e) => format!("!the lookup failed: {}: {e}\n", self.program().display()),
+        }
+    }
+}
+
 impl Host for Pc {
     fn agent(&self, cmd: &str) -> String {
         let start = std::time::Instant::now();
@@ -180,21 +240,25 @@ impl Host for Pc {
         }
         reply
     }
-    /// By the agent when it runs, which has the tables open, else by a program of its own.
+    /// `i` here, from copies of the tables, as a program of Windows takes longer to start than to look. Else by the agent
+    /// when it runs, which has the tables open, or by a program of its own.
     fn lookup(&self, request: &str) -> String {
-        if let Some(r) = self.agent(&format!("v;{request}")).strip_prefix(AGENT_VER) {
-            return r.into();
-        }
-        self.write_agent();
-        match run(Command::new(self.program()).arg("lookup").current_dir(&self.dir), request) {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-            Ok(o) => format!("!the lookup failed ({}): {}\n", o.status, String::from_utf8_lossy(&o.stderr).trim()),
-            Err(e) => format!("!the lookup failed: {}: {e}\n", self.program().display()),
-        }
+        let Some(q) = request.strip_prefix("i ") else { return self.ask_or_run(request) };
+        let data = self.data();
+        let version = self.version(&data);
+        self.info(q, &data, &version).unwrap_or_else(|| {
+            let reply = self.ask_or_run(request);
+            // Before it answered it has made the tables readable that the game has loaded meanwhile.
+            if self.program == "ReVision.exe" && !reply.starts_with("!the lookup failed") {
+                let _ = std::fs::write(cached("readable"), version);
+            }
+            reply
+        })
     }
     fn other(&self) -> Option<Box<dyn Host>> {
         let dir = PathBuf::from(var("FFBE_OFFLINE", &exvius()));
-        (self.program == "ReVision.exe" && game(&dir) == Some("Exvius.exe")).then(|| Box::new(Pc::new(&dir)) as Box<dyn Host>)
+        let other = Some(self).filter(|pc| pc.program == "ReVision.exe").and_then(|_| Pc::find(&dir));
+        other.filter(|pc| pc.program == "Exvius.exe").map(|pc| Box::new(pc) as Box<dyn Host>)
     }
     fn connect(&self) {
         self.attach();
@@ -249,8 +313,53 @@ mod tests {
     }
 
     #[test]
+    fn the_tables_are_read_here_once_the_agent_has_made_them_readable() {
+        let dir = std::env::current_exe().unwrap().with_file_name("ffbe-test-tables");
+        let write = |f: &str, s: &str| {
+            std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(f), s).unwrap();
+        };
+        write("ReVision.exe", "");
+        write("data/files/mst/Ver1_a.dat", "");
+        write("data/files/exvius/data/static/text_decoded/F_TEXT_UNITS_NAME.ndjson", "{\"key\":\"MST_UNIT_NAME_1\",\"v\":[\"Rain\"]}\n");
+        let pc = Pc::find(&dir).unwrap();
+        let data = pc.data();
+        let version = pc.version(&data);
+        let _ = std::fs::remove_file(cached("readable"));
+        let info = |q: &str| pc.info(q, &data, &pc.version(&data));
+        assert_eq!(info("rain"), None);
+        std::fs::write(cached("readable"), &version).unwrap();
+        assert_eq!(info("rain").as_deref(), Some("1 unit Rain\n"));
+        assert!(pc.copies(&version).join("data/static/text_decoded/F_TEXT_UNITS_NAME.ndjson").exists());
+        assert_eq!(info("rain /new").map(|r| r.starts_with("!FFBE ReVision keeps")), Some(true));
+        // The game has loaded a new table: that changes the time of the folder.
+        let folder = std::fs::File::open(dir.join("data/files/mst")).unwrap();
+        folder.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(9)).unwrap();
+        assert_eq!(info("rain"), None);
+        assert!(!pc.copies(&pc.version(&data)).exists() && !pc.copies(&version).exists(), "the copies of the old ones are gone");
+        // The agent, which answers first, has made them readable by then.
+        let agent = format!("#!/bin/sh\n[ $1 = ask ] && printf '%s1 unit Agent\\n' {AGENT_VER}\n");
+        write(&format!("ffbe-cli/agent-{AGENT_VER}.exe"), &agent);
+        std::fs::set_permissions(pc.program(), Permissions::from_mode(0o755)).unwrap();
+        assert_eq!([0; 3].map(|_| pc.lookup("i rain")), ["1 unit Agent\n", "1 unit Rain\n", "1 unit Rain\n"]);
+        assert!(pc.copies(&pc.version(&data)).join("data/static/text_decoded/F_TEXT_UNITS_NAME.ndjson").exists(), "in the folder of this version");
+        // Exvius Offline has other tables after another installation, also of the same version.
+        let pc = Pc::new(&dir, "Exvius.exe");
+        let mut versions = vec![pc.version(&data)];
+        write("data/installed.txt", "57");
+        versions.push(pc.version(&data));
+        std::fs::File::options().write(true).open(dir.join("data/installed.txt")).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        versions.push(pc.version(&data));
+        write("data/files/exvius/data/static/client/game-assets.apk", "pack");
+        versions.push(pc.version(&data));
+        versions.dedup();
+        assert_eq!(versions.len(), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_folder_loses_its_last_slash() {
-        assert_eq!(Pc::new(Path::new("/mnt/c/Games/Exvius/")).dir.to_str(), Some("/mnt/c/Games/Exvius"));
+        assert_eq!(Pc::new(Path::new("/mnt/c/Games/Exvius/"), "Exvius.exe").dir.to_str(), Some("/mnt/c/Games/Exvius"));
     }
 
     #[test]
@@ -261,7 +370,7 @@ mod tests {
         for f in ["agent-old.exe", "agent1.new", "task.xml"] {
             std::fs::write(folder.join(f), "").unwrap();
         }
-        let pc = Pc::new(&dir);
+        let pc = Pc::new(&dir, "Exvius.exe");
         pc.install().unwrap();
         let mut left: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|f| f.path()).collect();
         left.sort();

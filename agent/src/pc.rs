@@ -199,7 +199,7 @@ pub fn refresh() {
         return;
     }
     let data = PathBuf::from(data_dir());
-    let now = crate::tables::FOLDERS.map(|f| data.join("files").join(f).metadata().and_then(|m| m.modified()).ok());
+    let now = crate::files::ENCRYPTED.map(|f| data.join("files").join(f).metadata().and_then(|m| m.modified()).ok());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if *seen != Some(now) {
         crate::tables::prepare(&data);

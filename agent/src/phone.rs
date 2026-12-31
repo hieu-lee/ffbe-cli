@@ -262,7 +262,7 @@ pub fn package_dir() -> String {
 
 /// The program that writes a file of a zip archive to its output.
 pub fn unzip(pack: &str, file: &str) -> Command {
-    let mut c = Command::new("/system/bin/unzip");
+    let mut c = Command::new(if cfg!(target_os = "android") { "/system/bin/unzip" } else { "unzip" });
     c.args(["-p", pack, file]);
     c
 }

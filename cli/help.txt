@@ -144,10 +144,17 @@ Look something up:
               the name of a stage shows its quest with only the stages of that name; /TEXT = only lines with
               that text, of a quest whole missions (/from, /chain, /drop; /new = quest objectives with this
               reward that you have not met yet, /new all; /ai = the rules a monster follows, /hp9000 = its
-              version with that HP; for FFBE ReVision a last line tells when poison works on it; /board = the
+              version with that HP, /hp9000 /ai = the rules of that one; for FFBE ReVision a last line tells when poison works on it; /board = the
               way to the killers on an esper's board, /board atk+ = to other nodes). KIND = unit gear materia
               card esper item key magic abi lb recipe quest shop banner event monster; takes the rest of the
               line, like own
+ i foe ID|NAME[,ID..]   a version of a monster in few lines, for a plan: stats, actions a turn, weaknesses, the
+              states that work on it, and its rules in order, each with what its skills do (the first 12, with /ai
+              at the end all). -> F1 = it sets a mark, F1 or !F1 before the : = only with or without it; F11 to F20
+              last until the turn ends. A name with several versions gives one line each, with their ids, the
+              strongest 20 (/ai = all)
+ i foes STAGE|DUNGEON[,..] [min=HP]   the bosses in each stage, by id (13208) or name: ids, HP, DEF, SPR,
+              weaknesses, one line for each fight; boss = 30,000 HP or more, unless min= says else
  own [KIND] [NAME]   what the save owns, with counts (worn = in the active party; each party has its own gear)
  own trust TEXT   the trust rewards (TMR, STMR) of your units with TEXT in what they do (evade, provoke, stop,
               death, chain cap, a name), your progress, and your trust moogles

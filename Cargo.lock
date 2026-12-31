@@ -69,6 +69,9 @@ dependencies = [
 [[package]]
 name = "ffbe"
 version = "0.1.0"
+dependencies = [
+ "agent",
+]
 
 [[package]]
 name = "generic-array"

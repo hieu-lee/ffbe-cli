@@ -3,7 +3,7 @@
 
 use crate::data::{clean, each_line, elements, field, find, holds, shorten, Db, BAD, ELEM};
 use crate::fx::{effects, percents};
-use crate::summon::rules;
+use crate::files::rules;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -12,13 +12,27 @@ const DROPS: [&str; 3] = ["9BetM2Ds", "MZn8LC6H", "Vf5DGw07"];
 const STEALS: [&str; 2] = ["3frn4ILX", "IRf10dwx"];
 
 /// Call `f` with a getter for the fields of each row of a table that `keep`s its raw line.
-fn rows(db: &Db, table: &str, keep: impl Fn(&[u8]) -> bool, mut f: impl FnMut(&dyn Fn(&str) -> String)) {
+pub fn rows(db: &Db, table: &str, keep: impl Fn(&[u8]) -> bool, f: impl FnMut(&dyn Fn(&str) -> String)) {
+    rows_by(db, table, |_, l| keep(l), f);
+}
+
+/// `rows` whose field `key` has a value to `keep`, found without a look at the other fields.
+pub fn rows_with(db: &Db, table: &str, key: &str, keep: impl Fn(&str) -> bool, f: impl FnMut(&dyn Fn(&str) -> String)) {
+    let column = OnceCell::new();
+    rows_by(db, table, |names, l| {
+        let value = column.get_or_init(|| names.iter().position(|n| n == key)).and_then(|i| l.split(|&c| c == b'\t').nth(i));
+        value.and_then(|v| std::str::from_utf8(v).ok()).is_some_and(|v| keep(v.trim_end_matches('\r')))
+    }, f);
+}
+
+/// `keep`: by the names of the fields and the raw line.
+fn rows_by(db: &Db, table: &str, keep: impl Fn(&[String], &[u8]) -> bool, mut f: impl FnMut(&dyn Fn(&str) -> String)) {
     let mut names: Vec<String> = Vec::new();
     each_line(rules(&db.root, &format!("content/battle/{table}.tsv")), |_, l| {
         if names.is_empty() {
             let head = String::from_utf8_lossy(l);
             names = elements(&head, "fields").iter().map(|n| n.trim_matches('"').to_string()).collect();
-        } else if keep(l) {
+        } else if keep(&names, l) {
             let l = String::from_utf8_lossy(l);
             // Some tables end their lines with "\r\n".
             let v: Vec<&str> = l.trim_end_matches('\r').split('\t').collect();
@@ -29,7 +43,7 @@ fn rows(db: &Db, table: &str, keep: impl Fn(&[u8]) -> bool, mut f: impl FnMut(&d
 }
 
 /// First column of a raw row.
-fn first(l: &[u8]) -> &str {
+pub fn first(l: &[u8]) -> &str {
     std::str::from_utf8(&l[..l.iter().position(|&c| c == b'\t').unwrap_or(l.len())]).unwrap_or("")
 }
 
@@ -95,11 +109,9 @@ pub fn stats(db: &Db, ids: &[String], all: bool) -> (Vec<String>, Vec<Mind>) {
     rows(db, "F_MONSTER_PARTS_MST", |l| ids.contains(first(l)), |get| add(get));
     // Rebuilt events bring their own monsters and versions of them.
     let mut met = missions(db, ids.iter().map(|i| i.to_string()).collect());
-    event_rows(rules(&db.root, "event_encounters.json"), "\"xqartN26\"", |row| {
-        if field(row, "xqartN26").is_some_and(|id| ids.contains(id.as_str())) {
-            add(&|k| field(row, k).unwrap_or_default());
-            met.extend(field(row, "qo3PECw6"));
-        }
+    event_rows(rules(&db.root, "event_encounters.json"), "xqartN26", |id| ids.contains(id), |row| {
+        add(&|k| field(row, k).unwrap_or_default());
+        met.extend(field(row, "qo3PECw6"));
     });
     versions.sort();
     let more = if all { 0 } else { versions.len().saturating_sub(12) };
@@ -113,17 +125,23 @@ pub fn stats(db: &Db, ids: &[String], all: bool) -> (Vec<String>, Vec<Mind>) {
     (v, minds)
 }
 
-/// What monsters with these minds do: each skill with its effects ("enemies" are the player's
-/// units); and what they do when their HP falls, or all rules of their AI if `all`.
-pub fn habits(db: &Db, minds: &[Mind], all: bool) -> (Vec<String>, Vec<String>) {
-    let ids: HashSet<&str> = minds.iter().map(|m| m.set.as_str()).collect();
+/// Sets of skills, all those skills by their id as (name, effects), and the ones that they cast besides. In the effects `#id#`
+/// stands for the name of another one.
+pub struct Known {
+    pub sets: Vec<Vec<String>>,
+    pub skills: HashMap<String, (String, String)>,
+    pub cast: Vec<String>,
+}
+
+pub fn known(db: &Db, of: &[&str]) -> Known {
+    let ids: HashSet<&str> = of.iter().copied().collect();
     let mut lists: HashMap<String, String> = HashMap::new();
     rows(db, "F_MONSTER_SKILL_SET_MST", |l| ids.contains(first(l)), |get| {
         lists.insert(get("A5x02C6a"), get("7qxLC5hP"));
     });
     // The sets of some event monsters are only in the game's own table.
     let list = |set: &str| lists.get(set).cloned().or_else(|| field(&db.mst("MONSTER_SKILL_SET", "A5x02C6a").get(set), "7qxLC5hP")).unwrap_or_default();
-    let sets: Vec<Vec<String>> = minds.iter().map(|m| list(&m.set).split(',').map(String::from).collect()).collect();
+    let sets: Vec<Vec<String>> = of.iter().map(|set| list(set).split(',').map(String::from).collect()).collect();
     let mut skills: HashMap<String, (String, String)> = HashMap::new();
     // The server's translations of skills without an English text.
     let translations: OnceCell<String> = OnceCell::new();
@@ -152,10 +170,8 @@ pub fn habits(db: &Db, minds: &[Mind], all: bool) -> (Vec<String>, Vec<String>) 
         });
         // Rebuilt events bring their own skills, the same one in several of them.
         if !missing.is_empty() {
-            event_rows(rules(&db.root, "event_encounters.json"), "\"6E5u1xrs\"", |row| {
-                if let Some(id) = field(row, "6E5u1xrs").filter(|id| missing.remove(id)) {
-                    learn(&id, &|k| field(row, k).unwrap_or_default());
-                }
+            event_rows(rules(&db.root, "event_encounters.json"), "6E5u1xrs", |id| missing.remove(id), |row| {
+                learn(&field(row, "6E5u1xrs").unwrap_or_default(), &|k| field(row, k).unwrap_or_default());
             });
         }
         want = more.iter().filter(|i| !skills.contains_key(*i)).cloned().collect();
@@ -175,6 +191,13 @@ pub fn habits(db: &Db, minds: &[Mind], all: bool) -> (Vec<String>, Vec<String>) 
             *name += &format!(" ({})", at + 1);
         }
     }
+    Known { sets, skills, cast }
+}
+
+/// What monsters with these minds do: each skill with its effects ("enemies" are the player's
+/// units); and what they do when their HP falls, or all rules of their AI if `all`.
+pub fn habits(db: &Db, minds: &[Mind], all: bool) -> (Vec<String>, Vec<String>) {
+    let Known { sets, skills, cast } = known(db, &minds.iter().map(|m| m.set.as_str()).collect::<Vec<_>>());
     let mut does: Vec<String> = Vec::new();
     for (name, effects) in sets.iter().flatten().chain(&cast).filter_map(|id| skills.get(id)) {
         let mut line = if effects.is_empty() { name.clone() } else { format!("{name}: {effects}") };
@@ -283,9 +306,12 @@ fn term(name: &str, value: &str) -> Option<String> {
     })
 }
 
+/// What a rule does that names no skill.
+pub const ANY: &str = "random skill";
+
 /// A rule of an AI: when it holds, what the monster does then, and the flags and counters it changes.
 /// `None` if it needs a skill that the monster does not have: such a rule never holds.
-fn rule<'a>(row: &str, skill: impl Fn(usize) -> Option<&'a str>) -> Option<(Vec<String>, String, String)> {
+pub fn rule<'a>(row: &str, skill: impl Fn(usize) -> Option<&'a str>) -> Option<(Vec<String>, String, String)> {
     let f = |k| field(row, k).unwrap_or_default();
     let terms = f("B2FW5Qjq");
     let (others, own) = terms.split_once('#').unwrap_or(("", &terms));
@@ -312,7 +338,7 @@ fn rule<'a>(row: &str, skill: impl Fn(usize) -> Option<&'a str>) -> Option<(Vec<
             _ => when.extend(term(name, value)),
         }
     }
-    let name = if nth == 0 { "random skill" } else { skill(nth - 1)? };
+    let name = if nth == 0 { ANY } else { skill(nth - 1)? };
     let action = f("z5hB3P01");
     let (does, changes) = action.split_once('@').unwrap_or((&action, ""));
     let mut does: String = match does {
@@ -347,9 +373,17 @@ fn rule<'a>(row: &str, skill: impl Fn(usize) -> Option<&'a str>) -> Option<(Vec<
     Some((when, does, if sets.is_empty() { sets } else { format!(" ->{sets}") }))
 }
 
-/// Call `f` with each flat object that holds `what` in the event battles (one line of 26 MB,
-/// so read in pieces).
-fn event_rows(mut source: impl Read, what: &str, mut f: impl FnMut(&str)) {
+/// Call `f` with each flat object of the event battles (one line of 26 MB, so read in pieces) whose field `key` has a value
+/// to `keep`.
+pub fn event_rows(source: impl Read, key: &str, mut keep: impl FnMut(&str) -> bool, mut f: impl FnMut(&str)) {
+    event_rows_with(source, &format!("\"{key}\""), |rest| {
+        let mut parts = rest.splitn(3, |c| *c == b'"');
+        keep(parts.nth(1).and_then(|v| std::str::from_utf8(v).ok()).unwrap_or(""))
+    }, |row| f(row));
+}
+
+/// `event_rows` that hold a text, by what stands behind it.
+fn event_rows_with(mut source: impl Read, what: &str, mut keep: impl FnMut(&[u8]) -> bool, mut f: impl FnMut(&str)) {
     let (mut b, mut piece) = (Vec::new(), vec![0; 1 << 16]);
     while let Ok(n @ 1..) = source.read(&mut piece) {
         b.extend_from_slice(&piece[..n]);
@@ -357,9 +391,11 @@ fn event_rows(mut source: impl Read, what: &str, mut f: impl FnMut(&str)) {
         let Some(end) = b.iter().rposition(|&c| c == b'}') else { continue };
         let mut at = 0;
         while let Some(i) = find(&b[at..end], what.as_bytes()).map(|i| at + i) {
-            let start = b[..i].iter().rposition(|&c| c == b'{').unwrap_or(0);
-            at = i + b[i..].iter().position(|&c| c == b'}').unwrap_or(0);
-            f(&String::from_utf8_lossy(&b[start..=at]));
+            at = i + find(&b[i..], b"}").unwrap_or(0);
+            if keep(&b[i + what.len()..at]) {
+                let start = b[..i].iter().rposition(|&c| c == b'{').unwrap_or(0);
+                f(&String::from_utf8_lossy(&b[start..=at]));
+            }
         }
         b.drain(..=end);
     }
@@ -368,14 +404,14 @@ fn event_rows(mut source: impl Read, what: &str, mut f: impl FnMut(&str)) {
 /// (id, name) of the monsters in the event battles; the name tables lack some of them.
 pub fn event_names(db: &Db) -> Vec<(String, String)> {
     let mut v = Vec::new();
-    event_rows(rules(&db.root, "event_encounters.json"), "\"fh31sk7B\"", |row| v.extend(field(row, "xqartN26").zip(field(row, "G4L0YIB2"))));
+    event_rows(rules(&db.root, "event_encounters.json"), "fh31sk7B", |_| true, |row| v.extend(field(row, "xqartN26").zip(field(row, "G4L0YIB2"))));
     v
 }
 
 /// Missions in the event battles whose rows drop goods.
 fn event_drops(source: impl Read, goods: &str) -> HashSet<String> {
     let mut missions = HashSet::new();
-    event_rows(source, goods, |row| {
+    event_rows_with(source, goods, |_| true, |row| {
         if DROPS.iter().any(|k| field(row, k).is_some_and(|f| holds(&f, goods))) {
             missions.extend(field(row, "qo3PECw6"));
         }
@@ -384,7 +420,7 @@ fn event_drops(source: impl Read, goods: &str) -> HashSet<String> {
 }
 
 /// (battle group, mission) for the fights that the map or a scene of a mission starts.
-fn bindings(mut source: impl Read) -> Vec<(String, String)> {
+pub fn bindings(mut source: impl Read) -> Vec<(String, String)> {
     let mut json = String::new();
     let _ = source.read_to_string(&mut json);
     // {"missions": {mission: [group, ..]}, "scenario_links": {mission: [{"group": group}, ..]}, ..}
@@ -407,7 +443,7 @@ fn bindings(mut source: impl Read) -> Vec<(String, String)> {
 }
 
 /// "45,000".
-fn thousands(n: u64) -> String {
+pub fn thousands(n: u64) -> String {
     let digits = n.to_string();
     digits.char_indices().map(|(i, c)| if i > 0 && (digits.len() - i).is_multiple_of(3) { format!(",{c}") } else { c.into() }).collect()
 }
@@ -436,7 +472,7 @@ fn missions(db: &Db, monsters: HashSet<String>) -> HashSet<String> {
     let next = |table, ids: &HashSet<String>, from, to| {
         let mut next = Vec::new();
         if !ids.is_empty() {
-            rows(db, table, |_| true, |get| next.extend(ids.contains(&get(from)).then(|| (get(from), get(to)))));
+            rows_with(db, table, from, |id| ids.contains(id), |get| next.push((get(from), get(to))));
         }
         next
     };
@@ -459,7 +495,7 @@ fn story(mission: u64) -> bool {
     matches!(mission, 1_000_000..2_000_000 | 11_100_000..20_000_000 | 21_010_000..21_020_000)
 }
 
-fn title(db: &Db, mission: &str) -> String {
+pub fn title(db: &Db, mission: &str) -> String {
     db.text("MISSION", "MST_MISSION_NAME_", mission)
 }
 

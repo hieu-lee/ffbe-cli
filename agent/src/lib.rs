@@ -6,6 +6,8 @@
 mod chain;
 mod data;
 mod esper;
+mod files;
+mod foes;
 mod fx;
 mod map;
 mod monster;
@@ -35,6 +37,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+/// For the CLI, which answers lookups itself where it can reach the tables.
+pub use {data::{info_of, top}, files::{keep_copies, ENCRYPTED}};
 
 const VERSION: &str = match option_env!("FFBE_AGENT_VER") { Some(v) => v, None => "dev" };
 const DIRECTOR: u64 = 0x3efd320; // &Director::s_SharedDirector

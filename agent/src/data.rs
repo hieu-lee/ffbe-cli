@@ -4,7 +4,7 @@
 use crate::host::package_dir;
 use crate::fx::{names, percents, skill, strip, Blow};
 use crate::esper::{self, Gives};
-use crate::{monster, summon};
+use crate::{foes, monster, summon};
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -428,7 +428,7 @@ pub fn each_line(source: impl Read, mut f: impl FnMut(u64, &[u8]) -> bool) {
 
 impl Table {
     fn open(path: &str, key: &str, prefix: &str) -> Table {
-        Table { file: std::fs::File::open(path).ok(), key: format!("\"{key}\""), prefix: format!("\"{prefix}"), index: OnceCell::new() }
+        Table { file: crate::files::open(path).ok(), key: format!("\"{key}\""), prefix: format!("\"{prefix}"), index: OnceCell::new() }
     }
 
     /// The file from its start.
@@ -445,6 +445,23 @@ impl Table {
     pub fn each(&self, mut f: impl FnMut(&str)) {
         each_line(self.start(), |_, l| {
             f(std::str::from_utf8(l).unwrap_or(""));
+            true
+        });
+    }
+
+    /// Call `f` with each row that holds this word, given in lower case.
+    fn with(&self, word: &str, mut f: impl FnMut(&[u8])) {
+        each_block(self.start(), |_, b| {
+            if word.is_empty() {
+                lines(b).for_each(|(_, l)| f(l));
+                return true;
+            }
+            let (low, mut at) = (b.to_ascii_lowercase(), 0);
+            while let Some(i) = find(&low[at..], word.as_bytes()).map(|i| at + i) {
+                let start = b[..i].iter().rposition(|&c| c == b'\n').map_or(0, |n| n + 1);
+                at = i + find(&b[i..], b"\n").unwrap_or(b.len() - i);
+                f(&b[start..at]);
+            }
             true
         });
     }
@@ -1099,22 +1116,24 @@ impl Show<'_> {
         let same = dict.rows("v", name).into_iter().find(|l| field(l, "v").is_some_and(|v| clean(&v) == name));
         if let Some(id) = same.as_ref().and_then(|l| dict.id(l.as_bytes())).map(|i| i.to_string()) {
             let row = self.db.mst("MONSTER_DICTIONARY", "V9j8wJcC").get(&id);
-            let tribe = field(&row, "a9qg8vnP").unwrap_or_default();
-            let tribe = tribe.split(',').filter_map(|t| TRIBE.get(t.parse::<usize>().ok()?.wrapping_sub(1)).copied()).collect::<Vec<_>>().join("/");
+            let tribe = tribes(&field(&row, "a9qg8vnP").unwrap_or_default());
             let text = clean(&self.db.text("MONSTER_DIC_EXPLAIN_SHORT", "MST_MONSTERDICTIONARY_SHORTDESCRIPTION_", &id));
             self.lines.push(format!("{tribe}: {text}"));
         }
         let all = !self.filter.is_empty();
         let (mut lines, mut minds) = monster::stats(self.db, ids, all);
         // "/hp306000000": all about this version; "/ai": the rules. Not the lines with that text.
-        let hp = self.filter.strip_prefix("hp").filter(|n| n.parse::<u64>().is_ok()).map(String::from);
-        let rules = self.filter == "ai";
+        let version_only = self.filter.split(' ').all(of_version);
+        let hp = self.filter.split(' ').find_map(|f| f.strip_prefix("hp")).filter(|_| version_only).map(String::from);
+        let rules = version_only && self.filter.split(' ').any(|f| f == "ai");
         if let Some(hp) = &hp {
             let version = |l: &str| l.starts_with('L') && l.contains(" hp");
             lines.retain(|l| !version(l) || l.contains(&format!(" hp{hp} ")));
             minds.retain(|m| m.has(hp));
             if !lines.iter().any(|l| version(l)) {
-                lines = vec![format!("!no version with hp{hp}")];
+                self.filter.clear();
+                self.lines = vec![format!("!no version with hp{hp}")];
+                return;
             }
         }
         let whole = rules || hp.is_some();
@@ -1130,6 +1149,16 @@ impl Show<'_> {
         }
         self.lines.extend(ai);
     }
+}
+
+/// "beast/dragon" for "1,7".
+pub fn tribes(ids: &str) -> String {
+    ids.split(',').filter_map(|t| TRIBE.get(t.parse::<usize>().ok()?.wrapping_sub(1)).copied()).collect::<Vec<_>>().join("/")
+}
+
+/// "ai" or "hp220000": a filter for the versions of a monster.
+fn of_version(filter: &str) -> bool {
+    filter == "ai" || filter.strip_prefix("hp").is_some_and(|n| n.parse::<u64>().is_ok())
 }
 
 /// Purchase limit of an exchange offer.
@@ -1190,7 +1219,14 @@ fn near(name: &str, want: &str) -> Option<u8> {
 }
 
 /// All things whose id is `q`, or whose name matches it by `fit`.
-fn search(db: &Db, q: &str, only: Option<&'static Kind>, owned: &dyn Fn(&str) -> bool, fit: fn(&str, &str) -> Option<u8>) -> Vec<Match> {
+fn search(db: &Db, q: &str, only: Option<&'static Kind>, owned: &dyn Fn(&str) -> bool) -> Vec<Match> {
+    // Each word of `q` is in a name that fits, so most rows need no closer look than for the longest one.
+    let word = plain(q).split(|c: char| !c.is_ascii_alphanumeric()).max_by_key(|w| w.len()).filter(|w| !w.is_empty()).map(String::from);
+    search_by(db, q, only, owned, fit, word.as_deref())
+}
+
+/// `search` by another measure than `fit`. Only rows with `word`, in lower case, are looked at.
+fn search_by(db: &Db, q: &str, only: Option<&'static Kind>, owned: &dyn Fn(&str) -> bool, fit: fn(&str, &str) -> Option<u8>, word: Option<&str>) -> Vec<Match> {
     let want = plain(q);
     let by_id = !q.is_empty() && q.bytes().all(|c| c.is_ascii_digit());
     let mut v: Vec<Match> = Vec::new();
@@ -1238,12 +1274,12 @@ fn search(db: &Db, q: &str, only: Option<&'static Kind>, owned: &dyn Fn(&str) ->
             }
             continue;
         }
-        each_line(table.start(), |_, l| {
+        let look = |l: &[u8]| {
             // The first text after "v": is the English one; compare it before any decoding.
-            let Some(at) = find(l, b"\"v\":").map(|i| i + 4) else { return true };
-            let Some(start) = l[at..].iter().position(|&c| c == b'"').map(|i| at + i + 1) else { return true };
+            let Some(at) = find(l, b"\"v\":").map(|i| i + 4) else { return };
+            let Some(start) = l[at..].iter().position(|&c| c == b'"').map(|i| at + i + 1) else { return };
             let end = find(&l[start..], b"\"").map_or(l.len(), |e| start + e);
-            let Ok(raw) = std::str::from_utf8(&l[start..end]) else { return true };
+            let Ok(raw) = std::str::from_utf8(&l[start..end]) else { return };
             let level = if raw.is_ascii() && !raw.contains('\\') { fit(raw, &want) } else {
                 std::str::from_utf8(l).ok().and_then(|l| field(l, "v")).and_then(|n| fit(&plain(&n), &want))
             };
@@ -1251,8 +1287,8 @@ fn search(db: &Db, q: &str, only: Option<&'static Kind>, owned: &dyn Fn(&str) ->
                 let name = std::str::from_utf8(l).ok().and_then(|l| field(l, "v")).unwrap_or_default();
                 add(id.to_string(), level, &name);
             }
-            true
-        });
+        };
+        table.with(word.unwrap_or(""), look);
     }
     v.sort_by_key(|m| m.rank);
     v
@@ -1261,13 +1297,18 @@ fn search(db: &Db, q: &str, only: Option<&'static Kind>, owned: &dyn Fn(&str) ->
 /// `i [KIND] NAME|ID [/TEXT]`: details of the best match and a list of the others. `/TEXT`
 /// keeps only the lines with that text, of a quest whole missions.
 pub fn info(q: &str) -> String {
-    if crate::host::online() {
-        let named = |name: &str| search(&Db::kept(&package_dir()), name, None, &|_| false, fit).first().is_some_and(|m| m.rank.0 <= 1);
+    info_of(&package_dir(), crate::host::online(), q)
+}
+
+/// `info` from the tables below `root`. `online`: they are those of FFBE ReVision.
+pub fn info_of(root: &str, online: bool, q: &str) -> String {
+    if online {
+        let named = |name: &str| search(&Db::kept(root), name, None, &|_| false).first().is_some_and(|m| m.rank.0 <= 1);
         if let Some(why) = offline_only(q, named) {
             return format!("!{why}\n");
         }
     }
-    info_in(&package_dir(), q)
+    info_in(root, q)
 }
 
 /// The objectives in these lines of a screen, parted by '|', where each has its reward behind it; one
@@ -1304,6 +1345,7 @@ fn offline_only(q: &str, named: impl Fn(&str) -> bool) -> Option<&'static str> {
         "ai" | "banner" => Some(NO_RULES),
         f if f.starts_with("drop") => Some(NO_RULES),
         f if f.strip_prefix("hp").is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())) => Some(NO_RULES),
+        _ if ["foe", "foes"].contains(&&*first(name)) => Some(NO_RULES),
         // Not when it is a name: "Event Coin".
         _ => (kind(&first(name)).is_some_and(|k| ["banner", "event"].contains(&k.tag)) && !named(name)).then_some(NO_RULES),
     }
@@ -1325,10 +1367,19 @@ fn info_in(root: &str, q: &str) -> String {
     if let Some(id) = q.strip_prefix("fight ").filter(|id| id.bytes().all(|c| c.is_ascii_digit())) {
         return monster::fight(&db, id).map_or("!no match\n".into(), |f| f + "\n");
     }
+    if let Some(q) = q.strip_prefix("foe ") {
+        return foes::one(&db, q.trim());
+    }
+    if let Some(q) = q.strip_prefix("foes ") {
+        return foes::stages(&db, q.trim());
+    }
     // The filter starts at the last " /": a few names have one.
     let (name, filter) = q.rsplit_once(" /").map_or((q, ""), |(n, f)| (n.trim(), f.trim()));
-    let roster = owned_units(root);
-    let owned = |id: &str| roster.contains(id);
+    // "/hp220000 /ai" in any order: the rules of that version.
+    let (name, both) = name.rsplit_once(" /").filter(|n| of_version(n.1.trim()) && of_version(filter)).map_or((name, String::new()), |(n, f)| (n.trim(), format!("{} {filter}", f.trim())));
+    let filter = if both.is_empty() { filter } else { &both };
+    let roster = OnceCell::new();
+    let owned = |id: &str| roster.get_or_init(|| owned_units(root)).contains(id);
     let words: Vec<&str> = name.split_whitespace().collect();
     let tries = [
         words.split_first().and_then(|(k, rest)| Some((kind(k)?, rest.join(" ")))),
@@ -1336,21 +1387,21 @@ fn info_in(root: &str, q: &str) -> String {
         words.get(1).filter(|_| words[0].bytes().all(|c| c.is_ascii_digit())).and_then(|k| Some((kind(k)?, words[0].into()))),
     ];
     // A name that starts with the whole text wins over a kind word: "Magic Break".
-    let mut found = search(&db, name, None, &owned, fit);
+    let mut found = search(&db, name, None, &owned);
     if found.first().is_none_or(|m| m.rank.0 > 1) {
-        let mut kinds = tries.into_iter().flatten().filter(|t| !t.1.is_empty()).map(|(k, rest)| search(&db, &rest, Some(k), &owned, fit));
+        let mut kinds = tries.into_iter().flatten().filter(|t| !t.1.is_empty()).map(|(k, rest)| search(&db, &rest, Some(k), &owned));
         found = kinds.find(|v| !v.is_empty()).unwrap_or(found);
     }
     let mut filter = filter;
     if found.is_empty() && !filter.is_empty() {
-        found = search(&db, q, None, &owned, fit);
+        found = search(&db, q, None, &owned);
         if !found.is_empty() {
             filter = "";
         }
     }
     for tag in ["banner", "event"] {
         if found.is_empty() {
-            found = search(&db, name, kind(tag), &owned, fit);
+            found = search(&db, name, kind(tag), &owned);
         }
     }
     if let Some(k) = kind("monster").filter(|_| found.is_empty()) {
@@ -1378,7 +1429,7 @@ fn info_in(root: &str, q: &str) -> String {
                 quests.push(id);
             }
         }
-        found = quests.iter().flat_map(|id| search(&db, id, kind("quest"), &owned, fit)).collect();
+        found = quests.iter().flat_map(|id| search(&db, id, kind("quest"), &owned)).collect();
         // Only some words of it were asked for: its whole name is what the lines have in one piece.
         if let Some((3, id)) = best {
             level = plain(&clean(&db.text("MISSION", "MST_MISSION_NAME_", &id.to_string())));
@@ -1388,7 +1439,7 @@ fn info_in(root: &str, q: &str) -> String {
         }
     }
     if found.is_empty() {
-        found = search(&db, name, None, &owned, near);
+        found = search_by(&db, name, None, &owned, near, None);
     }
     let Some(best) = found.first() else { return "!no match\n".into() };
     let k = best.kind;
@@ -1506,7 +1557,7 @@ fn attack_in<T>(root: &str, q: &str, decode: impl Fn(&str) -> Option<T>) -> Opti
             Some(("lb", q)) => (&["lb"], q),
             _ => (&["abi", "lb", "magic", "unit"], q),
         };
-        tags.iter().flat_map(|tag| search(&db, q, kind(tag), &|id| roster.contains(id), fit)).collect()
+        tags.iter().flat_map(|tag| search(&db, q, kind(tag), &|id| roster.contains(id))).collect()
     };
     found.sort_by_key(|m| m.rank.0); // stable: the better match first, then the kinds in this order
     found.iter().find_map(|m| Some((format!("{} {} {}", m.id, m.kind.tag, m.name), decode(&db.mst(m.kind.mst.0, m.kind.mst.1).get(&m.id))?)))
@@ -1526,7 +1577,7 @@ pub fn board_in(root: &str, q: &str) -> String {
     let (rank, cp) = (number(), number());
     let taken: HashSet<String> = own.next().unwrap_or("").split(['(', ')']).filter(|t| !t.is_empty()).map(String::from).collect();
     let db = Db::kept(root);
-    let Some(best) = search(&db, name, kind("esper"), &|_| false, fit).into_iter().min_by_key(|m| m.rank) else { return format!("!no esper '{name}'\n") };
+    let Some(best) = search(&db, name, kind("esper"), &|_| false).into_iter().min_by_key(|m| m.rank) else { return format!("!no esper '{name}'\n") };
     esper::ways_from(&db, &best.id, &goal.to_lowercase(), Some(esper::Own { rank, cp, taken: &|at, _| taken.contains(at) })).into_iter().map(|l| l + "\n").collect()
 }
 
@@ -1548,7 +1599,7 @@ fn grow_in(root: &str, q: &str, have: &HashMap<i32, i32>) -> String {
     let levels: Vec<i64> = levels.split_whitespace().filter_map(|n| n.parse().ok()).collect();
     let [level, most, ref to @ ..] = levels[..] else { return "!grow LEVEL MOST [TO] / UNIT\n".into() };
     let db = Db::kept(root);
-    let forms = search(&db, name, kind("unit"), &|_| false, fit).into_iter().filter(|m| m.name.eq_ignore_ascii_case(name));
+    let forms = search(&db, name, kind("unit"), &|_| false).into_iter().filter(|m| m.name.eq_ignore_ascii_case(name));
     let rows = forms.map(|m| (db.mst("UNIT", "3HriTp6B").get(&m.id), m.id)).filter(|r| esper::number(&r.0, "aU3o2D4t") == most);
     let rows: Vec<(String, String)> = rows.collect();
     let Some((unit, id)) = rows.first() else { return format!("!no unit '{name}' with the highest level {most}\n") };
@@ -1605,7 +1656,7 @@ pub fn burst(name: &str, level: u32) -> Option<String> {
 }
 
 fn burst_in(db: &Db, roster: &HashSet<String>, name: &str, level: u32) -> Option<String> {
-    let units = search(db, name, kind("unit"), &|_| false, fit);
+    let units = search(db, name, kind("unit"), &|_| false);
     let best = units.iter().min_by_key(|m| m.rank)?;
     let form = |m: &Match| {
         let row = db.mst(m.kind.mst.0, m.kind.mst.1).get(&m.id);
@@ -1627,7 +1678,7 @@ fn in_row(db: &Db, row: &str, roster: &HashSet<String>) -> Option<Match> {
         _ if magic => ("magic", "MAGIC_EXPLAIN_SHORT", "MST_MAGIC_SHORTDESCRIPTION_"),
         _ => ("abi", "ABILITY_EXPLAIN_SHORT", "MST_ABILITY_SHORTDESCRIPTION_"),
     };
-    let mut found = search(db, &row, kind(tag), &|_| false, begins);
+    let mut found = search_by(db, &row, kind(tag), &|_| false, begins, None);
     // How much of the row its name and its description are.
     let told = |m: &Match| {
         let name = plain(&m.name).len();
@@ -1991,7 +2042,7 @@ pub mod tests {
     fn queries_that_need_the_save_or_the_rules_are_known() {
         let why = |q| offline_only(q, |q| q == "event coin").map(|w| w == NO_SAVE);
         assert_eq!(["trust moogle /New all", "esper ifrit /board atk+"].map(why), [Some(true); 2]);
-        assert_eq!(["golem /AI", "golem /hp3", "life orb /drop", "Rain /banner", "banner 9500129", "Event raid"].map(why), [Some(false); 6]);
+        assert_eq!(["golem /AI", "golem /hp3", "life orb /drop", "Rain /banner", "banner 9500129", "Event raid", "foe 82", "foes tower"].map(why), [Some(false); 8]);
         assert_eq!(["Rain /fire", "Rain /hp", "Rain /hp+20%", "Rain /news", "Event Coin", ""].map(why), [None; 6]);
     }
 

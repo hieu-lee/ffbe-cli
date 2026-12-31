@@ -1,33 +1,10 @@
 //! Summon banners and events: the offline server's own JSON files ("rules"), not master tables.
 
-use crate::host::unzip;
+use crate::files::rules;
 use crate::data::{elements, fit, members, part, top, Db};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Read;
-use std::process::Stdio;
-
-/// A rule file as a stream: a plain copy under `rules/` (host), else from the game's asset pack.
-pub fn rules(root: &str, file: &str) -> Box<dyn Read> {
-    if let Ok(f) = std::fs::File::open(format!("{root}/rules/{file}")) {
-        return Box::new(f);
-    }
-    struct Unzip(std::process::Child);
-    impl Read for Unzip {
-        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-            self.0.stdout.as_mut().map_or(Ok(0), |o| o.read(b))
-        }
-    }
-    impl Drop for Unzip {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let pack = format!("{root}/data/static/client/game-assets.apk");
-    let child = unzip(&pack, &format!("assets/rules/{file}")).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
-    child.map_or(Box::new(std::io::empty()) as Box<dyn Read>, |c| Box::new(Unzip(c)))
-}
 
 pub fn rule_text(db: &Db, file: &str) -> String {
     let mut s = String::new();

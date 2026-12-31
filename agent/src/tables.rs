@@ -8,9 +8,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-
-/// Where the game keeps them, below `files`.
-pub const FOLDERS: [&str; 2] = ["mst", "localized_texts/en"];
+use crate::files::ENCRYPTED;
 
 /// All tables share the vector of the newer form; the older one has none.
 const VECTOR: &[u8; 16] = b"dZMjkk8gFDzKHlsx";
@@ -117,7 +115,7 @@ fn newest(folder: &Path) -> HashMap<String, (u32, PathBuf)> {
 pub fn prepare(data: &Path) {
     let files = data.join("files");
     let to = files.join("exvius/data/static");
-    let sources: Vec<_> = FOLDERS.iter().flat_map(|f| newest(&files.join(f))).collect();
+    let sources: Vec<_> = ENCRYPTED.iter().flat_map(|f| newest(&files.join(f))).collect();
     let time = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     let Ok(library) = std::fs::read(data.join("libgame.so")) else { return };
     let known = known(&library);

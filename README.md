@@ -230,6 +230,21 @@ ellesperis`, `ffbe i life orb /drop`.
   story has none. `ffbe to QUEST` goes there.
 - `non-elemental+95%` in the resistances of a monster is for attacks without an element: they do 5%.
   An element that is not listed is at 0%.
+- `ffbe i foe 305013001` is for the plan of a boss: one version by its id, with what its skills do inside its rules:
+  ```
+  305013001 Veritas of the Waters: human L65 hp250,000 mp320 atk285 def25 mag220 spr25, 3 actions a turn
+  weak lightning-50%, resists water+100%
+  works: all breaks stop charm berserk; immune: all ailments
+  2 hp<50% once !F11: Elemental Power (self: all elements+50% res 5t) -> F11
+  6 hp<50%: Watera (enemies: mag x1.4 water) 40%, Waterga (enemies: mag x1.8 water) 35%
+  7 hp>50% 1x a turn: Mist (enemies: inflict blind+40%) 30%, Mind Blast (enemies: mag x1.3; inflict paralysis+30%) 30%
+  ```
+  For each action it takes the first rule that holds, and with `30%` only in so many of the cases. Rules with the same condition
+  share a line. `1x a turn` stands for a mark of its own, `each once` for rules that hold one time each; `F11` to `F20` are gone when the turn ends, `F1` to `F10` stay. `C1+1` counts, `C1>=2` asks
+  for the count, and `T1` is a clock that counts turns.
+- `ffbe i foes 13208` names the bosses of each stage of a dungeon with their ids, also of one stage (`1320805`) or by name
+  (`water shrine`), several with commas; `min=5000` asks for weaker ones too. A name takes
+  the stages and dungeons that fit it best. A stage without a known fight is named in the last line: that is no sign of peace.
 - An esper also says what its levels cost and give for each star rank, and which stones count 1.5
   times for it; a stone says its EXP or CP and for which espers it counts more.
 - `ffbe i esper odin /board` reads the save: the CP left, the nodes taken, and the cheapest way to
@@ -435,7 +450,7 @@ Broadsword: sword dmg 105-125%
 Requirements: Rust, the Android NDK (found through `ANDROID_NDK_HOME`, or the newest
 `ndk/*` under `ANDROID_HOME` or `~/Android/Sdk`), and
 `rustup target add x86_64-linux-android`. For the Windows version also mingw-w64
-(`apt install gcc-mingw-w64-x86-64`) and `rustup target add x86_64-pc-windows-gnu`; without the
+(`apt install gcc-mingw-w64-x86-64`) and `rustup target add x86_64-pc-windows-gnu`, and to run it `unzip` in WSL; without the
 compiler the release build stops (`FFBE_NO_PC=1` builds a CLI for the emulator only).
 
 ```
@@ -458,7 +473,7 @@ during development.
 | `FFBE_SERIAL` | `127.0.0.1:6610` |
 | `FFBE_PKG` | `com.exvius.offline.test` |
 | `FFBE_OFFLINE` | `/mnt/c/Users/$USER/Exvius`: the folder whose tables answer questions about monsters while FFBE ReVision is played |
-| `FFBE_CACHE` | `~/.cache/ffbe` (last screen, the agent `.so` to push), with `FFBE_PC` a folder in it for each game |
+| `FFBE_CACHE` | `~/.cache/ffbe` (last screen, the agent `.so` to push, `tables`: copies of the tables of the Windows games), with `FFBE_PC` a folder in it for each game |
 
 The Windows version has to be newer than 0.2.13-2, which takes no touches from other programs. The CLI
 runs in WSL and puts its agent into `ffbe-cli/` in the folder of the game. The window may be covered and
@@ -475,7 +490,7 @@ Everything that works on the screen works there, and `i` for what the tables of 
 materia, recipes, espers, quests with their objectives. The rest is on the server. So `own`, `st`, `opt`, `i banner`, `i event`
 and the filters `/new`, `/board` and `/banner`, and `/drop` of an item, say that they cannot know, and `to`
 finds no banners and no folders of the vortex.
-What it tells about monsters, also `/ai`, `/drop` and `/hpN`, comes from the tables of the Windows version of Exvius Offline
+What it tells about monsters, also `i foe`, `i foes`, `/ai`, `/drop` and `/hpN`, comes from the tables of the Windows version of Exvius Offline
 when it is there too and has the monster; it does not have to run. The first line says so: `from Exvius Offline, FFBE
 ReVision may differ:`. Otherwise a monster has only its kind and text, and these filters say that they cannot know.
 Both games, and copies of them in other folders, can run at the same time.
@@ -513,7 +528,10 @@ directory. This affects all apps. Resizing after launch can crop or freeze the g
   for banners, events, and drops, the server's rule files inside `game-assets.apk` (through
   `unzip`, on Windows `tar`). `agent/src/data.rs` describes each kind in one table (`KINDS`); `fx.rs` turns
   effect parameters into text with the game's own explain templates. FFBE ReVision loads encrypted
-  tables; `tables.rs` writes them in the plain form when the agent starts and when the game has loaded new ones. To try a query on host
+  tables; `tables.rs` writes them in the plain form when the agent starts and when the game has loaded new ones. For the Windows
+  games the CLI answers `i` itself with the same code, from copies on the disk of WSL (`files.rs`: `tables` in `FFBE_CACHE`, up to 350 MB,
+  made anew when the game has other tables), as starting a Windows program and looking at its drive take most of the time. The
+  first lookups after an update take some seconds. To try a query on host
   copies: `ROOT=<exvius dir> Q="i rain" cargo test real -- --ignored --nocapture` in `agent/`.
 - `tour` (`agent/src/tour.rs`) reads the scripts as the game's MapDrawManager does, from its memory; `visit`
   (`agent/src/talk.rs`) walks to one thing and reads the talk: it looks at the screen after each frame and taps a line, the skip
