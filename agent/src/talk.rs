@@ -291,7 +291,7 @@ pub fn visit(finger: &mut Option<host::Finger>, words: &str) -> String {
                 break 'way;
             }
             // Not to a scene that broke off the walk.
-            let there_now = || map::read(false).is_some_and(|m| near(m.player, tile));
+            let there_now = || map::read(false).is_some_and(|m| near(m.player, tile)) || map::read(true).is_some_and(|m| m.in_field(tile));
             let talked = talk && there_now();
             if talked {
                 let (mut lines, mut e) = read(finger, Answer::Yes, 1000);

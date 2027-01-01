@@ -653,7 +653,10 @@ struct Reach { stands: Vec<((usize, usize), u32)>, doors: Vec<(Leg, usize, u32)>
 
 impl<'a> Planner<'a> {
     fn new(places: &'a Places, stops: &'a [Stop]) -> Planner<'a> {
-        let stands = stops.iter().map(|s| stands(&places[0][&s.room].map, s.at)).collect();
+        let stands = stops.iter().map(|s| {
+            let map = &places[0][&s.room].map;
+            stands(map, map.edge(s.at).unwrap_or_else(|| map.beside(s.at)))
+        }).collect();
         Planner { places, stops, stands, seen: HashMap::new() }
     }
 
@@ -698,10 +701,9 @@ impl<'a> Planner<'a> {
     }
 }
 
-/// The tiles from which a thing can be taken. Those that are a longer walk apart, as on two sides of
+/// The tiles from which a thing can be taken, in groups: those that are a longer walk apart, as on two sides of
 /// a wall, are different places.
-fn stands(map: &Map, at: (i32, i32)) -> Vec<Vec<(i32, i32)>> {
-    let mut tiles = map.beside(at);
+fn stands(map: &Map, mut tiles: Vec<(i32, i32)>) -> Vec<Vec<(i32, i32)>> {
     let mut all = Vec::new();
     while !tiles.is_empty() {
         let first = tiles.remove(0);
@@ -1209,6 +1211,22 @@ mod tests {
         let away = Order { skip: ["0,0".to_string()].into(), ..Order::default() };
         let left = planned(&script, (1, (3, 0)), &world, &away, &Db::new(g.to_string()));
         assert_eq!(left, ["left c5 locked chest at 5,0: 2 keys, opened by tour keys", "left c3 chest at 0,0: left out, as you said"]);
+    }
+
+    #[test]
+    fn a_field_is_entered_and_left_at_its_edge() {
+        // A monster waits on 2 x 2 tiles in a corner, of which the far ones cannot be reached without it.
+        let map = Map::away(8, 2, vec![Ground::Flat; 16], &[], vec![vec![(0, 0), (1, 0), (0, 1), (1, 1)]]);
+        let places: Places = vec![[(1, Open { map, doors: vec![] })].into()];
+        let stop = |at| Stop { id: String::new(), what: String::new(), room: 1, at, yes: true, goal: false };
+        let way = plan(&places, &[stop((0, 0)), stop((7, 0))], (1, (3, 0))).0;
+        assert_eq!(way.iter().map(|p| (p.stop, p.frames)).collect::<Vec<_>>(), [(0, 2 * 8 + TAKE), (1, 8 * 8 + 2 * TAKE)], "two steps to 1,0, and six from there");
+        // Somebody who begins a fight when talked to stands on their tile.
+        let talks = [command(cmd::CHOICE, &[2]), numbers(cmd::FIGHT, &[9])].concat();
+        let script = place(&[(1, &["....."], vec![(1, (3, 0), true, 7, vec![], talks)])]);
+        let g = game("tour-stands");
+        let plan = planned(&script, (1, (0, 0)), &World::default(), &Order { boss: true, ..Order::default() }, &Db::new(g.to_string()));
+        assert_eq!(plan, ["stop b9 yes 2 3,0 | boss at 3,0"]);
     }
 
     #[test]

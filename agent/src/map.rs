@@ -304,6 +304,20 @@ impl Map {
         if next.is_empty() { around(2) } else { next }
     }
 
+    /// The edge of the field of which this tile is a part, as that of a monster that waits on several tiles: to step on one of them starts
+    /// it, so those in its middle are never reached. None for somebody who stands there: the tiles beside them count.
+    pub fn edge(&self, at: (i32, i32)) -> Option<Vec<(i32, i32)>> {
+        let field = self.doors.iter().find(|d| d.contains(&at)).filter(|_| !self.solid(at))?;
+        let outside = |t: &(i32, i32)| !self.solid(*t) && self.around(*t, 1).any(|next| !self.solid(next));
+        Some(field.iter().copied().filter(outside).collect()).filter(|edge: &Vec<_>| !edge.is_empty())
+    }
+
+    /// Whether the player stands on a tile that starts the same as this one, be it a fight: that of a wide field can be far from it.
+    pub fn in_field(mut self, at: (i32, i32)) -> bool {
+        self.calm();
+        self.same_door(self.player, at)
+    }
+
     /// The tiles within `near` steps where nothing starts.
     fn around(&self, at: (i32, i32), near: i32) -> impl Iterator<Item = (i32, i32)> + '_ {
         let all = (-near..=near).flat_map(move |x| (-near..=near).map(move |y| (x, y))).filter(move |(x, y)| x.abs() + y.abs() <= near);
@@ -736,5 +750,15 @@ mod tests {
         assert_eq!(m.ascii(1), "map 3x3 rows 0..1 cols 0..1 (@ you)\n@.\n.#\n");
         assert_eq!(m.ascii(2), "map 3x3 rows 0..2 cols 0..2 (@ you, n npc, x exit)\n@.n\n.#.\n..x\n");
         assert_eq!(m.summary(), "map 3x3 at 0,0: npc 2,0; exit 2,2");
+    }
+
+    #[test]
+    fn the_far_end_of_a_line_of_a_fight_is_arrived_too() {
+        let stands = |player| {
+            let mut m = Map::away(9, 1, vec![Ground::Flat; 9], &[], vec![]);
+            (m.player, m.bosses) = (player, vec![(4..8).map(|x| (x, 0)).collect()]);
+            m.in_field((4, 0))
+        };
+        assert_eq!([stands((7, 0)), stands((8, 0))], [true, false]);
     }
 }
