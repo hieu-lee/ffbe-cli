@@ -155,6 +155,12 @@ fn decor(n: &str) -> bool {
     STARTS.iter().any(|d| n.starts_with(d)) || ENDS.iter().any(|d| n.ends_with(d))
 }
 
+/// Pictures that are only scenery: map tiles, ambient effects, sparkling stars, the Home backdrop, and the clouds over the maps of
+/// the world and a land. Those drift by without end, so a page with them would never stand still.
+fn scenery(stem: &str) -> bool {
+    ["mapchip", "map_effect", "battle_bg", "loginbonus_st", "land_animation", "area_animation"].iter().any(|p| stem.starts_with(p))
+}
+
 type Frame = ([f32; 4], &'static str);
 /// texture path -> atlas frames (x, y, w, h in texture pixels; name), from the atlases' plists.
 fn frames() -> &'static HashMap<&'static str, Vec<Frame>> {
@@ -522,9 +528,7 @@ impl Ctx {
                     }
                     // Animation parts only name a button that has nothing else.
                     let k = if area(&r) > 0.05 * page(self.fw, self.fh) && !path.starts_with("spritestudio/") { Kind::Img } else { Kind::Anon };
-                    // Map tiles, ambient effects, sparkling stars and the Home backdrop are scenery.
-                    let scenery = ["mapchip", "map_effect", "battle_bg", "loginbonus_st"].iter().any(|p| stem.starts_with(p));
-                    (!scenery && !matches!(stem, "" | "fill" | "cc_2x2_white_image")).then(|| (k, format!("[{stem}]"), r))
+                    (!scenery(stem) && !matches!(stem, "" | "fill" | "cc_2x2_white_image")).then(|| (k, format!("[{stem}]"), r))
                 }
                 None => None,
             };
@@ -2935,6 +2939,7 @@ mod tests {
     fn decoration_is_not_reported() {
         assert!(["battle_unit_wait", "battle_unit_off", "unit_exp_gauge", "unit_status_up_mini", "battle_icon_buff_attack", "battle_icon_debuff_mind", "commonR_AreaTitle_dungeon-2", "Expedition_TitleSub_Plate"].iter().all(|f| decor(f)));
         assert!(["unit_wait_icon_on", "battle_com_auto_btn", "quest_missionstar_mini"].iter().all(|f| !decor(f)));
+        assert!(["land_animation", "area_animation", "mapchip12"].into_iter().all(scenery) && !["quest_animation", "world_map"].into_iter().any(scenery));
     }
 
     #[test]
