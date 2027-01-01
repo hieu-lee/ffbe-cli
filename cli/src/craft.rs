@@ -121,7 +121,10 @@ fn plan(order: &Order, recipes: &[Recipe], gil: u64) -> Result<Vec<(Recipe, u32)
         let lacks = stock.lacks(r, rounds.max(1));
         if lacks.is_empty() {
             stock.take(r, rounds);
-            plan.push((r.clone(), rounds));
+            match plan.iter_mut().find(|p| p.0 == *r) {
+                Some(twice) => twice.1 += rounds,
+                None => plan.push((r.clone(), rounds)),
+            }
         } else {
             missing.push(format!("{}{}: missing {}", r.name, if rounds > 1 { format!(" {rounds}") } else { String::new() }, lacks.join(", ")));
         }
@@ -307,6 +310,7 @@ mod tests {
     #[test]
     fn all_that_is_missing_is_named_before_anything_is_made() {
         assert_eq!(planned("Hyper Wrist 2 potion power wrist").unwrap(), ["Hyper Wrist 2", "Power Wrist 1", "Potion 1"], "those of one list together");
+        assert_eq!(planned("Potion 2 Hyper Wrist Potion 3").unwrap(), ["Potion 5", "Hyper Wrist 1"], "all of one thing at once");
         assert_eq!(planned("Hyper Wrist 2 Power Wrist 2 Steal").unwrap_err(), "nothing was made: Power Wrist 2: missing 1 Iron Ore (has 9 of 10); Steal: missing 1 Alcryst (has 0 of 1)");
         assert_eq!(planned("Potion max").unwrap(), ["Potion 9"]);
         assert_eq!(planned("Hyper Wrist max keep Iron Ore=10 Life Orb=3").unwrap(), ["Hyper Wrist 1"]);

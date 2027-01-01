@@ -412,6 +412,7 @@ due next (`NEXT:`), like orbs that will be full: then no more come. It does not 
 
 **`ffbe tour`** first: it takes all chests and harvest points and begins or ends the quests of the place, on the shortest way.
 `tour keys` also opens locked chests while the keys last. Read its `left:` lines: they say what a quest still wants.
+`ffbe quest route` tells where all begun quests go on, land by land: plan a round of them with it, not one quest after the other.
 It also talks to people who only open a way, but not when that starts a fight, costs a thing or belongs to a quest: a
 boss that waits for such a talk is yours. The talk of a quest that it begins or ends can lead to a fight, so come with a
 party that is ready.

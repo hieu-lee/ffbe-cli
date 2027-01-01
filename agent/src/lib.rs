@@ -8,6 +8,7 @@ mod chain;
 mod craft;
 mod data;
 mod duel;
+mod errands;
 mod esper;
 mod files;
 mod foes;

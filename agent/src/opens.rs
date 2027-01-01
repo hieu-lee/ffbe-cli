@@ -121,6 +121,11 @@ fn around(db: &Db, kind: &str, id: &str) -> Vec<String> {
     above.chain(field(&place, NEEDS)).collect()
 }
 
+/// Whether the way to a dungeon or town is open.
+pub fn is_open(db: &Db, on: &HashSet<i32>, kind: &str, id: &str) -> bool {
+    around(db, kind, id).iter().all(|needs| missing(on, needs).is_empty())
+}
+
 /// What the player can do now on the way to a switch. None when it waits for something that the tables do not tell.
 fn next<'a>(db: &Db, causes: &'a Causes, on: &HashSet<i32>, mut switch: i32) -> Option<&'a Cause> {
     let mut seen = HashSet::new();

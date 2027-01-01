@@ -4,7 +4,7 @@
 
 use crate::data::{clean, field, monster_name, Db};
 use crate::map::{self, covered, under, Ground, Map};
-use crate::{game_base, host, opens, p, rd, sstr};
+use crate::{bag, errands, game_base, host, opens, p, rd, sstr};
 use std::cell::{LazyCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -370,14 +370,15 @@ fn add(script: &[u8], rooms: &mut Rooms) -> Option<()> {
 
 /// What the player has and did, as far as the scripts ask for it.
 #[derive(Clone, Default)]
-struct World {
+pub(crate) struct World {
     /// The switches that are on.
-    on: HashSet<i32>,
+    pub on: HashSet<i32>,
     /// Harvest points that have something.
     harvest: HashSet<i32>,
     /// By step of a quest: its state (1 begun, 2 done), and the enemies felled for it: "1040120:3,..".
-    quests: HashMap<i32, (i32, String)>,
-    items: HashMap<i32, i32>,
+    pub quests: HashMap<i32, (i32, String)>,
+    /// Items, gear and materia, which have different numbers.
+    pub items: HashMap<i32, i32>,
 }
 
 impl Event {
@@ -402,40 +403,49 @@ struct Left { id: String, what: String, room: i32, at: (i32, i32), why: String }
 struct Order { keys: bool, goal: bool, boss: bool, story: bool, skip: HashSet<String> }
 
 /// What a quest wants. (F_QUEST_SUB_MST)
-struct Task { name: String, kind: String, wants: String }
+pub(crate) struct Task { pub name: String, kind: String, wants: String }
 
-fn task(db: &Db, step: i32) -> Task {
+/// What a quest takes: 20 items, 21 gear, 22 materia.
+pub(crate) struct Goods { pub kind: i32, pub id: i32, pub count: i32 }
+
+/// "20:290030200:5:100" -> its numbers.
+fn numbers(part: &str) -> Vec<i32> {
+    part.split(':').map(|v| v.trim().parse().unwrap_or(0)).collect()
+}
+
+pub(crate) fn task(db: &Db, step: i32) -> Task {
     let row = db.mst("QUEST_SUB", "7Svg2kdT").get(&step.to_string());
     let get = |key| field(&row, key).unwrap_or_default();
     Task { name: clean(&db.text("QUEST_SUB_NAME", "MST_QUESTSUB_NAME_", &step.to_string())), kind: get("siLGXq94"), wants: get("25oxcKwN") }
 }
 
 impl Task {
-    fn switches(&self) -> impl Iterator<Item = i32> + '_ {
+    pub fn switches(&self) -> impl Iterator<Item = i32> + '_ {
         self.wants.split(',').filter(|_| self.kind == "3").filter_map(|s| s.trim().parse().ok())
+    }
+
+    /// What it takes, empty when it asks for something else.
+    pub fn goods(&self) -> Vec<Goods> {
+        let one = |part: &str| if let [kind, id, count, ..] = numbers(part)[..] { Some(Goods { kind, id, count }) } else { None };
+        self.wants.split(',').filter(|_| self.kind == "1").filter_map(one).collect()
     }
 
     /// What keeps this quest from being finished now: None when nothing does. Rare things and gear are
     /// not given away. `sets`: the switches that the talk itself turns on. (UserQuestSubInfo::isComplete)
-    fn lacks(&self, db: &Db, world: &World, felled: &str, sets: &[i32]) -> Option<String> {
-        let parts = |s: &str| s.split(':').map(|v| v.trim().parse::<i32>().unwrap_or(0)).collect::<Vec<_>>();
-        let wants: Vec<Vec<i32>> = self.wants.split(',').map(parts).collect();
+    pub fn lacks(&self, db: &Db, world: &World, felled: &str, sets: &[i32]) -> Option<String> {
+        let wants: Vec<Vec<i32>> = self.wants.split(',').map(numbers).collect();
         let get = |v: &[i32], i: usize| v.get(i).copied().unwrap_or(0);
         let one = |(n, v): (usize, &Vec<i32>)| match self.kind.as_str() {
             "1" => {
                 let (kind, item, count) = (get(v, 0), get(v, 1), get(v, 2));
-                let name = db.goods_name(&kind.to_string(), &item.to_string());
                 let rarity: i32 = field(&db.mst("ITEM", "tL6G9egd").get(&item.to_string()), "52KBR9qV").and_then(|r| r.parse().ok()).unwrap_or(9);
                 let has = world.items.get(&item).copied().unwrap_or(0);
-                match kind {
-                    20 if has < count => Some(format!("wants {count} {name}, you have {has}")),
-                    20 if rarity < 4 && item / 1_000_000 != 290 => None,
-                    20 => Some(format!("wants {count} {name}, you have {has}: give it by hand")),
-                    _ => Some(format!("wants {count} {name}: give it by hand")),
-                }
+                let wants = format!("wants {count} {}, you have {has}", db.goods_name(&kind.to_string(), &item.to_string()));
+                let given = kind == 20 && rarity < 4 && item / 1_000_000 != 290;
+                if has < count { Some(wants) } else { (!given).then(|| format!("{wants}: give it by hand")) }
             }
             "2" => {
-                let done = felled.split(',').nth(n).map(parts).map_or(0, |v| get(&v, 1));
+                let done = felled.split(',').nth(n).map(numbers).map_or(0, |v| get(&v, 1));
                 (done < get(v, 1)).then(|| format!("{done} of {} {} felled", get(v, 1), monster_name(get(v, 0)).unwrap_or_else(|| "enemies".into())))
             }
             "3" => (!world.on.contains(&get(v, 0)) && !sets.contains(&get(v, 0))).then(|| "not found yet what it asks for".to_string()),
@@ -1032,14 +1042,19 @@ fn world(db: &Db) -> Option<World> {
     let harvest = array(p(base + HARVESTS + 0x28)).into_iter().map(|h| number(h, 0x24)).filter(|h| !taken.contains(h)).collect();
     let steps = dictionary(base + QUESTS).into_iter().flat_map(|(_, list)| array(list));
     let quests = steps.map(|q| (number(q, 0x28), (number(q, 0x2c), sstr(q + 0x30)))).filter(|q| q.1 .0 != 0).collect();
-    Some(World { on, harvest, quests, items: items(base) })
+    let mut items = items(base);
+    ["21", "22"].into_iter().for_each(|kind| items.extend(bag::of_kind(base, kind)));
+    Some(World { on, harvest, quests, items })
 }
 
 /// `quest [NAME|ID]`: the steps of the side quests whose name has these words, or all that are begun, and how far the player is.
-/// From the game's own notes, so a script can know whether a talk or a find has counted.
+/// From the game's own notes, so a script can know whether a talk or a find has counted. `quest route`: where they go on.
 pub fn quest(q: &str) -> String {
     let db = Db::new(host::package_dir());
-    let Some(world) = world(&db) else { return "!nothing like this is there: has the player signed in?\n".into() };
+    let Some(world) = world(&db) else { return bag::NOTHING.into() };
+    if q == "route" {
+        return errands::route(&db, &world, crate::location());
+    }
     let told = quest_steps(q, &world, &db);
     match told.is_empty() {
         true if q.is_empty() => "!no side quest is begun\n".into(),
@@ -1626,7 +1641,7 @@ mod tests {
         assert_eq!((0..9).filter(|n| bit(b"9a", *n)).collect::<Vec<_>>(), [0, 3, 4, 6]);
     }
 
-    /// Manual run on real files: `MAP=map.bin [ADDED="a.bin b.bin"] [AT="73 66 55"] [ON="20020001 .."] [WORDS="keys story"]
+    /// Manual run on real files: `MAP=map.bin [ADDED="a.bin b.bin"] [AT="73 66 55"] [ON="20020001 .."] [BEGUN="201500101 .."] [WORDS="keys story"]
     /// ROOT=<exvius dir> cargo test -p agent tour::tests::real -- --ignored --nocapture`. All harvest points are full.
     #[test]
     #[ignore]
@@ -1642,11 +1657,111 @@ mod tests {
         let at = numbers(&var("AT"));
         let at = if at.is_empty() { [8, 12, 16].map(|i| arg(&script, i).unwrap()).to_vec() } else { at };
         let scripts = rooms.values().flat_map(|r| &r.events).flat_map(|e| &e.pages).flat_map(|p| commands(&p.script));
-        let world = World { on: numbers(&var("ON")).into_iter().collect(), harvest: scripts.filter(|c| c.0 == cmd::HARVEST).filter_map(|c| arg(c.1, 0)).collect(), ..World::default() };
+        let world = World { on: numbers(&var("ON")).into_iter().collect(), harvest: scripts.filter(|c| c.0 == cmd::HARVEST).filter_map(|c| arg(c.1, 0)).collect(), quests: numbers(&var("BEGUN")).into_iter().map(|step| (step, (1, String::new()))).collect(), ..World::default() };
         let read = time.elapsed();
         let words = var("WORDS");
         let order = Order { keys: words.contains("keys"), goal: words.contains("goal"), boss: words.contains("boss"), story: words.contains("story"), ..Order::default() };
         let plan = text(&rooms, (at[0], (at[1], at[2])), &world, &order, &Db::new(var("ROOT")));
         println!("read in {read:?}, all in {:?}\n{plan}", time.elapsed());
+    }
+
+    /// Makes `spots.tsv` anew, from the unpacked scripts of the maps, `DIR/mp/111020100.bin` and `DIR/ev/111020111_event.bin`: `MAPS=DIR
+    /// ROOT=<exvius dir> cargo test -p agent tour::tests::spots -- --ignored --nocapture | grep -P '^[pe]\t' > agent/src/spots.tsv`.
+    #[test]
+    #[ignore]
+    fn spots() {
+        let var = |name: &str| std::env::var(name).unwrap();
+        let (maps, db) = (var("MAPS"), Db::new(var("ROOT")));
+        let number = |l: &str, key: &str| field(l, key).unwrap_or_default();
+        let (mut wanted, mut steps, mut files) = (HashSet::new(), HashSet::new(), HashMap::new());
+        // Where a step is to be reported, "2:1101:56:33:25": the town, the room, and a tile two below the one in the scripts.
+        let mut reports: Vec<(String, Stop)> = Vec::new();
+        db.mst("QUEST_SUB", "7Svg2kdT").each(|l| {
+            let step: i32 = number(l, "7Svg2kdT").parse().unwrap();
+            wanted.extend(task(&db, step).switches());
+            steps.insert(step);
+            if let ["2", town, room, x, y] = number(l, "71BDvsNw").split(':').collect::<Vec<_>>()[..] {
+                let [room, x, y] = [room, x, y].map(|n| n.parse::<i32>().unwrap());
+                reports.push((town.into(), Stop { id: format!("e\t{step}"), what: String::new(), room, at: (x, y - 2), yes: false, goal: false }));
+            }
+        });
+        db.mst("RESOURCE_MAP", "Nnb20keZ").each(|l| _ = files.insert(number(l, "Nnb20keZ"), number(l, "pJ56sAEo").replace(".cpk", "")));
+        // What the game adds to the map of a place: 1 a quest of a dungeon, of which only an exploration counts, 2 a town.
+        let mut added: HashMap<(&str, String), Vec<String>> = HashMap::new();
+        db.mst("MAP_EXT_RESOURCE", "6uIYE15X").each(|l| {
+            let id = number(l, "6uIYE15X");
+            let place = match number(l, "Lxj5u3WB").as_str() {
+                "1" => {
+                    let quest = db.mst("MISSION", "qo3PECw6").get(&id);
+                    if number(&quest, "0VkYZx1a") != "1" {
+                        return;
+                    }
+                    ("dungeon", number(&quest, "U9iHsau3"))
+                }
+                _ => ("town", id),
+            };
+            added.entry(place).or_default().extend(number(l, "Y4PER0gB").split(',').filter_map(|r| files.get(r)).cloned());
+        });
+        // The doors as they are after the whole story, and for those that it shuts, before it.
+        let mut story = opens::story(&db);
+        for (table, key) in [("MISSION", "qo3PECw6"), ("MAP_EVENT", "6uIYE15X")] {
+            db.mst(table, key).each(|l| story.extend(opens::sets(l)));
+        }
+        let worlds = [story, HashSet::new()].map(|on| World { on, ..World::default() });
+        let mut done = HashSet::new();
+        for (kind, table, key) in [("town", "TOWN", "Gh92V3Tx"), ("dungeon", "DUNGEON", "U9iHsau3")] {
+            let mut places = Vec::new();
+            db.mst(table, key).each(|l| places.push((number(l, key), number(l, "q4f9IdMs"))));
+            for (place, file) in places.iter().filter_map(|(id, of)| Some((id, of.split(',').filter_map(|r| files.get(r)).find(|f| std::path::Path::new(&format!("{maps}/mp/{f}.bin")).exists())?))) {
+                // The copies of a place in the vortex have the same map.
+                if !done.insert(file) {
+                    continue;
+                }
+                let script = std::fs::read(format!("{maps}/mp/{file}.bin")).unwrap();
+                let Some(mut rooms) = rooms(&script) else { continue };
+                // Where the player comes in stands in the head of each script.
+                let head = |script: &[u8]| Some((arg(script, 8)?, (arg(script, 12)?, arg(script, 16)?)));
+                let mut starts: Vec<Spot> = head(&script).into_iter().collect();
+                for name in added.get(&(kind, place.clone())).into_iter().flatten().collect::<BTreeSet<_>>() {
+                    if let Ok(script) = std::fs::read(format!("{maps}/ev/{name}_event.bin")) {
+                        add(&script, &mut rooms);
+                        starts.extend(head(&script));
+                    }
+                }
+                starts.retain(|s| rooms.contains_key(&s.0));
+                let mut stops: Vec<Stop> = Vec::new();
+                for (&room, e, page) in rooms.iter().flat_map(|(id, r)| r.events.iter().flat_map(move |e| e.pages.iter().map(move |p| (id, e, p)))) {
+                    let script = commands(&page.script);
+                    let ends = script.iter().filter(|c| c.0 == cmd::QUEST_END).filter_map(|c| arg(c.1, 4)).filter(|s| steps.contains(s)).map(|s| format!("e\t{s}"));
+                    let parts = turns(&script).into_iter().filter(|t| t.1 && wanted.contains(&t.0)).map(|t| format!("p\t{}", t.0));
+                    for id in ends.chain(parts) {
+                        if !stops.iter().any(|s| (&s.id, s.room, s.at) == (&id, room, e.at)) {
+                            stops.push(Stop { id, what: String::new(), room, at: e.at, yes: false, goal: false });
+                        }
+                    }
+                }
+                let of_town = reports.iter().filter(|r| kind == "town" && r.0 == *place && rooms.contains_key(&r.1.room)).map(|r| &r.1);
+                for report in of_town.cloned().collect::<Vec<_>>() {
+                    if !stops.iter().any(|s| (&s.id, s.room, s.at) == (&report.id, report.room, report.at)) {
+                        stops.push(report);
+                    }
+                }
+                let ways = worlds.each_ref().map(|world| {
+                    let open = open(&rooms, world, true);
+                    let mut best: HashMap<usize, (u32, Vec<Leg>)> = HashMap::new();
+                    for ((stop, ..), trip) in starts.iter().flat_map(|start| Planner::new(&open, &stops).trips(0, *start)) {
+                        // The doors themselves too, so that the same scripts always give the same table.
+                        if best.get(&stop).is_none_or(|b| (trip.0, trip.1.len(), &trip.1) < (b.0, b.1.len(), &b.1)) {
+                            best.insert(stop, trip);
+                        }
+                    }
+                    best
+                });
+                for (n, s) in stops.iter().enumerate() {
+                    let legs = ways.iter().find_map(|w| w.get(&n)).map_or("?".into(), |w| w.1.iter().map(|((x, y), ..)| format!("{x},{y}")).collect::<Vec<_>>().join(" "));
+                    println!("{}\t{kind}\t{place}\t{}x{}\t{},{}\t{legs}", s.id, rooms[&s.room].w, rooms[&s.room].h, s.at.0, s.at.1);
+                }
+            }
+        }
     }
 }

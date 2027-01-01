@@ -402,6 +402,21 @@ Forger of Bonds: 9125 of 10000 for friend points received, 875 to go: bronze = g
 all grades done: 5 of 34
 ```
 
+`ffbe quest route` tells where the begun side quests can go on, each land once, that of the player first, the explorations of a land before its
+towns. Each line has the tile, the size of its room, and the doors on the way from the entrance:
+
+```
+Lapis > Grandshelt (you are here)
+ to dungeon "Fulan Pass", its exploration
+  50,75 in 80x120: a part of "Return Flight"
+ to town "Port City Lydira"
+  10,15 in 32x32, doors 24,39: report "Patron of the Arts" (takes 8 White Magicite)
+elsewhere, or not now:
+  "Bombs Away": 3 of 5 enemies felled; then report it in Port City Lodin
+```
+
+The places come from the scripts of all maps (`agent/src/spots.tsv`); where enemies live is not known there.
+
 `ffbe ranking` tells the places in the arena of FFBE ReVision from a copy, so also in the middle of a fight:
 
 ```
@@ -509,7 +524,7 @@ Each slot assignment is exact for the current forms, support and other slots. Th
 
 Setup is a burst potential estimate. The planner compares a party imbue or none, individual imbues, elemental weapons, innate elements and one field per side. It optimizes groups of up to four single-target casts together, keeping effects from the same cast on the same recipient. With more than four casts the group order can affect the result. With Phantom Thief, Mastermind or Christmas Thief Xon it models sharing stat buffs and killers, including a one-turn buff copied before expiry. It does not spread amps. Check action order and availability in battle. The planner does not schedule cooldowns, gauges, survival, every skill unlock, or mutually exclusive casts. Modifiers use the fully raised kit, so verify conditional actions and gear-specific move changes. Units with no modeled damaging action show a basic attack estimate.
 
-The generated tables in `agent/src` require no runtime download. Regenerate with `tools/bursts.py` and the [Offline tools](https://github.com/hieu-lee/ffbe-offline-tools) as described in the script.
+The generated tables in `agent/src` require no runtime download. Regenerate `spots.tsv` with the test `tour::tests::spots`, and the others with `tools/bursts.py` and the [Offline tools](https://github.com/hieu-lee/ffbe-offline-tools) as described in the script.
 
 ### Check one unit
 

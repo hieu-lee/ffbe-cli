@@ -134,6 +134,8 @@ Make units and parties stronger:
  quest [NAME|ID]   each step of a side quest, from the memory of the game: not begun, begun and what it still
               asks for, ready to report, or done; and its goal in words: after a talk or a find it tells whether
               that has counted. Without a name: every step that is begun (last)
+ quest route  where the begun side quests can go on: what can be reported and where a part of them is, each land once,
+              yours first, with the tile, the size of its room, and the doors to it from the entrance (last)
  level NAME [N] [go]   the EXP that a unit needs to level N (its highest one if left out), and how much is
               there; go = spend it. After a name with its level, or that ends with a number, N has to stand:
               level Edgar lv 40 60 (last)
