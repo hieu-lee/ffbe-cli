@@ -525,6 +525,8 @@ fn stops(rooms: &Rooms, world: &World, order: &Order, db: &Db) -> (Vec<Stop>, Ve
             let first = switches.into_iter().find_map(|s| cause(s));
             let why = first.map_or("it cannot be begun yet".into(), |what| format!("it needs {what} first"));
             left.push(Left { id: format!("s{step}"), what: format!("quest \"{}\"", task(db, step).name), room, at, why });
+        } else if let Some((switch, _)) = turns(&now).into_iter().find(|t| t.1 && !world.on.contains(&t.0)).filter(|_| page.touched() && has(cmd::SAY).is_some() && brings(&page.script).is_none() && !order.goal) {
+            left.push(Left { id: format!("t{switch}"), what: "talk".into(), room, at, why: format!("it turns on {}: go there by hand", opens::side_quest(db, switch).unwrap_or("something".into())) });
         }
     }
     (stops, left)
@@ -914,6 +916,10 @@ fn text(rooms: &Rooms, start: Spot, world: &World, order: &Order, db: &Db) -> St
         openers.retain(|o| !order.skip.contains(&format!("{},{}", o.at.0, o.at.1)) && !stops.iter().chain(&scenes).any(|s| (s.room, s.at) == (o.room, o.at)));
         let (tried, new): (Vec<Stop>, Vec<Stop>) = openers.into_iter().partition(|o| order.skip.contains(&o.id));
         skipped.extend(tried);
+        // What a talk of the plan turns on is not left, also not where a copy of the room has the same person.
+        let pages = new.iter().flat_map(|o| rooms[&o.room].events.iter().filter(|e| e.at == o.at)).filter_map(|e| e.page(world));
+        let turned: HashSet<String> = pages.flat_map(|p| turns(&commands(&p.script))).map(|t| format!("t{}", t.0)).collect();
+        left.retain(|l| !turned.contains(&l.id));
         stops.extend(new);
     }
     let (mut way, mut reached) = plan(&open, &stops, start);
@@ -1229,6 +1235,22 @@ mod tests {
     }
 
     #[test]
+    fn a_talk_that_only_turns_a_switch_is_told() {
+        let talk = [command(cmd::SAY, &[0]), command(cmd::SWITCH, &[&77i32.to_be_bytes()[..], &[1]].concat())].concat();
+        let script = place(&[(1, &["....."], vec![(1, (3, 0), true, 7, vec![], talk)])]);
+        let g = game("tour-switch");
+        g.write("data/static/mst_decoded/F_QUEST_MST.ndjson", "{\"Z34jU7ue\":\"5\",\"dIPkNn61\":\"76,77\"}\n");
+        g.write("data/static/text_decoded/F_TEXT_QUEST.ndjson", "{\"key\":\"MST_QUEST_NAME_5\",\"v\":[\"Days of Ole\"]}\n");
+        let plan = |on: &[i32]| planned(&script, (1, (0, 0)), &World { on: on.iter().copied().collect(), ..World::default() }, &Order::default(), &Db::new(g.to_string()));
+        assert_eq!(plan(&[]), ["left t77 talk at 3,0: it turns on a step of the side quest Days of Ole: go there by hand"]);
+        assert!(plan(&[77]).is_empty());
+        // Who brings the player somewhere is a door of the plan.
+        let brings = [command(cmd::SAY, &[0]), command(cmd::SWITCH, &[&77i32.to_be_bytes()[..], &[1]].concat()), numbers(cmd::GOTO, &[1, 0, 0])].concat();
+        let script = place(&[(1, &["....."], vec![(1, (3, 0), true, 7, vec![], brings)])]);
+        assert!(planned(&script, (1, (0, 0)), &World::default(), &Order::default(), &Db::new(g.to_string())).is_empty());
+    }
+
+    #[test]
     fn a_field_is_entered_and_left_at_its_edge() {
         // A monster waits on 2 x 2 tiles in a corner, of which the far ones cannot be reached without it.
         let map = Map::away(8, 2, vec![Ground::Flat; 16], &[], vec![vec![(0, 0), (1, 0), (0, 1), (1, 1)]]);
@@ -1527,7 +1549,8 @@ mod tests {
         let g = game("tour-talk");
         let plan = |first: Vec<Thing>, order: &Order| {
             let script = place(&[(1, &["......"], first), (2, &["..."], vec![chest((2, 0), 9)])]);
-            planned(&script, (1, (0, 0)), &World::default(), order, &Db::new(g.to_string()))
+            // That of a talk which opens nothing has a test of its own.
+            planned(&script, (1, (0, 0)), &World::default(), order, &Db::new(g.to_string())).into_iter().filter(|l| !l.contains(" talk at ")).collect::<Vec<_>>()
         };
         let shut = "left c9 chest at 2,0 in 3x1: no way there now";
         assert_eq!(plan(vec![person(&[&say, &goto])], &Order::default()), ["stop c9 no 11 1,0?>2:0,0 2,0 | chest at 2,0 in 3x1"]);
@@ -1535,6 +1558,10 @@ mod tests {
         assert_eq!(plan(vec![person(&[&say, &numbers(cmd::IF_SWITCH, &[5, 0]), &goto])], &Order::default()), [shut]);
         // A door that shows when a switch is on.
         let gate = (15, (0, 0), false, 1, vec![(77, true)], goto.clone());
+        // A talk on the plan is not left too.
+        let whole = place(&[(1, &["......"], vec![person(&[&say, &turn(1)]), gate.clone()]), (2, &["..."], vec![chest((2, 0), 9)]), (3, &["....."], vec![person(&[&say, &turn(1)])])]);
+        let whole = planned(&whole, (1, (0, 0)), &World::default(), &Order::default(), &Db::new(g.to_string()));
+        assert!(whole.len() == 2 && !whole.iter().any(|l| l.contains(" talk at ")), "{whole:?}");
         let opener = "stop o1:1,0 yes 2 1,0 | talk that opens the way to a thing out of reach (chest) at 1,0";
         assert_eq!(plan(vec![person(&[&say, &turn(1)]), gate.clone()], &Order::default()), [opener, shut]);
         assert_eq!(plan(vec![person(&[&say, &turn(0)]), gate.clone()], &Order::default()), [shut], "it does not help");
@@ -1547,7 +1574,7 @@ mod tests {
         }
         let copy = place(&[(1, &["......"; 2], vec![person(&[&say, &turn(1)]), gate.clone(), chest((3, 0), 9)]), (2, &["..."], vec![chest((2, 0), 9)])]);
         let copy = planned(&copy, (1, (0, 0)), &World::default(), &Order::default(), &Db::new(g.to_string()));
-        assert_eq!(copy, ["stop c9 no 2 3,0 | chest at 3,0"], "the same chest is here too");
+        assert_eq!(copy, ["stop c9 no 2 3,0 | chest at 3,0", "left t77 talk at 1,0: it turns on something: go there by hand"], "the same chest is here too");
         let choice = |n: u8| command(cmd::CHOICE, &[&[n][..], &[0; 14]].concat());
         let other = numbers(cmd::GOTO, &[1, 5, 0]);
         assert_eq!(plan(vec![person(&[&choice(2), &turn(1)]), gate.clone()], &Order::default()), [opener, shut]);

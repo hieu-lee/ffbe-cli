@@ -475,6 +475,7 @@ open way leads to. Somebody who brings you to a room after a talk is a door too 
 and a talk that opens the way to something is on the plan, unless it starts a fight, costs a thing or belongs to a
 quest. A walk that something breaks off is repeated up to three times, and a thing that is still there comes again once
 at the end. `ffbe tour skip 40,23` leaves out what is on this tile, for example a chest that does not open from this side.
+A talk that only turns on a switch is left to you, with the side quest to which that belongs, if there is one: `left: talk at 8,12 in 16x30: it turns on a step of the side quest ..: go there by hand`.
 The time is an estimate. Each line of the walk says what the thing gave, or else its first words, `taken` or `nothing
 happened`; a line `also ..` belongs to the thing before, whose page opened late. A thing before which a fight comes gets
 its line after the fight.

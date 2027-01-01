@@ -96,6 +96,17 @@ fn causes(db: &Db) -> Causes {
     all
 }
 
+/// The side quest that has this switch among its own.
+pub fn side_quest(db: &Db, switch: i32) -> Option<String> {
+    let mut found = None;
+    db.mst("QUEST", "Z34jU7ue").each(|l| {
+        if found.is_none() && sets(l).contains(&switch) {
+            found = field(l, "Z34jU7ue").map(|id| format!("a step of the side quest {}", db.text("QUEST", "MST_QUEST_NAME_", &id)));
+        }
+    });
+    found
+}
+
 /// What turns a switch on.
 pub fn cause(db: &Db) -> impl Fn(i32) -> Option<String> + '_ {
     let causes = causes(db);
