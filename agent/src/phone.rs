@@ -229,6 +229,11 @@ pub fn library() -> Option<u64> {
     maps.lines().find(|l| l.contains("libgame.so")).and_then(|l| u64::from_str_radix(l.split('-').next()?, 16).ok())
 }
 
+/// Duels are only in FFBE ReVision.
+pub fn library_with(_: u64, _: &[u8]) -> Option<u64> {
+    None
+}
+
 /// The clock that the game notes its frames with, in nanoseconds.
 pub fn now() -> u64 {
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };

@@ -183,8 +183,14 @@ impl Session {
 
     /// `q`: with the menus that are known. After an error nobody has acted.
     pub(super) fn do_turn(&mut self, q: &mut Quest, words: &[&str]) -> Result<(), String> {
+        let begun = Instant::now();
         self.refresh();
         self.back_to_field();
+        // The clock of a duel goes on while this sets the commands.
+        let duel = duel(&self.screen).map(String::from);
+        if let Some(why) = duel.as_deref().and_then(|d| too_many(d, words.len())) {
+            return Err(format!("turn: {why}"));
+        }
         let items = parse_screen(&self.screen);
         let team = fighters(&items);
         if !self.screen.split(' ').next().is_some_and(|scene| scene.contains("Battle")) || team.is_empty() || self.screen.contains('»') {
@@ -237,13 +243,16 @@ impl Session {
             println!("expected {} of {} HP{}", sim::thousands(expected), sim::thousands(e.hp as f32), if whole { "" } else { ", roughly: not everything about this turn is known" });
         }
         let taps: String = parts.iter().zip(frames).map(|(p, f)| format!(" {} {} {f}", team[p.place - 1].at.0, team[p.place - 1].at.1)).collect();
+        if duel.is_some() {
+            println!("set up in {:.1} s", begun.elapsed().as_secs_f32());
+        }
         self.push(Step::Agent(format!("x{taps}")));
         self.flush();
         self.close_libra();
         let hits = self.dev.agent("hits");
         print!("{hits}");
-        // Without the others the turn is not over.
-        if team.iter().enumerate().all(|(i, f)| !f.ready || parts.iter().any(|p| p.place == i + 1)) {
+        // Without the others the turn is not over. That of the rival of a duel can take a minute, in which the player may want to look.
+        if duel.is_none() && team.iter().enumerate().all(|(i, f)| !f.ready || parts.iter().any(|p| p.place == i + 1)) {
             self.next_turn();
         }
         // What it had left hides how much more a blow would have taken. The next wave can have one of the same name and HP.
@@ -443,6 +452,15 @@ impl Session {
     }
 }
 
+/// Why so many units cannot act now in a duel, by the line of the agent about it.
+fn too_many(duel: &str, units: usize) -> Option<String> {
+    if duel.starts_with("the rival's") {
+        return Some(format!("{duel}: w turn waits for yours"));
+    }
+    let played: usize = duel.split_once("only 3 units play, ")?.1.split(' ').next()?.parse().ok()?;
+    (played + units > 3).then(|| format!("{duel}: name {} at most", 3_usize.saturating_sub(played)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,6 +549,41 @@ mod tests {
             let (mut s, asked) = crate::fake::game(&units.clone(), move |cmd| if cmd.starts_with("ahead;taps") { reply.into() } else { units.clone() });
             assert!(s.do_turn(&mut known(), &["1=atk", "3=atk"]).unwrap_err().starts_with("turn: no frames") && asked.borrow().len() == 1, "{reply}");
         }
+    }
+
+    #[test]
+    fn a_duel_lets_only_those_act_whose_turn_it_is() {
+        let turn = |line: &str, words: &[&str]| {
+            let units = battle(&TEAM.map(String::from)) + line;
+            let (mut s, asked) = crate::fake::game(&units.clone(), move |cmd| if cmd.starts_with("ahead;taps") { "!no frames\n".into() } else { units.clone() });
+            let error = s.do_turn(&mut known(), words).unwrap_err();
+            let asked = asked.borrow().len();
+            (error, asked)
+        };
+        assert_eq!(turn("duel: the rival's turn, 51 s left\n", &["1=atk"]), ("turn: the rival's turn, 51 s left: w turn waits for yours".into(), 0));
+        let first = "duel: your turn, 47 s left, the first one: only 3 units play, 2 did\n";
+        assert_eq!(turn(first, &["1=atk", "3=atk"]), ("turn: your turn, 47 s left, the first one: only 3 units play, 2 did: name 1 at most".into(), 0));
+        for (line, words) in [(first, &["1=atk"][..]), ("duel: your turn, 47 s left\n", &["1=atk", "3=atk"])] {
+            assert!(turn(line, words).0.starts_with("turn: no frames"), "it goes on: {line}");
+        }
+    }
+
+    #[test]
+    fn the_turn_of_the_rival_is_not_waited_for() {
+        // So many looks come after the blow.
+        let looks = |line: &'static str| {
+            let screen = move |command: &str| battle(&["Edgar LB9% 670/670 30", "Rosa LB9% 800/800 40"].map(|u| format!("{u}{command}"))) + line;
+            let (mut s, asked) = crate::fake::game(&screen(" cmd=attack"), move |cmd| match cmd {
+                "hits" => ONCE.into(),
+                blow if blow.contains("x ") => screen(""),
+                _ => screen(" cmd=attack"),
+            });
+            s.do_turn(&mut known(), &["1=atk@0", "2=atk@0"]).unwrap();
+            let asked = asked.borrow();
+            asked.iter().rev().take_while(|a| *a != "hits").count()
+        };
+        assert_eq!(looks("duel: your turn, 47 s left\n"), 0);
+        assert!(looks("") > 0);
     }
 
     #[test]

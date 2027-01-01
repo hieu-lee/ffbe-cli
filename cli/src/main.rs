@@ -116,7 +116,7 @@ fn limit(cmd: &str) -> u32 {
             ("g" | "visit" | "talk", _) => Some(300000.0), // a walk across a big map, on a slow device
             ("to", _) => Some(120000.0), // many screens
             ("num" | "pan", _) => Some(60000.0), // a pan drags across up to 40 screens
-            ("change", _) => v.get(1)?.parse().ok(),
+            ("change" | "mine", _) => v.get(1)?.parse().ok(),
             ("m", _) => Some(20000.0), // a film may have to end first
             ("again", 4) => v[3].parse::<f32>().ok().map(|n| 3000.0 * n), // a ring turns so often
             ("mv", n) => Some(30000.0 * (n - 1) as f32),
@@ -381,6 +381,11 @@ fn results(screen: &str) -> bool {
 
 fn arena_results(screen: &str) -> bool {
     ["RbResultScene ", "RbResultPointScene ", "RbResultRankingScene "].iter().any(|s| screen.starts_with(s))
+}
+
+/// What the agent tells of a duel under its screen: "duel: your turn, 47 s left, the first one: only 3 units play, 1 did".
+fn duel(screen: &str) -> Option<&str> {
+    screen.lines().find_map(|l| l.strip_prefix("duel: "))
 }
 
 /// Whether the field of a battle is open.
@@ -656,14 +661,18 @@ impl Session {
         // Some commands forget the last printed screen: then that of now counts.
         let printed = std::fs::read_to_string(cached("screen")).ok().filter(|s| !self.ran && frame(s).is_some());
         let before = printed.unwrap_or_else(|| self.screen.clone());
-        let out = self.dev.agent(&format!("change {ms} {}", ffbe_agent::packed(&before, true)));
+        self.wait_for(&format!("change {ms} {}", ffbe_agent::packed(&before, true)));
+        if ffbe_agent::unchanged(&self.screen, &before) {
+            say(format!("nothing has changed in {} s", ms / 1000.0));
+        }
+    }
+    /// The screen that comes after something that the agent waits for.
+    fn wait_for(&mut self, request: &str) {
+        let out = self.dev.agent(request);
         if out.is_empty() {
             die("no reply from agent"); // the game has ended, for example
         }
         self.accept(out);
-        if ffbe_agent::unchanged(&self.screen, &before) {
-            say(format!("nothing has changed in {} s", ms / 1000.0));
-        }
     }
     fn refresh(&mut self) {
         self.flush();
@@ -1053,8 +1062,8 @@ fn of_tour(word: &str) -> bool {
 fn use_of(args: &[String]) -> Use {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["i" | "own" | "st" | "opt" | "chain" | "sim" | "mon" | "ranking", ..] => Use::Data,
-        [] | ["s"] | ["hits" | "map" | "raw" | "bag", ..] | ["w", "change"] => Use::Look,
-        ["w", "change", ms] if ms.parse::<f32>().is_ok() => Use::Look,
+        [] | ["s"] | ["hits" | "map" | "raw" | "bag", ..] | ["w", "change" | "turn"] => Use::Look,
+        ["w", "change" | "turn", ms] if ms.parse::<f32>().is_ok() => Use::Look,
         ["tour", ref words @ ..] if words.contains(&"plan") && words.iter().all(|w| of_tour(w)) => Use::Look,
         _ => Use::Act,
     }
@@ -1332,6 +1341,11 @@ fn main() {
                 let ms = opt_ms(&mut a, 60_000.0).min(600_000.0);
                 s.changed(ms);
             }
+            "w" if a.next_if_eq(&"turn").is_some() => {
+                let ms = opt_ms(&mut a, 120_000.0).min(600_000.0);
+                s.flush();
+                s.wait_for(&format!("mine {ms}"));
+            }
             "w" => {
                 let t = need("w", a.next()).parse::<f32>().ok().filter(|t| (0.0..=600000.0).contains(t));
                 let t = t.unwrap_or_else(|| die("w: milliseconds (0-600000) expected"));
@@ -1583,7 +1597,10 @@ mod tests {
         s.changed(9000.0);
         assert!(asked.borrow()[0].ends_with(&ffbe_agent::packed(ban, true)), "nothing was printed: the screen of now counts");
         let args = |words: &[&str]| use_of(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
-        assert_eq!([args(&["w", "change", "900"]), args(&["w", "change"]), args(&["w", "change", "900", "t", "Ban"]), args(&["w", "900"])], [Use::Look, Use::Look, Use::Act, Use::Act]);
+        for looks in [&["w", "change", "900"][..], &["w", "change"], &["w", "turn", "900"], &["w", "turn"]] {
+            assert_eq!(args(looks), Use::Look, "{looks:?}");
+        }
+        assert_eq!([args(&["w", "change", "900", "t", "Ban"]), args(&["w", "900"])], [Use::Act, Use::Act]);
     }
 
     #[test]
@@ -1861,8 +1878,8 @@ mod tests {
 
     #[test]
     fn agent_timeouts_cover_long_steps() {
-        let limits = ["t 1 2", "t 1 2 5000;s 1 2 3 4 2000", "mv u3 r5", "x 1 2 400 3 4 0", "num 300", "m;pan 450 9000;d 200 3000 400", "g 3 4", "opt stone ...", "again 1 2 20"].map(limit);
-        assert_eq!(limits, [40, 47, 100, 80, 100, 120, 340, 130, 100]);
+        let limits = ["t 1 2", "t 1 2 5000;s 1 2 3 4 2000", "mv u3 r5", "x 1 2 400 3 4 0", "num 300", "m;pan 450 9000;d 200 3000 400", "g 3 4", "opt stone ...", "again 1 2 20", "mine 120000"].map(limit);
+        assert_eq!(limits, [40, 47, 100, 80, 100, 120, 340, 130, 100, 160]);
     }
 
     #[test]

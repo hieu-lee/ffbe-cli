@@ -213,6 +213,19 @@ and takes 13 to begin. A spell for one enemy goes to the one that is marked, one
 twice against tough enemies. `5=?` leaves the command that a unit holds, as you have set it by hand, and only taps the unit, at
 once or at its `@FRAME`; an attack or a defence that it holds counts as `atk` or `def`.
 
+In a live duel of FFBE ReVision the screen has a line about the clock, and in each fight against a player lines about the buffs:
+
+```
+duel: your turn, 47 s left, the first one: only 3 units play, 1 did
+buffs of Cyan: ATK+50% 2t, mirage 1 3t
+buffs of the rival's Golbez: fire res-50% 1t
+```
+
+`2t` are the turns that are left; a buff without a name here keeps its number (`buff 54 (30 50) 2t`). `turn` sets nothing while the
+rival plays, or for more units than may still play in that first turn, tells how long it took to set the commands, and does not wait for the
+turn of the rival: `ffbe w turn` does. The clock comes from variables of `librevivallang.so` without names, so these lines are gone
+with a new version of that library until the places are found again (`agent/src/duel.rs`).
+
 `ffbe sim hp=66000 def=25 spr=25 / Edgar 212 lb / Shantotto 136 lb / Edgar 126 lb / finish Kefka 168 L80 lb` tells before a turn what it takes:
 
 ```

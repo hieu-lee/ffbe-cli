@@ -11,6 +11,7 @@ Look and tap:
  w change [ms]   wait until the screen is another one than the last that was printed, or than after the
               steps before it in this call, clocks aside (default 60000, at most 600000): what a rival does in
               a duel
+ w turn [ms]  in a duel: wait until it is your turn, or the fight is over (default 120000)
  type T TEXT  write into a field of a web page, or take the choice of this name: type Search Sakura; then k enter
               where the page wants it
  num N|max    set the slider that chooses a number (how many to buy, how often to repeat)

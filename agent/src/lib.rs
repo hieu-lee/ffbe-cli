@@ -6,6 +6,7 @@
 mod bag;
 mod chain;
 mod data;
+mod duel;
 mod esper;
 mod files;
 mod foes;
@@ -2067,6 +2068,10 @@ fn my_move(s: &str) -> bool {
     if !s.split(' ').next().is_some_and(|c| c.ends_with("BattleScene")) || s.lines().any(|l| l.ends_with(" battle_result")) {
         return !loading(s, 0);
     }
+    // The rival of a duel takes up to a minute, in which there is nothing to do.
+    if duel::rivals_turn() {
+        return true;
+    }
     let units = waiting(&unit_states());
     s.contains(" »") || (rd::<u8>(battle_manager() + 0x3ac) == Some(1) && commands_due(s, units))
 }
@@ -2213,7 +2218,7 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
         stay();
         let t = Instant::now();
         let plays = plays();
-        let mut idle = plays || web::covers() || accepts_input();
+        let mut idle = plays || web::covers() || accepts_input() || duel::rivals_turn();
         if idle {
             let s = snapshot(View::Screen);
             reacted |= !still(&s, &mark);
@@ -2289,8 +2294,11 @@ fn with_info(mut s: String) -> String {
             map::leave();
         }
         // Not under a page of the web, whose last line tells that it is there, nor under a screen that shows nothing yet.
-        let bare = s.split(' ').next().is_some_and(|c| c.contains("Battle")) || web::on(&s) || !web::told(&s);
-        return if bare { s } else { s + &bag::news() };
+        if web::on(&s) || !web::told(&s) {
+            return s;
+        }
+        let fight = s.split(' ').next().is_some_and(|c| c.contains("Battle"));
+        return s + &if fight { duel::info() } else { bag::news() };
     }
     let Some(mut m) = map::read(false) else { return s };
     let mut id = s.lines().filter_map(|l| l.split(' ').next()?.parse::<usize>().ok()).max().map_or(0, |i| i + 1);
@@ -2639,6 +2647,14 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
             };
             until_changed(&before, over, |settle| with_info(if settle { stable(60, 1000, 0) } else { snapshot(View::Screen) }))
         }
+        // "mine MS": until it is our turn in a duel, or the fight is over. The screen of then.
+        ("mine", [ms]) => {
+            let t = Instant::now();
+            while !gone() && (t.elapsed().as_millis() as f32) < *ms && duel::rivals_turn() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            with_info(stable(100, 6000, 0))
+        }
         #[cfg(windows)]
         ("k", [66.0]) if web::open() => told(web::enter()),
         #[cfg(windows)]
@@ -2725,7 +2741,7 @@ fn way(line: &str) -> Way {
             ["goals" | "ahead" | "held", ..] => Way::Plan,
             // With a third number `d` waits for the effect of an input.
             ["d", ..] if words.len() > 3 => Way::Act,
-            ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "waited" | "dir" | "scene" | "stock" | "bag" | "change", ..] => Way::Look,
+            ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "waited" | "dir" | "scene" | "stock" | "bag" | "change" | "mine", ..] => Way::Look,
             _ => Way::Act,
         }
     };
@@ -3024,8 +3040,8 @@ mod tests {
 
     #[test]
     fn a_request_is_known_by_what_it_does() {
-        assert_eq!(["i rain", "chain a / b", "v;d", "d 300 5000", "tour plan", "scene;d 100 2000", "m;t 1 2;d 250 6000 1500", "x 1 2 0", "talk;d 100 2000", "d 250 6000 1500", "v;i rain", "q", "to gacha", "ahead;i quest x", "ahead;chain a / b", "goals x", "taps a", "ahead;taps a", "held", "waited"].map(way), [
-            Way::Data, Way::Data, Way::Look, Way::Look, Way::Look, Way::Look, Way::Act, Way::Act, Way::Act, Way::Act, Way::Data, Way::Quit, Way::Act, Way::Plan, Way::Plan, Way::Plan, Way::Data, Way::Plan, Way::Plan, Way::Look]);
+        assert_eq!(["i rain", "chain a / b", "v;d", "d 300 5000", "tour plan", "scene;d 100 2000", "m;t 1 2;d 250 6000 1500", "x 1 2 0", "talk;d 100 2000", "d 250 6000 1500", "v;i rain", "q", "to gacha", "ahead;i quest x", "ahead;chain a / b", "goals x", "taps a", "ahead;taps a", "held", "waited", "mine 120000"].map(way), [
+            Way::Data, Way::Data, Way::Look, Way::Look, Way::Look, Way::Look, Way::Act, Way::Act, Way::Act, Way::Act, Way::Data, Way::Quit, Way::Act, Way::Plan, Way::Plan, Way::Plan, Way::Data, Way::Plan, Way::Plan, Way::Look, Way::Look]);
     }
 
     #[test]

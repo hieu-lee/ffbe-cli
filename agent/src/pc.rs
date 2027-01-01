@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM};
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, VirtualQueryEx, FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, VirtualQueryEx, FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
@@ -159,17 +159,37 @@ pub fn read(a: u64, to: *mut u8, n: usize) -> bool {
     unsafe { ReadProcessMemory(game().process as _, a as _, to.cast(), n, null_mut()) != 0 }
 }
 
-/// Load address of libgame.so: the only ARM64 library in the process.
+/// Load address of libgame.so: the first ARM64 library in the process.
 pub fn library() -> Option<u64> {
+    libraries(|_| true)
+}
+
+/// Load address of the library that has these bytes at this place.
+pub fn library_with(at: u64, bytes: &[u8]) -> Option<u64> {
+    libraries(|base| {
+        let mut there = vec![0; bytes.len()];
+        read(base + at, there.as_mut_ptr(), bytes.len()) && there == bytes
+    })
+}
+
+/// The first ARM64 library that `is` the one. The PC version puts all of them into one allocation, each at the next 64 KiB.
+fn libraries(is: impl Fn(u64) -> bool) -> Option<u64> {
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    let mut at = 0u64;
+    let (mut at, mut home) = (0u64, null_mut());
+    // An ELF header, with the machine at byte 18.
+    let library = |at: u64| crate::rd::<[u8; 20]>(at).is_some_and(|h| h.starts_with(b"\x7fELF") && h[18] == 183);
     while unsafe { VirtualQueryEx(game().process as _, at as _, &mut m, size_of_val(&m)) } != 0 {
         at = m.BaseAddress as u64;
-        // An ELF header, with the machine at byte 18.
-        if m.BaseAddress == m.AllocationBase && crate::rd::<[u8; 20]>(at).is_some_and(|h| h.starts_with(b"\x7fELF") && h[18] == 183) {
-            return Some(at);
+        let end = at + m.RegionSize as u64;
+        if m.BaseAddress == m.AllocationBase && library(at) {
+            home = m.AllocationBase;
         }
-        at += m.RegionSize as u64;
+        if m.AllocationBase == home && m.State == MEM_COMMIT {
+            if let Some(found) = (at..end).step_by(0x10000).find(|at| library(*at) && is(*at)) {
+                return Some(found);
+            }
+        }
+        at = end;
     }
     None
 }
