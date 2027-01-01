@@ -22,6 +22,7 @@ pub fn keep_copies(root: &str, folder: &Path) {
         // The game has got other tables since the last lookup of this process, which has the old ones open.
         Some(old) => {
             old.1 = folder.into();
+            drop(copies); // who fills a cache holds that and waits for these
             crate::data::clear();
         }
         None => copies.push((root.into(), folder.into())),

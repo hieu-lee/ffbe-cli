@@ -12,8 +12,13 @@ use crate::fx::Blow;
 const CAP: i32 = 300;
 /// Largest distance in ticks between two hits of a chain.
 const WINDOW: i32 = 20;
-/// Ticks from the start of a chain family skill until its unit can start the next cast.
+/// Ticks from the start of a spell, or of a skill of a chain family, until its unit begins with its next cast, which then comes as the
+/// first one did: 53 later for a unit that stays where it is. (BattleUnit::initAction sets them, BattleUnit::loopAction counts them
+/// down and looks for the next of the casts; before it all effects of this one have to be on their way.) After another ability its
+/// unit first ends its movements, of which the tables do not tell.
 const RECOVERY: i32 = 40;
+/// Between two casts of one unit in one turn: "thundaga && drain".
+pub const AND: &str = " && ";
 /// Limit bursts whose delay was measured in battle, and how many ticks later than its frames say
 /// each hits.
 const MEASURED: [(&str, i32); 2] = [("207002407", 33), ("100042407", 0)];
@@ -46,6 +51,8 @@ pub struct Attack {
     lead: i32,
     /// Start of the last cast.
     last: i32,
+    /// Ticks from that until the unit can begin with another one.
+    busy: i32,
     /// `lead` is known. False for jump/warp/dash moves and for limit bursts that nobody measured.
     pub sure: bool,
     /// Tag-team attack (effect 165): the unit chains with itself, and a hit counts as this many.
@@ -54,6 +61,8 @@ pub struct Attack {
     limit: i32,
     /// How much its multiplier counts for a plan.
     weight: f32,
+    /// Of two casts: what each deals is known.
+    told: bool,
 }
 
 /// Decode a row of F_ABILITY_MST, F_MAGIC_MST, F_LIMITBURST_MST or F_UNIT_MST (normal attack).
@@ -93,7 +102,21 @@ pub fn attack(row: &str) -> Option<Attack> {
     let burst = field(row, "PR2HIc71").filter(|_| field(row, "3HriTp6B").is_none());
     let late = burst.as_ref().and_then(|id| MEASURED.iter().find(|m| m.0 == id)).map(|m| m.1);
     let (lead, sure) = (lead + late.unwrap_or(0), sure && (burst.is_none() || late.is_some()));
-    (!hits.is_empty()).then_some(Attack { hits, lead, last: 0, sure, tag, limit: 0, weight: 1.0 })
+    (!hits.is_empty()).then_some(Attack { hits, lead, last: 0, busy: busy(&starts), sure, tag, limit: 0, weight: 1.0, told: true })
+}
+
+/// See `RECOVERY`. `starts`: when each effect of a skill begins.
+fn busy(starts: &[&str]) -> i32 {
+    starts.iter().filter_map(|s| s.parse::<i32>().ok()).max().map_or(RECOVERY, |last| RECOVERY.max(last + 1))
+}
+
+/// A skill as one of two casts of a turn: without a hit when it deals no damage, which then only takes its time.
+fn cast(row: &str) -> Option<Attack> {
+    attack(row).or_else(|| {
+        effect(row)?;
+        let (lead, sure) = walk(row);
+        Some(Attack { hits: Vec::new(), lead, last: 0, busy: busy(&field(row, "PI18xnkD").unwrap_or_default().split('@').collect::<Vec<_>>()), sure, tag: 0, limit: 0, weight: 1.0, told: true })
+    })
 }
 
 /// Ticks from the tap to the first action start, and whether that is sure: by the move type of the skill, else of the
@@ -126,7 +149,8 @@ fn effect(row: &str) -> Option<i32> {
     Some(walk(row).0 + comes.unwrap_or(0))
 }
 
-/// `taps row TEXT / unit NAME / finish row TEXT ..`: when each unit of a turn is tapped. Attacks with many hits build
+/// `taps row TEXT / unit NAME / finish row TEXT .. / row TEXT && row TEXT`: when each unit of a turn is tapped; `&&` stands between two
+/// casts of one unit. Attacks with many hits build
 /// the chain, and the one with the fewest lands on its top unless another one is marked. What deals no damage comes
 /// first, so that a break or a boost counts for all of them. The first line tells what each is, '-' = no attack, '?' = the
 /// tables do not tell: it is tapped at once, and nobody waits for it. The last line, "deals 5.61 0 4.20 last @95", tells what
@@ -137,7 +161,7 @@ pub fn turn(q: &str, speed: Option<u32>) -> String {
     let parts = marked(q);
     let (found, others) = known(&parts.iter().map(|p| p.1).collect::<Vec<_>>());
     let marks: Vec<bool> = parts.iter().map(|p| p.0).collect();
-    let powers: Vec<f32> = found.iter().map(|f| f.as_ref().map_or(0.0, |f| data::blows(&f.0).iter().map(Blow::times).sum())).collect();
+    let powers: Vec<f32> = found.iter().map(|f| f.as_ref().map_or(0.0, |f| power(&f.0))).collect();
     order_turn(&found, &marks, &others, &powers, speed.unwrap_or(1), when).0
 }
 
@@ -156,15 +180,15 @@ pub fn sim(q: &str, speed: Option<u32>) -> String {
     let (found, others) = known(&asked.iter().map(String::as_str).collect::<Vec<_>>());
     // Nobody has told the DEF or SPR of the units.
     let ours = |all: Vec<Blow>| if all.iter().any(|b| b.other) { Vec::new() } else { all };
-    let blows: Vec<Vec<Blow>> = found.iter().map(|f| f.as_ref().map_or(Vec::new(), |f| ours(data::blows(&f.0)))).collect();
+    let blows: Vec<Vec<Blow>> = found.iter().map(|f| f.as_ref().filter(|f| f.1.told).map_or(Vec::new(), |f| ours(blows(&f.0)))).collect();
     let takes = |i: usize| damage(&blows[i], &parts[i].1 .0, &target);
     let marks: Vec<bool> = parts.iter().map(|p| p.0).collect();
     let (_, taps, deals) = order_turn(&found, &marks, &others, &(0..parts.len()).map(takes).collect::<Vec<_>>(), speed.unwrap_or(1), When::Best);
     let line = |i: usize| {
         let name = match (&found[i], others[i]) {
-            (Some(f), _) if !blows[i].is_empty() => format!("{}{}", if f.1.sure { "" } else { "~" }, f.0),
-            (None, Some(_)) => format!("- {}", asked[i]),
-            _ => format!("? {}", asked[i]),
+            (Some(f), _) if !blows[i].is_empty() => format!("{}{}", if f.1.sure { "" } else { "~" }, told(&f.0)),
+            (None, Some(_)) => format!("- {}", told(&asked[i])),
+            _ => format!("? {}", told(&asked[i])),
         };
         format!("{}@{} {name} {:.0}\n", i + 1, taps[i], deals[i])
     };
@@ -201,11 +225,66 @@ fn values(part: &str) -> (Vec<(&str, &str)>, &str) {
 /// Damage varies from 85% to 100%.
 const MEAN: f32 = 0.925;
 
-/// For each query the attack, or when the last effect comes of a skill that deals no damage.
+/// For each query the attack, or when the last effect comes of a skill that deals no damage. Two casts ("A && B") are one attack
+/// with the names of both.
 fn known(asked: &[&str]) -> (Vec<Option<(String, Attack)>>, Vec<Option<i32>>) {
-    let found: Vec<_> = asked.iter().map(|q| data::attack(q, attack).filter(|f| whole(q, &f.0))).collect();
-    let others = asked.iter().zip(&found).map(|(q, f)| if f.is_some() || q.starts_with("unit ") { None } else { data::attack(q, effect).map(|e| e.1) }).collect();
-    (found, others)
+    let one = |q: &str| -> (Option<(String, Attack)>, Option<i32>) {
+        if let Some((first, second)) = q.split_once(AND) {
+            return two(first, second);
+        }
+        let found = data::attack(q, attack).filter(|f| whole(q, &f.0));
+        let other = if found.is_some() || q.starts_with("unit ") { None } else { data::attack(q, effect).map(|e| e.1) };
+        match pair(q).filter(|_| found.is_none() && other.is_none()) {
+            Some((first, second)) => two(first, second),
+            None => (found, other),
+        }
+    };
+    asked.iter().map(|q| one(q)).unzip()
+}
+
+/// The names of two casts: "thundara+drain". A skill can have such a name too ("Metsu + Fist"): look for that first. Not
+/// the row of a menu, which can have a plus in its text: ".. +lb".
+fn pair(name: &str) -> Option<(&str, &str)> {
+    let (first, second) = Some(name).filter(|n| !["row ", "unit ", "lb "].iter().any(|kind| n.starts_with(kind)))?.split_once('+')?;
+    Some((first.trim(), second.trim())).filter(|both| !both.0.is_empty() && !both.1.is_empty())
+}
+
+fn two(first: &str, second: &str) -> (Option<(String, Attack)>, Option<i32>) {
+    // With when its last effect comes.
+    let read = |row: &str| Some((cast(row)?, effect(row).unwrap_or(0)));
+    // Skills that let a unit cast twice do it mostly with spells.
+    let skill = |q: &str| Some(q).filter(|q| !q.starts_with("row ")).and_then(|q| data::spell(q, read)).or_else(|| data::attack(q, read));
+    let (Some((first, (a, ends))), Some((second, (b, then)))) = (skill(first), skill(second)) else { return (None, None) };
+    if a.hits.is_empty() && b.hits.is_empty() {
+        return (None, Some(ends.max(a.lead + a.busy + then)));
+    }
+    // The hits of the stronger one count for more.
+    let scaled = |name: &str, attack: &Attack| {
+        let power = (power(name) * 100.0).round().max(1.0) as i32;
+        Attack { hits: attack.hits.iter().map(|h| Hit { share: h.share * power, ..*h }).collect(), ..attack.clone() }
+    };
+    let both = scaled(&first, &a).then(&scaled(&second, &b));
+    let told = [(&first, &a), (&second, &b)].iter().all(|(name, attack)| attack.hits.is_empty() || !data::blows(name).is_empty());
+    let sure = both.sure && data::paced(&first);
+    (Some((format!("{first}{AND}{second}"), Attack { sure, told, ..both })), None)
+}
+
+/// What the skills of this name deal: see `data::blows`.
+fn blows(found: &str) -> Vec<Blow> {
+    found.split(AND).flat_map(data::blows).collect()
+}
+
+/// That without a unit, in multiples of ATK²/DEF.
+fn power(found: &str) -> f32 {
+    blows(found).iter().map(Blow::times).sum()
+}
+
+/// A name for the player: "20220 magic Thundaga x2", "20100 magic Thundara + 20160 magic Drain".
+fn told(found: &str) -> String {
+    match found.split_once(AND) {
+        Some((a, b)) if a == b => format!("{a} x2"),
+        _ => found.replace(AND, " + "),
+    }
 }
 
 /// Whether what was found for "unit NAME" has just this name: "Dark" is a player, whose companion stands there, and not
@@ -237,7 +316,7 @@ fn order_turn(found: &[Option<(String, Attack)>], marks: &[bool], others: &[Opti
     places.iter().zip(&plan.taps).for_each(|(i, t)| taps[*i] = t + wait);
     plan.taps = taps;
     let name = |(i, f): (usize, &Option<(String, Attack)>)| f.as_ref().map_or(if others[i].is_some() { "-" } else { "?" }.into(), |(name, a)| {
-        format!("{}{}{name}", if last.is_some_and(|l| places[l] == i) { "finish " } else { "" }, if a.sure { "" } else { "~" })
+        format!("{}{}{}", if last.is_some_and(|l| places[l] == i) { "finish " } else { "" }, if a.sure { "" } else { "~" }, told(name))
     });
     let weak = last.is_some_and(|l| attacks[l].crowded() && plan.mults.iter().any(|m| *m > plan.mults[l]));
     let note = if weak { ", the finish gets less: its own hits follow each other, and that breaks a chain" } else { "" };
@@ -258,9 +337,10 @@ impl Attack {
 
     /// Add the next cast of the same unit (dual cast, or the second round of dual wield).
     pub fn then(mut self, next: &Attack) -> Attack {
-        let d = self.last + RECOVERY + next.lead;
+        let d = self.last + self.busy + next.lead;
         self.hits.extend(next.hits.iter().map(|h| Hit { tick: h.tick + d, cast: h.cast + d, ..*h }));
-        Attack { last: d + next.last, sure: self.sure && next.sure, ..self }
+        self.hits.sort_by_key(|h| h.tick); // a slow spell hits after a quick one that is cast behind it
+        Attack { last: d + next.last, busy: next.busy, sure: self.sure && next.sure, ..self }
     }
 }
 
@@ -381,7 +461,7 @@ fn order(part: &str) -> (&str, usize, i32, bool, Option<i32>) {
 }
 
 /// `chain A / B xN / ...`: the best tap frames for `x`, for abilities, magic, limit bursts, or
-/// units (their normal attack) by name or id; "xN" = cast N times in a row, "+N" = the unit's
+/// units (their normal attack) by name or id; "xN" = cast N times in a row, "A + B" = two casts of one unit, "+N" = the unit's
 /// chaincap, "finish A" = the attack that has to land on the top of the chain, "@F" = its first
 /// hit comes F frames after the tap, as `hits` told.
 /// Without a `speed`, as the game does not run, it plans for x1 and says so.
@@ -389,7 +469,8 @@ pub fn command(q: &str, speed: Option<u32>) -> String {
     let (mut attacks, mut names) = (Vec::new(), Vec::new());
     for part in q.split('/').map(str::trim) {
         let (name, n, limit, finish, first) = order(part);
-        let Some((label, mut one)) = data::attack(name, attack) else { return format!("!no attack named '{name}'\n") };
+        let found = data::attack(name, attack).or_else(|| pair(name).and_then(|(a, b)| two(a, b).0));
+        let Some((label, mut one)) = found.map(|f| (told(&f.0), f.1)) else { return format!("!no attack named '{name}'\n") };
         if let Some(f) = first {
             (one.lead, one.sure) = (f - one.hits[0].tick, true);
         }
@@ -592,5 +673,39 @@ mod tests {
         assert_eq!((two.hits[9].tick, two.hits[17].tick), (95, 143));
         let p = plan(&[two.clone(), two], 1, When::Best);
         assert_eq!((p.taps, p.chain), (vec![0, 0], 35));
+    }
+    #[test]
+    fn two_casts_of_one_unit_count_as_one_attack() {
+        let g = data::tests::game("casts");
+        let text = |file: &str, key: &str, rows: &[(&str, &str)]| g.write(&format!("data/static/text_decoded/F_TEXT_{file}.ndjson"), &rows.iter().map(|(id, n)| format!("{{\"key\":\"MST_{key}_{id}\",\"v\":[\"{n}\"]}}\n")).collect::<String>());
+        text("MAGIC_NAME", "MAGIC_NAME", &[("31", "Thunder"), ("32", "Aero"), ("33", "Cura"), ("34", "Drain"), ("35", "Curse")]);
+        text("ABILITY_NAME", "ABILITY_NAME", &[("10", "Thunder"), ("11", "Slow Blade"), ("12", "Slow + Blade")]);
+        let magic = |id: &str, kind: &str, power: &str, frames: &str| format!("{{\"QV1HE7Wq\":\"{id}\",\"52KBR9qV\":\"4\",\"8cY9hejo\":\"5\",\"a4hXTIm0\":\"1\",\"oPD4yL58\":\"1\",\"KosY4a18\":\"2\",\"Af2Pc0Jz\":\"0\",\"Isb1GDe2\":\"2\",\"Jn6BbR2P\":\"0,0,0,0,0,0,0,0\",\"2kq0BpnD\":\"{kind}\",\"PI18xnkD\":\"0\",\"Ha9G5sCS\":\"{power}\",\"a9DvZ70c\":\"{frames}\"}}\n");
+        g.write("data/static/mst_decoded/F_MAGIC_MST.ndjson", &[
+            magic("31", "15", "0,0,0,0,0,200,0", "42:100:2:2"), magic("32", "15", "0,0,0,0,0,100,0", "42:50:2:2-60:50:2:2"), magic("33", "2", "0,0,900,100", "42:100:2:2"),
+            magic("34", "25", "30,80,100", "120:100:2:2"), magic("35", "15", "0,0,0,0,0,300,0", "42:100:2:2").replace("\"PI18xnkD\":\"0\"", "\"PI18xnkD\":\"70\""),
+        ].concat());
+        g.write("data/static/mst_decoded/F_ABILITY_MST.ndjson", &[("10", "9"), ("11", "1"), ("12", "2")].map(|(id, x)| format!("{{\"Ga5V42LZ\":\"{id}\",\"8cY9hejo\":\"5\",\"Af2Pc0Jz\":\"4\",\"a4hXTIm0\":\"1\",\"oPD4yL58\":\"1\",\"KosY4a18\":\"2\",\"Isb1GDe2\":\"1\",\"2kq0BpnD\":\"1\",\"PI18xnkD\":\"0\",\"Ha9G5sCS\":\"0,0,0,0,0,0,{x}00,0\",\"a9DvZ70c\":\"42:100:2:2\"}}\n")).concat());
+        data::tests::ROOT.set(g.to_string());
+        let lines = |q: &str| turn(q, None).lines().map(String::from).collect::<Vec<_>>();
+        // The first hit comes 13 + 42 ticks after the tap, those of the second spell 53 later.
+        assert_eq!(lines("thunder && thunder"), ["31 magic Thunder x2", "x @0: 2 hits chain 0 spark 0 x1.00 peak x1.00", "deals 4.00 last @108"], "no ability of this name");
+        assert_eq!(lines("thunder && aero")[2], "deals 3.00 last @126");
+        assert_eq!(lines("cura && aero")[..3], ["33 magic Cura + 32 magic Aero", "x @0: 2 hits chain 0 spark 0 x1.00 peak x1.00", "deals 1.00 last @126"], "a heal takes its time too");
+        assert_eq!((&*lines("aero && cura")[2], &*lines("curse && thunder")[2]), ("deals 1.00 last @73", "deals 5.00 last @139"), "after the second one begins the chain is over; one that starts late holds up the next");
+        assert_eq!(known(&["cura && cura", "thunder && nosuch"]), (vec![None, None], vec![Some(53 + 55), None]));
+        assert_eq!(lines("finish thunder && thunder / thunder && thunder")[..2], ["finish 31 magic Thunder x2 / 31 magic Thunder x2", "x @2 @0: 4 hits chain 1 spark 0 x1.10 x1.00 peak x1.10"], "each spell of the one chains with one of the other");
+        assert_eq!(["thunder + aero", "row royal shock damage all enemies +lb", "unit a+b", "barrage+"].map(pair), [Some(("thunder", "aero")), None, None, None]);
+        // The hit of the quick one comes before that of the slow one.
+        assert_eq!(known(&["drain && thunder"]).0[0].as_ref().unwrap().1.hits.iter().map(|h| h.tick).collect::<Vec<_>>(), [95, 120]);
+        assert!(command("drain + thunder @100 / aero", Some(1)).starts_with("34 magic Drain + 31 magic Thunder / 32 magic Aero\nx @0 @"));
+        let sim = |q: &str| sim(&format!("def=25 spr=25 / level=0 atk=10 mag=100 {q}"), None);
+        assert_eq!([sim("thunder && aero"), sim("thunder && cura"), sim("cura && cura")], ["1@0 31 magic Thunder + 32 magic Aero 1110\n", "1@0 31 magic Thunder + 33 magic Cura 740\n", "1@0 - cura x2 0\n"]);
+        assert_eq!([sim("thunder+aero"), sim("slow + blade")], [sim("thunder && aero"), "1@0 12 abi Slow + Blade 7\n".into()], "a name with a plus is that of one skill");
+        assert_eq!([sim("thunder && drain"), sim("thunder && nosuch")], ["1@0 ? thunder + drain 0\n", "1@0 ? thunder + nosuch 0\n"], "these tables do not tell what Drain deals");
+        assert!(sim("slow blade && slow blade").starts_with("1@0 ~11 abi Slow Blade x2 "), "nobody knows how long its movements take");
+        assert!(sim("10 && 10").starts_with("1@0 10 abi Thunder x2 "), "one of a chain family");
+        assert!(command("thunder+thunder / thunder x2", Some(1)).starts_with("31 magic Thunder x2 / 10 abi Thunder\nx @0 @0: 4 hits"));
+        assert_eq!(command("thunder + nosuch / aero", Some(1)), "!no attack named 'thunder + nosuch'\n");
     }
 }

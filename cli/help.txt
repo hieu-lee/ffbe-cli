@@ -78,7 +78,9 @@ Fight:
  turn PLACE=SKILL[@FRAME][>ALLY] ..   one turn of a battle as you planned it: turn 1=Chainsaw 2=atk '3=Cura>1'
               4=def '5=finish Rockbreaker'. PLACE = 1-6 as the units stand on the screen, also ALLY; SKILL =
               the start of its row in the menu, lb, esper, atk, def, or item NAME; quote what has a space or
-              >; not a skill with several picks (Dualcast): set those by hand. Sets and checks every command
+              >. Two spells of a unit with Dual Black Magic or the like: '5=Thundaga+Drain', also with
+              finish; >ALLY = for the one that is for an ally. 5=? = leave the command that you have set by
+              hand (other skills with several picks), and only tap the unit. Sets and checks every command
               before the first unit acts; skills of the last time come back with one tap on reload, so the
               same turn in the next wave is quick; who is not named does not act. FRAME = when the unit is
               tapped, as for x: for all who do not defend, or for none. Then the attacks chain: what deals no
@@ -124,18 +126,19 @@ Make units and parties stronger:
 
 Plan an attack:
  chain A / B x2 ..   best tap frames for `x` to chain 2-6 attacks (ability, LB, magic, or a unit's normal
-              attack, `unit A` if an ability has its name; x2 = cast twice), with hits and damage multipliers;
-              `finish C +200` = C has to land on the top of the chain, its chaincap is 200; `C @566` = its
-              first hit comes 566 frames after the tap (from `hits`), for a `~`
+              attack, `unit A` if an ability has its name; x2 = cast twice, `A + B` = two casts of one unit
+              in one turn), with hits and damage multipliers; `finish C +200` = C has to land on the top of
+              the chain, its chaincap is 200; `C @566` = its first hit comes 566 frames after the tap (from
+              `hits`), for a `~`
  sim ENEMY [hp=N] [def=-20] [spr=-20] / UNIT ATK [L80] SKILL [killer=50] / finish UNIT ..   what a turn takes
               from an enemy, before it is played: frames, damage of each with the chain, and what is left. ATK
               = the ATK or MAG on the unit's page, whichever the skill uses; L60 if left out, it also tells
               whose form's burst `lb` is; SKILL = its name, lb or atk. def=-20 = after a break, def=30 = the
               stat itself, for an enemy that the tables lack. Then, for FFBE ReVision, whether poison works on
               it. sim real 66000 = what it took: later sums are corrected by the last five; `turn` notes that
-              itself for units whose page was open since their gear changed. SKILL x2 = with a weapon in each
-              hand (at most: each strike has less ATK); 212/71 = ATK/MAG for a hybrid skill; ? = not in the
-              sum
+              itself for units whose page was open since their gear changed. Thundaga+Drain = two spells in
+              one turn, as for `turn`. SKILL x2 = with a weapon in each hand (at most: each strike has less
+              ATK); 212/71 = ATK/MAG for a hybrid skill; ? = not in the sum
  opt RACES UNIT / UNIT / ...   burst setup for 5-6 maxed units, with the best owned gear; opt help for
               constraints
 

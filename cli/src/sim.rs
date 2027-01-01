@@ -354,7 +354,7 @@ mod tests {
 
     #[test]
     fn poison_is_told_for_the_game_where_it_takes_a_tenth() {
-        std::fs::write(cached("skill-lists"), "#Edgar 1996\nbio blaster deal dark damage and chance of poisoning all enemies mp 12\npoison poison one enemy mp 4 black 2\n#Rosa 9\npoisona cure poison for one ally mp 3 white 1\n").unwrap();
+        std::fs::write(cached("skill-rows"), "#Edgar 1996\nbio blaster deal dark damage and chance of poisoning all enemies mp 12\npoison poison one enemy mp 4 black 2\n#Rosa 9\npoisona cure poison for one ally mp 3 white 1\n").unwrap();
         let (s, _) = game(&[]);
         let m = |poison| Monster { name: String::new(), hp: 2_000_000, def: 1.0, spr: 1.0, res: String::new(), poison: Some(poison) };
         for (poison, told) in [(0, "poison: takes 200,000 a turn, a tenth of its HP. By Edgar (bio blaster, poison)"), (30, "poison: takes 200,000 a turn, a tenth of its HP, but it resists 30%. By Edgar (bio blaster, poison)"), (100, "poison: does not work on it")] {

@@ -1132,9 +1132,10 @@ fn foes() -> Vec<Foe> {
 }
 
 /// What each unit of the party holds, and what the button "reload" may give it, by either note of the game about its last
-/// command: "1996 0  | 3 Auto Crossbow | 3 Auto Crossbow", after its HP (its maximum is known only without gear). The number tells the kind: 0 attack, 1 guard, 2 magic,
-/// 3 ability, 4 item, 5 esper, 6 limit burst. (BattleUnit::getReserveCmdID and getReserveSkillID, PlayerUnit::
-/// getOriginalLastCmdId and getOriginalLastSkillId, getLastCmdId and getLastSkillId)
+/// command: "1996 0  | 3 Auto Crossbow | 3 Auto Crossbow", after its HP (its maximum is known only without gear).
+/// Two casts of one turn: "2 Thundaga && Drain". The number tells the kind: 0 attack, 1 guard, 2 magic, 3 ability, 4 item, 5 esper,
+/// 6 limit burst. (BattleUnit::getReserveCmdID and getReserveSkillID, PlayerUnit::getOriginalLastCmdId and getOriginalLastSkillId,
+/// getLastCmdId and getLastSkillId)
 fn held(units: &[u64], db: &data::Db) -> String {
     let command = |unit: u64, [kind, id]: [u64; 2]| {
         let (kind, id) = (rd::<i32>(unit + kind)?, rd::<i32>(unit + id)?.to_string());
@@ -1147,6 +1148,23 @@ fn held(units: &[u64], db: &data::Db) -> String {
         let term = p(unit + 0xfd0);
         if rd::<[u32; 4]>(term + 0x30).is_some_and(|ids| ids != [0; 4]) || p(term + 0x48) != 0 {
             all[0] = "3 ".into();
+        }
+        // Two or more casts of one turn, and those of the last one, which "reload" gives: MultiActionData with its kind and skill.
+        // (BattleUnit::getMultiActionList, getLastMultiActionList)
+        let casts = |list: u64| -> Option<String> {
+            let list = p(p(unit + list) + 0x30);
+            let n = rd::<u32>(list).filter(|n| (2..=12).contains(n))?;
+            let each: Vec<String> = (0..u64::from(n)).map(|i| command(p(p(list + 0x10) + 8 * i), [0x24, 0x28])).collect::<Option<_>>()?;
+            let (kind, _) = each[0].split_once(' ')?;
+            let names: Option<Vec<&str>> = each.iter().map(|c| c.split_once(' ').filter(|c| c.0 == kind).map(|c| c.1)).collect();
+            // A spell with an ability has no such name.
+            Some(names.map_or("3 ".into(), |names| format!("{kind} {}", names.join(chain::AND))))
+        };
+        let skill = |c: &str| c.starts_with("2 ") || c.starts_with("3 ");
+        for (at, list) in [(0, 0x10c8), (1, 0x10d0), (2, 0x10d0)] {
+            if let Some(casts) = casts(list).filter(|_| skill(&all[at])) {
+                all[at] = casts;
+            }
         }
         Some(format!("{} {}\n", cipher(unit + 0x6c0), all.join(" | ")))
     };
@@ -3732,7 +3750,7 @@ mod tests {
     fn the_commands_of_the_units_are_told_with_their_names() {
         let g = data::tests::game("held");
         g.write("data/static/text_decoded/F_TEXT_ABILITY_NAME.ndjson", "{\"key\":\"MST_ABILITY_NAME_13\",\"v\":[\"Chainsaw\"]}\n");
-        g.write("data/static/text_decoded/F_TEXT_MAGIC_NAME.ndjson", "{\"key\":\"MST_MAGIC_NAME_13\",\"v\":[\"Fire\"]}\n");
+        g.write("data/static/text_decoded/F_TEXT_MAGIC_NAME.ndjson", "{\"key\":\"MST_MAGIC_NAME_13\",\"v\":[\"Fire\"]}\n{\"key\":\"MST_MAGIC_NAME_14\",\"v\":[\"Drain\"]}\n");
         let mut unit = vec![0u32; 0x1300 / 4];
         // HP: key, x, y with (y - x) ^ key.
         unit[0x6c0 / 4 + 4] = 50;
@@ -3750,6 +3768,23 @@ mod tests {
         let term = std::hint::black_box(&mut term);
         (term[0x38 / 4], term[0x48 / 4]) = (0, 40);
         assert_eq!(told(&unit), "50 3  | 2 Fire | 6 \n", "several skills");
+        // Two casts of now, and those of the last time.
+        let long = |list: u64| [list as u32, (list >> 32) as u32];
+        let casts = [(2u32, 13u32), (2, 14), (3, 13)].map(|(kind, id)| {
+            let mut cast = [0u32; 16];
+            (cast[0x24 / 4], cast[0x28 / 4]) = (kind, id);
+            cast
+        });
+        let list = |of: &[usize]| of.iter().map(|i| casts[*i].as_ptr() as u64).collect::<Vec<u64>>();
+        let (two, mixed, one) = (list(&[0, 1]), list(&[0, 2]), list(&[1]));
+        let arrays = [&two, &mixed, &one].map(|l| [l.len() as u64, 4, l.as_ptr() as u64]);
+        let lists = arrays.each_ref().map(|a| [0, 0, 0, 0, 0, 0, a.as_ptr() as u64]);
+        let mut with = |now: usize, last: usize| {
+            unit[0x10c8 / 4..][..2].copy_from_slice(&long(lists[now].as_ptr() as u64));
+            unit[0x10d0 / 4..][..2].copy_from_slice(&long(lists[last].as_ptr() as u64));
+            told(&unit)
+        };
+        assert_eq!([with(0, 0), with(0, 1), with(1, 2)], ["50 2 Fire && Drain | 2 Fire && Drain | 6 \n", "50 2 Fire && Drain | 3  | 6 \n", "50 3  | 2 Fire | 6 \n"], "a burst is none of them, and one is not two");
     }
 
     #[test]

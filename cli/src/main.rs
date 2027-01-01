@@ -400,7 +400,9 @@ fn drawn(reply: &str) -> (Items, Option<f32>) {
 
 /// A row of the menu of a unit without what tells that it cannot be used now.
 fn row_of(label: &str) -> String {
-    [" (LB gauge low)", " (MP low)", " (can't evoke)"].iter().fold(label.trim_start_matches('~').to_string(), |l, why| l.replace(why, ""))
+    let label = [" (LB gauge low)", " (MP low)", " (can't evoke)"].iter().fold(label.trim_start_matches('~').to_string(), |l, why| l.replace(why, ""));
+    // Nor that it was taken already, by a skill that casts several: "+pick1".
+    if label.contains("+pick") { label.split(' ').filter(|w| !w.starts_with("+pick")).collect::<Vec<_>>().join(" ") } else { label }
 }
 
 /// The whole lists of skills that were read in the fight that is on.

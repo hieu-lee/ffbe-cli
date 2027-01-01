@@ -10,7 +10,7 @@ type Command = (i32, String);
 #[derive(Clone, Debug, PartialEq)]
 struct Held { now: Command, last: Vec<Command> }
 
-/// A line of the reply to `held`: "1996 0  | 3 Auto Crossbow | 3 Auto Crossbow".
+/// A line of the reply to `held`: "1996 0  | 3 Auto Crossbow | 3 Auto Crossbow", or "| 2 Thundaga && Drain" for two casts.
 fn line(l: &str) -> Option<(u32, Held)> {
     let (hp, commands) = l.split_once(' ')?;
     let mut all = commands.split(" | ").map(|c| c.split_once(' ').and_then(|(kind, name)| Some((kind.parse().ok()?, plain(name.trim()))))).collect::<Option<Vec<Command>>>()?.into_iter();
@@ -18,14 +18,18 @@ fn line(l: &str) -> Option<(u32, Held)> {
 }
 
 /// Whether a skill is for one of these: "ally", not "allies" or "magically".
-fn for_one(skill: &Skill, whom: &str) -> bool {
-    skill.text.split(|c: char| !c.is_alphabetic()).any(|w| w == whom)
+pub(super) fn for_one(text: &str, whom: &str) -> bool {
+    text.split(|c: char| !c.is_alphabetic()).any(|w| w == whom)
 }
 
-/// Whether a command is this skill of the menu. Not when another row begins like it too ("Fire", "Fire Breath"), nor when it is
-/// for one ally, as nobody knows for whom it was the last time.
+/// Whether a command is this skill of the menu, or these two: "thundara && drain". Not when another row begins like it too ("Fire",
+/// "Fire Breath"), nor when it is for one ally, as nobody knows for whom it was the last time.
 fn is(command: &Command, skill: &Skill, menu: &[Skill]) -> bool {
     let (kind, name) = command;
+    let (casts, names) = (skill.casts(), name.split(AND).collect::<Vec<_>>());
+    if casts.len() > 1 || names.len() > 1 {
+        return casts.len() == names.len() && casts.iter().zip(names).all(|(cast, name)| is(&(*kind, name.into()), cast, menu));
+    }
     let begins = |s: &Skill| !s.lb && !s.esper && s.text.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with(' '));
     let what = match kind {
         2 | 3 => begins(skill) && menu.iter().filter(|s| begins(s)).count() == 1,
@@ -33,7 +37,7 @@ fn is(command: &Command, skill: &Skill, menu: &[Skill]) -> bool {
         6 => skill.lb,
         _ => false,
     };
-    what && !for_one(skill, "ally")
+    what && !for_one(&skill.text, "ally")
 }
 
 impl Session {
@@ -56,7 +60,7 @@ impl Session {
     /// Whether a skill that a unit holds hits whom it should. One for one of several enemies may aim at another one than the
     /// one that is marked by now.
     fn aims(&self, skill: &Skill) -> bool {
-        !for_one(skill, "enemy") || enemies(&parse_screen(&self.screen)).len() < 2
+        !for_one(&skill.text, "enemy") || enemies(&parse_screen(&self.screen)).len() < 2
     }
 
     /// The units that hold the skill which is meant for them already. `held`: of each unit of the team.
@@ -183,6 +187,7 @@ mod tests {
         assert_eq!(other[0], "t 300 1540");
         assert_eq!(other[1..], ["s 100 1200 100 1050 200", "s 300 1200 300 1050 200", "s 100 1200 350 1200 200", "t 450 500", "x 100 1200 0 200 1200 0"], "only what is another one goes by the menu, and Rosa keeps no burst");
         assert!(input(["0 ", "0 ", "0 ", "3 Fire Breath"], SAWS, &["2=chainsaw@0"])[0].starts_with("s 200"), "what was set by hand stays");
+        assert_eq!(input(["0 ", "0 ", "3 Fire Breath", "0 "], SAWS, &["3=?@0", "2=chainsaw@0"]), ["s 200 1200 450 1200 200", "t 450 800", "x 300 1200 0 200 1200 0"], "also when it is said to stay");
         assert_eq!(input(["0 ", "1 ", "0 ", "0 "], SAWS, &["1=chainsaw@0", "2=def"])[0], "t 300 1540", "a guard from a turn that failed does not");
         assert_eq!(input(ATTACK, SAWS, &["1=atk@0", "2=chainsaw@0"])[..2], ["t 300 1540", "s 100 1200 100 1050 200"], "no skill where none is meant");
         assert_eq!(input(ATTACK, SAWS, &["1=fire breath@0"])[0], "s 100 1200 350 1200 200", "it would give nobody what is meant");

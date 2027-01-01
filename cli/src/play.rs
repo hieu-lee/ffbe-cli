@@ -225,6 +225,32 @@ fn enemies(items: &Items) -> Vec<Enemy> {
 #[derive(Clone, Debug, PartialEq)]
 struct Skill { text: String, lb: bool, esper: bool, mp: u32, magic: String }
 
+/// Between the rows of two casts of one unit in one turn.
+const AND: &str = " && ";
+
+impl Skill {
+    /// Two casts, which count as one skill. They need a row of the menu that allows them (`doubles`).
+    fn both(a: &Skill, b: &Skill) -> Skill {
+        Skill { text: format!("{}{AND}{}", a.text, b.text), lb: false, esper: false, mp: a.mp + b.mp, magic: a.magic.clone() }
+    }
+
+    fn casts(&self) -> Vec<Skill> {
+        self.text.split(AND).filter_map(skill).collect()
+    }
+
+    /// Of which kinds of magic this skill lets its unit use two in one turn: "enable white or green magic to be used twice ..". No
+    /// kind = of any.
+    fn doubles(&self) -> Option<Vec<&str>> {
+        let before = self.text.split_once("twice in one turn")?.0.rsplit_once(" magic ")?.0;
+        Some(before.rsplit(|c: char| !c.is_alphabetic()).take_while(|w| !["enable", "use"].contains(w)).filter(|w| !["", "or", "and"].contains(w)).collect())
+    }
+
+    /// Whether it lets its unit use both of them.
+    fn allows(&self, a: &Skill, b: &Skill) -> bool {
+        self.doubles().is_some_and(|kinds| [a, b].iter().all(|s| !s.magic.is_empty() && (kinds.is_empty() || kinds.contains(&&*s.magic))))
+    }
+}
+
 fn skills(items: &Items) -> Vec<Skill> {
     entries(items).into_iter().map(|e| e.1).collect()
 }
@@ -262,7 +288,7 @@ fn skill(label: &str) -> Option<Skill> {
     // The kind of a spell stands behind what is left of a row that was cut at the edge of the list.
     let cut = text.rmatch_indices(' ').nth(1).is_some_and(|(at, _)| is_kind(&text[at + 1..]));
     let esper = !lb && !cut && !text.contains(" mp ") && ["enem", "allies", "ally"].iter().any(|w| text.contains(w));
-    (lb || esper || mp > 0).then(|| Skill { lb, esper, mp, magic: cost.next().filter(|k| KINDS.contains(k)).unwrap_or("").into(), text })
+    (lb || esper || mp > 0 || text.contains("twice in one turn")).then(|| Skill { lb, esper, mp, magic: cost.next().filter(|k| KINDS.contains(k)).unwrap_or("").into(), text })
 }
 
 /// The menus as they are kept between quests: the name of a unit after '#', then its skills. A unit
@@ -281,8 +307,9 @@ fn menus_kept(text: &str) -> HashMap<String, Vec<Skill>> {
     text.split('#').filter_map(one).collect()
 }
 
-/// Where they are kept. An older file "menus" has only the first page of each, and "skills" some with the kind of another spell.
-const KEPT: &str = "skill-lists";
+/// Where they are kept. An older file "menus" has only the first page of each, "skills" some with the kind of another spell, and
+/// "skill-lists" no skill for two casts.
+const KEPT: &str = "skill-rows";
 
 fn kept_menus() -> HashMap<String, Vec<Skill>> {
     menus_kept(&std::fs::read_to_string(cached(KEPT)).unwrap_or_default())
@@ -349,7 +376,7 @@ impl Need {
             Need::Magic(kind) => !s.magic.is_empty() && s.magic.starts_with(kind.as_str()),
             Need::Element(e) => !s.esper && deals(&s.text, e),
             // "blizzard" of "blizzard ice damage ..", but not "fire" of "fira fire damage ..".
-            Need::Skill(name) => s.text.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with(' ')),
+            Need::Skill(name) => !s.text.contains("twice in one turn") && s.text.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with(' ')),
         }
     }
 }
@@ -508,6 +535,12 @@ fn tactic(team: &[Fighter], menus: &HashMap<String, Vec<Skill>>, foes: &[Enemy],
         }
     }
     plan
+}
+
+/// Twice the spell that this unit shall use, when it has a skill for that and the MP.
+fn doubled(f: &Fighter, menus: &HashMap<String, Vec<Skill>>, goals: &[String], skill: Skill) -> Skill {
+    let can = menus.get(&f.name).is_some_and(|menu| menu.iter().any(|row| row.allows(&skill, &skill) && !banned(goals, row)));
+    if can && hits(&skill) && skill.mp * 2 <= f.mp { Skill::both(&skill, &skill) } else { skill }
 }
 
 /// Who fills the gauge of the espers, with what: each hit on each enemy can give an orb, however weak
@@ -1661,7 +1694,7 @@ impl Session {
             self.fill(q, &mut team);
         } else {
             let plan = if tough { tactic(&team, &q.menus, &foes, turn, &tactics) } else { light(&team, &q.menus, &tactics, many) };
-            let skills = chosen(&team, &q.menus, plan);
+            let skills = chosen(&team, &q.menus, plan).into_iter().map(|(i, s)| (i, if tough { doubled(&team[i], &q.menus, &tactics, s) } else { s })).collect::<Vec<_>>();
             let held = self.reload(q, &team, &skills, &[]);
             for (i, skill) in skills {
                 if self.calm() && !held.contains(&i) {
@@ -1976,16 +2009,46 @@ impl Session {
 
     /// Choose a skill in the menu of a unit, and the ally for whom it is.
     fn prepare(&mut self, q: &mut Quest, f: &Fighter, skill: &Skill) -> bool {
-        let there = self.choose(q, f, skill).is_ok();
+        let there = self.choose(q, f, skill, None).is_ok();
         if there {
             self.ally(&skill.text);
         }
         there
     }
 
-    /// Tap a skill in the menu of a unit. A menu that has it no more is forgotten, to be read anew.
-    fn choose(&mut self, q: &mut Quest, f: &Fighter, skill: &Skill) -> Result<(), &'static str> {
+    /// Tap a skill in the menu of a unit, or both of two casts. A menu that has it no more is forgotten, to be read anew. `to`: whom
+    /// the first cast is for, when the game asks before the second one.
+    fn choose(&mut self, q: &mut Quest, f: &Fighter, skill: &Skill, to: Option<(f32, f32)>) -> Result<(), &'static str> {
+        let casts = skill.casts();
+        let [a, b] = &casts[..] else {
+            self.menu(f.at);
+            return self.tap_row(q, f, skill);
+        };
+        let row = q.menus.get(&f.name).and_then(|menu| menu.iter().find(|row| row.allows(a, b))).cloned().ok_or("it has no skill that lets it use both in one turn")?;
         self.menu(f.at);
+        let taken = self.tap_both(q, f, [&row, a, b], to);
+        if taken.is_err() {
+            self.back_to_field(); // half of it is no command
+        }
+        taken
+    }
+
+    fn tap_both(&mut self, q: &mut Quest, f: &Fighter, [row, a, b]: [&Skill; 3], to: Option<(f32, f32)>) -> Result<(), &'static str> {
+        self.tap_row(q, f, row)?;
+        self.tap_row(q, f, a)?;
+        if asks_whom(&self.screen) {
+            self.tap(to.ok_or("for whom is the first one? Mark the enemy before, or write >PLACE for an ally")?);
+            if asks_whom(&self.screen) {
+                return Err("the first one cannot be used on that one");
+            }
+        }
+        self.tap_row(q, f, b)?;
+        self.leave_menu();
+        if unit_menu(&self.screen) { Err("it did not take both of them") } else { Ok(()) }
+    }
+
+    /// Find a skill in the open menu of a unit, and tap it.
+    fn tap_row(&mut self, q: &mut Quest, f: &Fighter, skill: &Skill) -> Result<(), &'static str> {
         let mut why = "it cannot be chosen now, for example for want of MP";
         // The rows can be drawn before the game has looked what the unit can use.
         for again in [false, true] {
@@ -2305,6 +2368,22 @@ mod tests {
     }
 
     #[test]
+    fn a_spell_is_cast_twice_where_a_skill_allows_it() {
+        let menu = |row: &str| skills(&items(&["mp 99", "Blizzara Ice damage to all enemies mp 9 black 3", "Kick Damage all enemies mp 9", "Cura Restore HP for all allies mp 7 white 3", row]));
+        let with = |row: &str, mp: u32, goal: &str, skill: usize| {
+            let team = fighters(&items(&[&format!("Sakura LB0% 1756/1756 {mp} cmd=attack")]));
+            let menus = HashMap::from([("Sakura 1756".to_string(), menu(row))]);
+            doubled(&team[0], &menus, &[goal.to_string()], menus["Sakura 1756"][skill].clone()).casts().len()
+        };
+        let dual = "Dual Black Magic Enable black magic to be used twice in one turn mp 0";
+        assert_eq!([with(dual, 18, "", 0), with(dual, 17, "", 0), with(dual, 99, "", 1), with(dual, 99, "", 2)], [2, 1, 1, 1], "no MP, no spell, no attack");
+        assert_eq!(["Dual White Magic Use white magic twice in one turn mp 0", "Dualcast Enable magic to be used twice in one turn mp 0", "Dual Blue Magic Use blue magic twice in one turn mp 0", "Rage Use blood abilities twice in one turn mp 0", "Dual Magic Enable specific magic to be used twice in one turn mp 0", "Dual Arts Enable black or green magic to be used twice in one turn mp 0", "Dual Arts Enable white, black, and green magic to be used twice in one turn mp 0"]
+            .map(|row| with(row, 99, "", 0)), [1, 2, 1, 1, 1, 2, 2]);
+        let uses = |name: &str, row: &str| Need::Skill(name.into()).met(&skill(row).unwrap());
+        assert!(!uses("dualcast", "Dualcast Enable magic to be used twice in one turn mp 0") && !uses("rage", "Rage Use blood abilities twice in one turn mp 0"), "by itself it does nothing");
+    }
+
+    #[test]
     fn an_ally_who_is_down_or_stone_is_brought_back() {
         let menu = |l: &[&str]| skills(&items(&[&["mp 99"], l].concat()));
         let menus = HashMap::from([
@@ -2508,6 +2587,7 @@ mod tests {
             asked.borrow_mut().clear();
             assert!(s.prepare(&mut q, &team[0], skill) && [tap, page].iter().all(|what| asked.borrow().iter().any(|a| a.contains(what))), "{page} to {tap}");
         }
+        assert_eq!(super::skill("Fire Fire damage to one enemy mp 3 black 1 +pick1 +pick2"), super::skill("Fire Fire damage to one enemy mp 3 black 1"), "taken already");
         // At the edge of the list: the kind of a row that is cut off, and the MP of the unit in the middle of one.
         let edge = |rows: &str| skills(&parse_screen(&format!("BattleAbilityMenuScene 900 1600\n0 450 200 mp 147\n{rows}"))).into_iter().map(|s| (s.text, s.magic)).collect::<Vec<_>>();
         assert_eq!(edge("1 450 400 Auto Crossbow Damage all enemies mp 3\n2 180 520 green 3\n"), [("auto crossbow damage all enemies mp 3".into(), "".into())]);
@@ -2564,7 +2644,7 @@ mod tests {
                 }
             });
             let team = fighters(&parse_screen(battle));
-            let chosen = s.choose(&mut Quest::new("", Vec::new()), &team[0], &stonga);
+            let chosen = s.choose(&mut Quest::new("", Vec::new()), &team[0], &stonga, None);
             let tapped = asked.borrow().iter().any(|a| a.contains("t 450 900"));
             (chosen, tapped)
         };
@@ -2719,7 +2799,7 @@ mod tests {
     #[test]
     fn a_plan_tells_of_poison_for_who_has_to_fall_in_a_certain_way() {
         std::fs::write(cached("monsters"), "#ochu\n7 monster Ochu\nL1 hp90 def1 spr1\nL9 hp9000 def1 spr1\n#golem\n8 monster Iron Golem\nL1 hp90 def1 spr1\n").unwrap();
-        std::fs::write(cached("skill-lists"), "").unwrap();
+        std::fs::write(cached(KEPT), "").unwrap();
         let goals = ["defeat ochu with a limit burst", "defeat golem with magic", "use magic"].map(String::from);
         let (mut s, _) = crate::fake::game("", |_| panic!("it knows them"));
         assert!(s.poison_of(&goals).is_empty(), "only in FFBE ReVision");

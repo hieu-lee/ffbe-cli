@@ -1560,7 +1560,25 @@ fn attack_in<T>(root: &str, q: &str, decode: impl Fn(&str) -> Option<T>) -> Opti
         tags.iter().flat_map(|tag| search(&db, q, kind(tag), &|id| roster.contains(id))).collect()
     };
     found.sort_by_key(|m| m.rank.0); // stable: the better match first, then the kinds in this order
-    found.iter().find_map(|m| Some((format!("{} {} {}", m.id, m.kind.tag, m.name), decode(&db.mst(m.kind.mst.0, m.kind.mst.1).get(&m.id))?)))
+    found.iter().find_map(|m| decoded(&db, m, &decode))
+}
+
+fn decoded<T>(db: &Db, m: &Match, decode: impl Fn(&str) -> Option<T>) -> Option<(String, T)> {
+    Some((format!("{} {} {}", m.id, m.kind.tag, m.name), decode(&db.mst(m.kind.mst.0, m.kind.mst.1).get(&m.id))?))
+}
+
+/// What `attack` tells, for the spell of just this name; some abilities have it too.
+pub fn spell<T>(name: &str, decode: impl Fn(&str) -> Option<T>) -> Option<(String, T)> {
+    let db = Db::kept(&root());
+    search(&db, name, kind("magic"), &|_| false).iter().filter(|m| m.name.eq_ignore_ascii_case(name.trim())).find_map(|m| decoded(&db, m, &decode))
+}
+
+/// Whether the game itself tells when the unit begins with its next cast after this one of what `attack` found: a spell, or a skill of
+/// a chain family (ChainGroupDetailMstList). See `chain::RECOVERY`.
+pub fn paced(found: &str) -> bool {
+    let mut words = found.split(' ');
+    let (id, kind) = (words.next().unwrap_or(""), words.next());
+    kind == Some("magic") || !Db::kept(&root()).mst("CHAIN_FAMILY_DETAIL", "ULAYukCb").get(id).is_empty()
 }
 
 /// `board STARS CP (0,1)(1,1).. / ESPER [/ GOAL]`: the ways over the board of an esper of which the game has shown so much, as

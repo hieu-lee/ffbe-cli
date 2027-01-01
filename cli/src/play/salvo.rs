@@ -111,7 +111,7 @@ pub(super) fn spoken(skill: Option<&Skill>, unit: &str) -> String {
     match skill {
         None => format!("unit {unit}"),
         Some(skill) if skill.esper => String::new(),
-        Some(skill) => format!("row {}", spelled(&skill.text)),
+        Some(skill) => skill.text.split(AND).map(|cast| format!("row {}", spelled(cast))).collect::<Vec<_>>().join(AND),
     }
 }
 

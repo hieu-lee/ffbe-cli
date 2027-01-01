@@ -181,6 +181,13 @@ it acts at once, outside the chain. When a
 command cannot be set, nobody acts. When `reload` gives somebody the skill that is meant, `turn` and `play` tap it first and set only
 what is still another one by the menus; the game tells by number what each unit holds, so nothing is taken for granted.
 
+A unit with a skill like Dual Black Magic casts two spells: `ffbe turn '5=Thundaga+Thundaga'`, `'5=finish Thundara+Drain'`. Both
+count in the frames and in the sum: the second one starts 53 frames after the first, as the game holds a unit for 40 after a spell
+and takes 13 to begin. A spell for one enemy goes to the one that is marked, one for an ally to the `>PLACE`, also when both are.
+`sim Golem / Sakura 170 L80 Thundaga+Drain` and `chain Thundaga + Drain / Firaga` know such pairs too, and `play` casts its spell
+twice against tough enemies. `5=?` leaves the command that a unit holds, as you have set it by hand, and only taps the unit, at
+once or at its `@FRAME`; an attack or a defence that it holds counts as `atk` or `def`.
+
 `ffbe sim hp=66000 def=25 spr=25 / Edgar 212 lb / Shantotto 136 lb / Edgar 126 lb / finish Kefka 168 L80 lb` tells before a turn what it takes:
 
 ```

@@ -684,7 +684,10 @@ pub fn blows(line: &str) -> Vec<Blow> {
         let after = |word: &str| number(effect.split_once(word)?.1);
         // The number that stands first, and what it is of ATK and of MAG: half of "hybrid x2" each, and "ATK x1/MAG x1" is halved already.
         let hybrid = || after("hybrid x").map(|x| (x, x / 2.0, x / 2.0)).or_else(|| Some((after(" ATK x")?, after(" ATK x")?, after("/MAG x")?)));
-        let (told, atk, mag) = after("phys x").map(|x| (x, x, 0.0)).or_else(|| after("mag x").map(|x| (x, 0.0, x))).or_else(hybrid)?;
+        // "[MAG-Based] mag Damage: 80, HP Absorption: 30% of damage dealt"
+        let drains = |word: &str| after(word).map(|x| x / 100.0);
+        let (told, atk, mag) = after("phys x").or_else(|| drains(" phys Damage: ")).map(|x| (x, x, 0.0))
+            .or_else(|| after("mag x").or_else(|| drains(" mag Damage: ")).map(|x| (x, 0.0, x))).or_else(hybrid)?;
         let other = ["DEF phys", "SPR mag", "DEF-based", "SPR-based"].iter().any(|w| effect.contains(w));
         // "phys x1 each, 4 attacks", "4-6 attacks"
         let count = effect.split_once(" each, ").and_then(|e| e.1.split(' ').next()).map_or(1.0, |n| {
@@ -812,6 +815,9 @@ mod tests {
         assert_eq!(blows("9MP; 1 enemy: hybrid x2"), [Blow { atk: 1.0, mag: 1.0, elems: vec![], other: false }]);
         assert_eq!(round("900LB; 1 enemy: phys x2 9hit; L1: other effects"), 1.3);
         assert_eq!(round("7MP; allies: HP+600"), 0.0);
+        assert_eq!(blows("5MP; 1 enemy: [MAG-Based] mag Damage: 80, HP Absorption: 30% of damage dealt"), [Blow { atk: 0.0, mag: 0.8, elems: vec![], other: false }]);
+        assert_eq!(round("12MP; 1 enemy: phys x1.4; [ATK-Based] phys Damage: 80, HP Absorption: 30% of damage dealt"), 2.2);
+        assert_eq!(round("10MP; 1 enemy: [MAG-Based] MP Damage (mag): 30, MP Absorption: 30% of damage dealt"), 0.0);
         let burst = blows("1200LB; enemies: mag x3 ice/lightning; fire-20% res 3t; L1: x2");
         assert_eq!(burst, [Blow { atk: 0.0, mag: 2.0, elems: vec![1, 2], other: false }]);
         assert_eq!([round("16MP; enemies: phys x1 each, 4 attacks"), round("16MP; enemies: phys x1.2 each, 4-6 attacks")], [4.0, 6.0]);

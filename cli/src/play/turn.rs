@@ -11,9 +11,11 @@ const ENEMIES: Duration = Duration::from_secs(40);
 enum What {
     Attack,
     Guard,
-    /// The start of its row in the menu, "lb", or "esper".
+    /// The start of its row in the menu, "lb", or "esper"; of two casts both: "thundara+drain".
     Skill(String),
     Item(String),
+    /// What it holds already, set by hand.
+    Held,
 }
 
 /// What one unit does: "3=finish Rockbreaker@22", "2=Cura>4". Places count from 1, in the order of the screen.
@@ -59,10 +61,11 @@ fn part(word: &str) -> Result<Part, String> {
         "" => return Err(wrong()),
         "atk" | "attack" => What::Attack,
         "def" | "defend" | "guard" => What::Guard,
+        "?" => What::Held,
         name => name.strip_prefix("item ").map_or_else(|| What::Skill(name.into()), |item| What::Item(item.trim().into())),
     };
-    if ally.is_some() && [What::Attack, What::Guard].contains(&what) {
-        return Err(format!("turn: '{word}': an attack or a defence has no target behind '>': tap the enemy first"));
+    if ally.is_some() && [What::Attack, What::Guard, What::Held].contains(&what) {
+        return Err(format!("turn: '{word}': an attack, a defence, or what a unit holds has no target behind '>': tap the enemy first"));
     }
     Ok(Part { place: place(at)?, what, frame, ally, finish })
 }
@@ -95,6 +98,7 @@ fn said(what: &What) -> String {
         What::Guard => "def".into(),
         What::Skill(name) => name.clone(),
         What::Item(name) => format!("item {name}"),
+        What::Held => "?".into(),
     }
 }
 
@@ -115,8 +119,19 @@ fn begins(row: &str, name: &str) -> bool {
     row.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
-/// The skill of a unit that is meant by the start of its row.
+/// The names of two casts: "thundara+drain". Not "barrage +2", nor the end of the row of a limit burst, nor three.
+fn two(name: &str) -> Option<(&str, &str)> {
+    let (a, b) = name.split_once('+').map(|(a, b)| (a.trim(), b.trim()))?;
+    (!a.is_empty() && b.starts_with(|c: char| c.is_alphabetic()) && !b.contains('+') && !b.eq_ignore_ascii_case("lb")).then_some((a, b))
+}
+
+/// The skill of a unit that is meant by the start of its row, or both of two casts.
 fn meant(name: &str, menu: &[Skill]) -> Result<Skill, String> {
+    if let Some((a, b)) = two(name).filter(|_| !menu.iter().any(|s| begins(&s.text, name))) {
+        let (a, b) = (meant(a, menu)?, meant(b, menu)?);
+        let row = menu.iter().any(|row| row.allows(&a, &b));
+        return if row { Ok(Skill::both(&a, &b)) } else { Err("it has no skill like Dual Black Magic that lets it use both in one turn".into()) };
+    }
     let fit: Vec<&Skill> = menu.iter().filter(|s| match name {
         "lb" => s.lb,
         "esper" => s.esper,
@@ -152,6 +167,14 @@ fn command(items: &Items, at: (f32, f32)) -> Option<&str> {
     items.iter().find(|i| (i.1, i.2) == at)?.3.rsplit_once(" cmd=").map(|c| c.1)
 }
 
+/// Whom a skill of this part is for, when the game asks. `pair`: it is one of two, and only one for an ally goes to that of the part.
+fn target(p: &Part, team: &[Fighter], foe: Option<(f32, f32)>, text: &str, pair: bool) -> Option<(f32, f32)> {
+    let ally = p.ally.filter(|_| !pair || held::for_one(text, "ally")).map(|a| team[a - 1].at);
+    // A burst for all allies can ask too: then any of them will do.
+    let all = Some(team[p.place - 1].at).filter(|_| text.contains("all allies") && !["enem", "one ally"].iter().any(|w| text.contains(w)));
+    ally.or(all).or(foe.filter(|_| text.contains("enem")))
+}
+
 impl Session {
     /// Do this turn, tell what it did, and wait until the next one.
     pub fn planned_turn(&mut self, words: &[&str]) {
@@ -167,14 +190,23 @@ impl Session {
         if !self.screen.split(' ').next().is_some_and(|scene| scene.contains("Battle")) || team.is_empty() || self.screen.contains('»') {
             return Err("turn: no battle waits for commands".into());
         }
-        let parts = parts(words, &team)?;
+        let mut parts = parts(words, &team)?;
+        for p in parts.iter_mut().filter(|p| p.what == What::Held) {
+            let held = command(&items, team[p.place - 1].at).unwrap_or("");
+            match held {
+                "" => return Err(format!("turn: {} holds no command that could stay", called(&team, p.place))),
+                _ if held.starts_with("attack") => p.what = What::Attack,
+                _ if held.starts_with("def") => p.what = What::Guard,
+                _ => {}
+            }
+        }
         let foes = enemies(&items);
         let alone = foes.len() == 1;
         let foe = foes.iter().find(|e| e.target).map(|e| e.at);
         // An attack without a target goes to the only one.
         let enemy = foes.into_iter().find(|e| alone || e.target);
         let known: Vec<(usize, Skill)> = parts.iter().filter_map(|p| Some((p.place - 1, known(q, p, &team)?))).collect();
-        let held = self.reload(q, &team, &known, &parts.iter().map(|p| p.place - 1).collect::<Vec<_>>());
+        let held = self.reload(q, &team, &known, &parts.iter().filter(|p| p.what != What::Held).map(|p| p.place - 1).collect::<Vec<_>>());
         // Who needs no menu gets the command at once with the others; `order` looks whether all have it.
         for p in &parts {
             let f = &team[p.place - 1];
@@ -245,15 +277,18 @@ impl Session {
         let f = &team[p.place - 1];
         let at = f.at;
         let now = |s: &Session| command(&parse_screen(&s.screen), at).unwrap_or("none").to_string();
+        let pair = |s: &Option<Skill>| s.as_ref().is_some_and(|s| s.casts().len() > 1);
         let (skill, text) = match &p.what {
             What::Attack | What::Guard => {
                 let want = if p.what == What::Attack { "attack" } else { "def" };
                 let held = now(self);
                 return if held.starts_with(want) { Ok(None) } else { Err(format!("it holds the command '{held}'")) };
             }
+            What::Held => return Ok(None),
             What::Skill(name) => {
-                let skill = self.choose_named(q, f, name)?;
-                let text = skill.text.clone();
+                let skill = self.choose_named(q, p, team, foe, name)?;
+                // What the game asks now is about the last one.
+                let text = skill.casts().pop().map_or(String::new(), |last| last.text);
                 (Some(skill), text)
             }
             What::Item(name) => {
@@ -275,11 +310,8 @@ impl Session {
         self.leave_menu();
         self.close_libra(); // it shows the enemy as soon as it is chosen
         match (asks_whom(&self.screen), p.ally) {
-            (true, ally) => {
-                let ally = ally.map(|a| team[a - 1].at);
-                // A burst for all allies can ask too: then any of them will do.
-                let all = Some(at).filter(|_| text.contains("all allies") && !["enem", "one ally"].iter().any(|w| text.contains(w)));
-                let to = ally.or(all).or(foe.filter(|_| text.contains("enem")))
+            (true, _) => {
+                let to = target(p, team, foe, &text, pair(&skill))
                     .ok_or(if text.contains("enem") { "tap the enemy first: t NAME turn .." } else { "for whom? Write >PLACE behind it" })?;
                 self.tap(to);
                 self.leave_menu();
@@ -287,8 +319,9 @@ impl Session {
                     return Err("it cannot be used on that one".into());
                 }
             }
-            (false, Some(_)) => return Err("it asks for no target".into()),
-            (false, None) => {}
+            // The first of two casts can have been for that ally.
+            (false, Some(_)) if !pair(&skill) => return Err("it asks for no target".into()),
+            (false, _) => {}
         }
         match now(self).as_str() {
             "none" | "attack" => Err("it did not take the command".into()),
@@ -298,7 +331,8 @@ impl Session {
     }
 
     /// Tap the skill that begins so in the menu of a unit. The menus are those that `play` keeps.
-    fn choose_named(&mut self, q: &mut Quest, f: &Fighter, name: &str) -> Result<Skill, String> {
+    fn choose_named(&mut self, q: &mut Quest, p: &Part, team: &[Fighter], foe: Option<(f32, f32)>, name: &str) -> Result<Skill, String> {
+        let f = &team[p.place - 1];
         // A kept menu may be older than a new skill, or than the loss of one.
         for again in [false, true] {
             let known = q.menus.contains_key(&f.name);
@@ -312,7 +346,12 @@ impl Session {
                 }
                 Err(why) => return Err(why),
             };
-            match self.choose(q, f, &skill) {
+            let casts = skill.casts();
+            if casts.len() > 1 && p.ally.is_some() && !casts.iter().any(|c| held::for_one(&c.text, "ally")) {
+                return Err("neither of them is for an ally".into());
+            }
+            let first = target(p, team, foe, &casts[0].text, casts.len() > 1);
+            match self.choose(q, f, &skill, first) {
                 Ok(()) => return Ok(skill),
                 Err(why) if again || q.menus.contains_key(&f.name) => return Err(why.into()),
                 Err(_) => {}
@@ -706,5 +745,133 @@ mod tests {
         assert!(find("fire").unwrap_err().starts_with("several rows"));
         assert!(find("cur").unwrap_err().starts_with("it is not in the menu: fire fire damage"));
         assert_eq!((tap_frames("x @0 @22: 9 hits chain 8\nplanned for x1\n"), tap_frames("!bad command")), (Some((vec![0, 22], "9 hits chain 8")), None));
+    }
+    const DUAL: &str = "1 450 300 Thunder Lightning damage to one enemy mp 3 black 1\n2 450 400 Thundara Lightning damage to all enemies mp 9 black 2\n3 450 500 Cura Restore HP for one ally mp 7 white 3\n4 450 600 Steal Steal an item mp 4\n5 450 700 Dual Black Magic Enable black magic to be used twice in one turn mp 0\n6 450 800 Dualcast Enable magic to be used twice in one turn mp 0\n";
+
+    /// Two units, one with skills to cast two spells. `asks`: whom a spell for one is for; `held`: what it holds, as `held` tells it,
+    /// and what "reload" gives.
+    fn casters(asks: bool, held: [&'static str; 2]) -> (Session, crate::fake::Asked) {
+        let hp = HP.get();
+        let field = move |now: &str| format!("RbBattleScene 900 1600\n0 450 300 Golem {hp} +target\n1 100 1200 Sakura LB9% 700/700 90 cmd={}\n2 200 1200 Edgar LB9% 670/670 30 cmd=attack\n8 300 1540 reload\n", if now == "0 " { "attack" } else { "magic" });
+        // What it holds; whether the menu is open; the picks, of how many; who is asked for.
+        let state = std::cell::RefCell::new((held[0].to_string(), false, Vec::<String>::new(), 1, false));
+        crate::fake::game(&field(held[0]), move |cmd| {
+            let (now, open, picks, of, whom) = &mut *state.borrow_mut();
+            let name = |y: &str| DUAL.lines().find(|l| l.split(' ').nth(2) == Some(y)).map(|l| l.split(' ').nth(3).unwrap().to_string());
+            match cmd.strip_prefix("m;").unwrap_or(cmd).split(&[' ', ';']).collect::<Vec<_>>()[..] {
+                ["held"] => return format!("700 {now} | {} | 0 \n670 0  | 0  | 0 \n", held[1]),
+                ["ahead", "taps", ..] => return format!("{}\nx{}: 9 hits\ndeals 1 last @40\n", vec!["1 abi A"; cmd.split(" / ").count()].join(" / "), " @5".repeat(cmd.split(" / ").count())),
+                ["hits"] => return ONCE.into(),
+                ["t", "300", "1540", ..] => *now = held[1].into(),
+                ["s", "100", _, "350", ..] => (*open, *of) = (true, 1),
+                ["s", "100", ..] => *now = "0 ".into(),
+                ["t", "450", "700" | "800", ..] if *open => *of = 2,
+                ["t", "450", y, ..] if *open && !*whom => {
+                    picks.push(name(y).unwrap());
+                    *whom = asks && ["300", "500"].contains(&y);
+                }
+                ["t", ..] if *whom => *whom = false,
+                ["Key(4)", ..] => {
+                    (*open, *whom) = (false, false);
+                    picks.clear();
+                    *now = "0 ".into();
+                }
+                _ => {}
+            }
+            if *open && !*whom && picks.len() == *of {
+                (*now, *open) = (format!("2 {}", picks.join(AND)), false);
+                picks.clear();
+            }
+            let row = |l: &str| {
+                let (place, label) = l.split_at(l.match_indices(' ').nth(2).unwrap().0 + 1);
+                let grey = *of > 1 && ["Steal", "Dual"].iter().any(|n| label.starts_with(n));
+                let taken = if picks.first().is_some_and(|p| label.starts_with(&format!("{p} "))) { " +pick1" } else { "" };
+                format!("{place}{}{label}{taken}\n", if grey { "~" } else { "" })
+            };
+            match (*whom, *open) {
+                (true, _) => "BattleMagicTargetSelectScene 900 1600\n0 300 1200 LB5%\n".into(),
+                (_, true) => format!("BattleAbilityMenuScene 900 1600\n0 450 200 mp 90\n{}9 90 1500 list_return\n", DUAL.lines().map(row).collect::<String>()),
+                _ => field(now),
+            }
+        })
+    }
+
+    /// The taps and swipes of this turn, and how the solver was asked.
+    fn cast(asks: bool, held: [&'static str; 2], words: &[&str]) -> Result<Vec<String>, String> {
+        let (mut s, asked) = casters(asks, held);
+        s.do_turn(&mut dual(), words)?;
+        Ok(input(&asked))
+    }
+
+    fn dual() -> Quest {
+        let menu = skills(&parse_screen(&format!("BattleAbilityMenuScene 900 1600\n0 450 200 mp 90\n{DUAL}")));
+        Quest { menus: HashMap::from([("Sakura 700".to_string(), menu)]), ..Quest::new("", Vec::new()) }
+    }
+
+    fn input(asked: &crate::fake::Asked) -> Vec<String> {
+        asked.borrow().iter().flat_map(|a| a.split(';')).filter(|c| ["t", "s", "x", "taps"].contains(&c.split(' ').next().unwrap())).map(String::from).collect()
+    }
+
+    #[test]
+    fn play_casts_two_spells_too() {
+        let (mut s, asked) = casters(false, ["0 ", "0 "]);
+        let (mut q, team) = (dual(), fighters(&parse_screen(&s.screen)));
+        let thunder = q.menus["Sakura 700"][0].clone();
+        assert!(s.prepare(&mut q, &team[0], &Skill::both(&thunder, &thunder)));
+        assert_eq!(input(&asked), ["s 100 1200 350 1200 200", "t 450 700", "t 450 300", "t 450 300"]);
+        assert!(s.screen.contains("Sakura LB9% 700/700 90 cmd=magic"));
+        // By itself it does that against a strong enemy, and there only.
+        for (hp, both) in [("9000/9000", true), ("900/900", false)] {
+            HP.set(hp);
+            let (mut s, asked) = casters(false, ["0 ", "0 "]);
+            HP.set("900/900");
+            s.turn(&mut Quest { menus: [("Edgar 670".to_string(), Vec::new())].into_iter().chain(dual().menus).collect(), ..Quest::new("", Vec::new()) }, &Order::default());
+            let twice = ["t 450 700", "t 450 400", "t 450 400"];
+            assert_eq!(input(&asked).windows(3).any(|t| t == twice), both, "{hp}: {:?}", input(&asked));
+        }
+    }
+
+    #[test]
+    fn two_spells_are_cast_in_one_turn() {
+        let twice = ["s 100 1200 350 1200 200", "t 450 700", "t 450 400", "t 450 400"];
+        let row = "row thundara lightning damage to all enemies mp 9 black 2";
+        let all = cast(false, ["0 ", "0 "], &["1=finish Thundara+Thundara", "2=atk"]).unwrap();
+        assert_eq!(all, [&twice[..], &[&*format!("taps finish {row} && {row} / unit Edgar"), "x 100 1200 5 200 1200 5"]].concat());
+        let other = cast(true, ["0 ", "0 "], &["1=Thunder + Thundara@3"]).unwrap();
+        assert_eq!(other, ["s 100 1200 350 1200 200", "t 450 700", "t 450 300", "t 450 300", "t 450 400", "x 100 1200 3"], "the first one is for the enemy that is marked");
+        let mixed = cast(true, ["0 ", "0 "], &["1=thunder+cura@3>2"]).unwrap();
+        assert_eq!(mixed, ["s 100 1200 350 1200 200", "t 450 800", "t 450 300", "t 450 300", "t 450 500", "t 200 1200", "x 100 1200 3"], "white magic needs the other skill, and only that is for the ally");
+        // They are held already, or come back with one tap.
+        let held = "2 Thundara && Thundara";
+        assert_eq!(cast(false, [held, "0 "], &["1=thundara+thundara@0"]).unwrap(), ["x 100 1200 0"]);
+        assert_eq!(cast(false, ["0 ", held], &["1=thundara+thundara@0"]).unwrap(), ["t 300 1540", "x 100 1200 0"]);
+        assert_eq!(cast(false, ["0 ", held], &["1=thundara+thunder@0"]).unwrap()[0], twice[0], "another pair");
+        assert_eq!(cast(false, ["0 ", "2 Thundara"], &["1=thundara+thundara@0"]).unwrap()[0], twice[0], "one is not two");
+        assert_eq!(cast(false, ["0 ", held], &["1=thundara@0"]).unwrap(), [twice[0], "t 450 400", "x 100 1200 0"], "nor two one");
+        let wrong = |word: &str| cast(false, ["0 ", "0 "], &[word]).unwrap_err();
+        assert!(wrong("1=thundara+steal").contains("no skill like Dual Black Magic") && wrong("1=thundara+blizzara").contains("it is not in the menu") && wrong("1=thundara+thundara>2").contains("neither of them is for an ally"));
+    }
+
+    #[test]
+    fn half_of_two_spells_is_no_command() {
+        let (mut s, _) = casters(true, ["0 ", "0 "]);
+        let team = fighters(&parse_screen(&s.screen));
+        let error = s.order(&mut Quest::new("", Vec::new()), &part("1=cura+thundara").unwrap(), &team, None).unwrap_err();
+        assert!(error.starts_with("for whom is the first one?") && s.screen.contains("Sakura LB9% 700/700 90 cmd=attack\n"), "{error}: {}", s.screen);
+    }
+
+    #[test]
+    fn what_was_set_by_hand_stays_and_is_tapped() {
+        assert_eq!(cast(false, ["2 Thunder && Thunder", "2 Thundara"], &["1=?", "2=atk"]).unwrap(), ["taps unit Edgar", "x 100 1200 0 200 1200 5"]);
+        assert_eq!(cast(false, ["2 Thunder", "0 "], &["1=?@7", "2=atk@0"]).unwrap(), ["x 100 1200 7 200 1200 0"]);
+        assert_eq!(cast(false, ["0 ", "0 "], &["1=?", "2=atk"]).unwrap()[0], "taps unit Sakura / unit Edgar", "an attack chains");
+        assert!(cast(false, ["2 Thunder", "0 "], &["1=finish ?", "2=atk"]).unwrap_err().contains("no attack whose hits are known"));
+        assert!(part("1=?>2").is_err());
+    }
+
+    #[test]
+    fn a_plus_stands_between_two_spells() {
+        assert_eq!(["thundara+drain", "thundara + drain", "barrage +2", "king of machines damage all enemies +lb", "+lb", "cura", "fire+fire+fire"].map(two), [Some(("thundara", "drain")), Some(("thundara", "drain")), None, None, None, None, None]);
+        assert!(is_part("5=Thundaga+Thundaga") && is_part("5=?"));
     }
 }
