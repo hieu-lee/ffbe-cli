@@ -288,8 +288,8 @@ fn classify(n: &str) -> (Kind, String) {
         if !c.is_empty() && !c.starts_with("bg") && !matches!(c, "base" | "frame" | "glow" | "shadow" | "line" | "effect" | "on" | "off") {
             // "spd_tab_event2", but "gacha_tab_pay_1" and "unit_tab_UOC_units_1": the open tab.
             let first = n.starts_with("gacha") || n.contains("_UOC_");
-            // And those of the recipes: "cre_label_armor_1".
-            let open = n.contains("_tab_") && n.ends_with(if first { '1' } else { '2' }) || n.starts_with("cre_label_") && n.ends_with("_1");
+            // And those of the recipes: "cre_label_armor_2".
+            let open = (n.contains("_tab_") || n.starts_with("cre_label_")) && n.ends_with(if first { '1' } else { '2' });
             let open = if open { " +selected" } else { "" };
             return (Kind::Cap, format!("{c}{open}"));
         }
@@ -2514,9 +2514,14 @@ fn set_number(finger: &mut Option<host::Finger>, goal: Option<u32>) -> String {
         if same > 3 {
             return LOCKED.into();
         }
+        // All taps that are missing at once: one that gets lost is made up for in the next round.
+        let mut count = |at| (0..now.abs_diff(goal).min(12)).map(|n| {
+            std::thread::sleep(Duration::from_millis(if n > 0 { 40 } else { 0 }));
+            gesture(finger, at, at, 60)
+        }).find(|r| r.starts_with('!')).unwrap_or_default();
         let (r, settle) = match search.next(s.at.0, now, goal) {
-            Nudge::More => (gesture(finger, s.more, s.more, 60), 100),
-            Nudge::Less => (gesture(finger, s.less, s.less, 60), 100),
+            Nudge::More => (count(s.more), 100),
+            Nudge::Less => (count(s.less), 100),
             Nudge::Drag(x) => (gesture(finger, s.grip(), (x, s.at.1), 500), 250),
         };
         if r.starts_with('!') {
@@ -3332,7 +3337,7 @@ mod tests {
         assert_eq!(classify("middlebutton_label_close").1, "close");
         assert_eq!(classify("footer_btn_home_off").1, "home");
         assert_eq!(classify("sq_label_quest2").1, "quest");
-        assert_eq!(["cre_label_magic_black_1", "cre_label_armor_2"].map(|n| classify(n).1), ["magic_black +selected", "armor"]);
+        assert_eq!(["cre_label_magic_black_2", "cre_label_armor_1"].map(|n| classify(n).1), ["magic_black +selected", "armor"]);
         assert_eq!(["spd_tab_event2", "spd_tab_enemy1", "gacha_tab_pay_1", "gacha_tab_free_2", "unit_tab_UOC_units_1", "unit_tab_UOC_unitprism_2"].map(|n| classify(n).1), ["event +selected", "enemy", "pay +selected", "free", "UOC_units +selected", "UOC_unitprism"]);
         assert_eq!(classify("battle_com_auto_btn").1, "auto");
         assert_eq!(classify("event_skipbutton").1, "skip");
