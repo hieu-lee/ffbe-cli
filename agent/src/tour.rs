@@ -5,6 +5,7 @@
 use crate::data::{clean, field, monster_name, Db};
 use crate::map::{self, covered, under, Ground, Map};
 use crate::{game_base, host, opens, p, rd, sstr};
+use std::cell::{LazyCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -194,6 +195,25 @@ impl Page {
     }
     fn now(&self, world: &World) -> Vec<Command<'_>> {
         now(&self.script, &self.labels, &|s| world.on.contains(&s))
+    }
+    /// The switches that keep it from beginning this step of a quest, of which each one would be enough: empty when it takes several. None:
+    /// it begins it, or something else than switches decides that.
+    fn waits(&self, step: i32, world: &World) -> Option<Vec<i32>> {
+        let begins = |on: &dyn Fn(i32) -> bool| now(&self.script, &self.labels, on).iter().any(|c| c.0 == cmd::QUEST_START && arg(c.1, 4) == Some(step));
+        let off = RefCell::new(Vec::new());
+        let asked = |s| {
+            let on = world.on.contains(&s);
+            if !on {
+                off.borrow_mut().push(s);
+            }
+            on
+        };
+        if begins(&asked) {
+            return None;
+        }
+        let mut enough = off.take();
+        enough.retain(|one| begins(&|s| s == *one || world.on.contains(&s)));
+        (!enough.is_empty() || begins(&|_| true)).then_some(enough)
     }
     /// Where it leads as a door, by what it does now.
     fn leads(&self, now: &[Command]) -> Option<Spot> {
@@ -435,9 +455,13 @@ fn stops(rooms: &Rooms, world: &World, order: &Order, db: &Db) -> (Vec<Stop>, Ve
         steps.extend(task.switches().filter(|s| !world.on.contains(s)).map(|s| (s, task.name.clone())));
     }
     let story = opens::story(db);
-    for (&room, event, page) in rooms.iter().flat_map(|(id, r)| r.events.iter().filter_map(move |e| Some((id, e, e.page(world)?)))) {
+    let cause = LazyCell::new(|| opens::cause(db)); // reads large tables
+    for (&room, r, event, page) in rooms.iter().flat_map(|(id, r)| r.events.iter().filter_map(move |e| Some((id, r, e, e.page(world)?)))) {
         let (script, now) = (commands(&page.script), page.now(world));
-        let at = event.at;
+        // A line of tiles can begin in a wall: the tiles beside that one may all lie behind the line.
+        let free = |(x, y): &(i32, i32)| (0..r.w).contains(x) && (0..r.h).contains(y) && r.ground[(y * r.w + x) as usize] != Ground::Wall;
+        let line = Some(&event.area).filter(|_| page.stepped() && !page.solid && event.kind != 19 && !free(&event.at));
+        let at = line.and_then(|l| l.iter().copied().find(free)).unwrap_or(event.at);
         let sets: Vec<i32> = turns(&script).into_iter().filter(|t| t.1).map(|t| t.0).collect();
         let started = page.stepped() || page.touched();
         let has = |c: u8| script.iter().find(|s| s.0 == c).map(|s| s.1);
@@ -469,7 +493,7 @@ fn stops(rooms: &Rooms, world: &World, order: &Order, db: &Db) -> (Vec<Stop>, Ve
                 Some(why) => left.push(Left { id: format!("e{step}"), what: format!("quest \"{}\"", task.name), room, at, why }),
                 None => stop(format!("e{step}"), format!("quest \"{}\" done", task.name), true),
             }
-        } else if let Some((step, _)) = begun(cmd::QUEST_START).find(|s| s.1 == 0).filter(|_| started && !order.goal) {
+        } else if let Some((step, _)) = begun(cmd::QUEST_START).find(|s| s.1 == 0 && page.waits(s.0, world).is_none()).filter(|_| started && !order.goal) {
             stop(format!("s{step}"), format!("quest \"{}\" begun", task(db, step).name), true);
         } else if let Some(name) = sets.iter().find_map(|s| steps.get(s)).filter(|_| started) {
             stop(format!("p{room}:{},{}", at.0, at.1), format!("a part of quest \"{name}\""), !order.goal);
@@ -486,6 +510,10 @@ fn stops(rooms: &Rooms, world: &World, order: &Order, db: &Db) -> (Vec<Stop>, Ve
             }
         } else if event.kind == 19 && (order.goal || order.boss) {
             stops.push(Stop { id: format!("g{room}:{},{}", at.0, at.1), what: "goal".into(), room, at, yes: false, goal: true });
+        } else if let Some((step, switches)) = begun(cmd::QUEST_START).filter(|s| s.1 == 0).find_map(|s| Some((s.0, page.waits(s.0, world)?))).filter(|_| started && !order.goal) {
+            let first = switches.into_iter().find_map(|s| cause(s));
+            let why = first.map_or("it cannot be begun yet".into(), |what| format!("it needs {what} first"));
+            left.push(Left { id: format!("s{step}"), what: format!("quest \"{}\"", task(db, step).name), room, at, why });
         }
     }
     (stops, left)
@@ -1456,6 +1484,47 @@ mod tests {
         let g = game("tour-goal");
         let plan = text(&rooms, (1, (3, 1)), &World::default(), &Order { goal: true, ..Order::default() }, &Db::new(g.to_string()));
         assert_eq!(plan, "stop g1:1,0 no 2 1,0 | goal at 1,0\n");
+    }
+
+    #[test]
+    fn a_boss_on_a_line_that_begins_in_a_wall_is_reached() {
+        let asks = [command(cmd::CHOICE, &[2]), numbers(cmd::FIGHT, &[1110804])].concat();
+        let script = place(&[(1, &["#...", "#...", "...."], vec![(0, (0, 1), false, 1, vec![], asks)])]);
+        let mut rooms = rooms(&script).unwrap();
+        rooms.get_mut(&1).unwrap().events[0].area = covered([0.0, 58.0], [232, 58]).collect();
+        let g = game("tour-line");
+        let plan = text(&rooms, (1, (3, 0)), &World::default(), &Order { boss: true, ..Order::default() }, &Db::new(g.to_string()));
+        assert!(plan.starts_with("stop b1110804 yes ") && plan.ends_with(" 1,1 | boss at 1,1\n"), "{plan}");
+    }
+
+    #[test]
+    fn a_quest_that_waits_for_something_else_is_left_with_the_reason() {
+        let g = game("tour-wait");
+        g.write("data/static/text_decoded/F_TEXT_QUEST.ndjson", "{\"key\":\"MST_QUEST_NAME_7\",\"v\":[\"Lost Cat\"]}\n");
+        g.write("data/static/text_decoded/F_TEXT_TOWN_NAME.ndjson", "{\"key\":\"MST_TOWN_NAME_2101\",\"v\":[\"Old Town\"]}\n");
+        g.write("data/static/mst_decoded/F_QUEST_MST.ndjson", "{\"Z34jU7ue\":\"7\",\"Lxj5u3WB\":\"2\",\"6uIYE15X\":\"2101\",\"dIPkNn61\":\"70,71\"}\n");
+        // Without these switches the script jumps to its end.
+        let unless = |switches: &[i32]| command(cmd::IF_SWITCH, &[&[1, switches.len() as u8][..], &switches.iter().flat_map(|s| [&s.to_be_bytes()[..], &[0]].concat()).collect::<Vec<_>>(), &[1]].concat());
+        let plan = |waits: &[i32], on: &[i32]| {
+            let asks = (1, (2, 0), true, 7, vec![], [unless(waits), numbers(cmd::QUEST_START, &[1, 101])].concat());
+            let world = World { on: on.iter().copied().collect(), ..World::default() };
+            planned(&place(&[(1, &["...."], vec![asks])]), (1, (0, 0)), &world, &Order::default(), &Db::new(g.to_string()))
+        };
+        let (begun, left) = ("stop s101 yes 2 2,0 | quest \"\" begun at 2,0", "left s101 quest \"\" at 2,0: ");
+        assert_eq!(plan(&[71], &[71]), [begun]);
+        assert_eq!(plan(&[70, 71], &[70, 71]), [begun]);
+        assert_eq!(plan(&[71], &[]), [format!("{left}it needs the side quest Lost Cat in Old Town first")]);
+        assert_eq!(plan(&[72], &[]), [format!("{left}it cannot be begun yet")], "nobody knows what turns it on");
+        assert_eq!(plan(&[70, 71], &[]), [format!("{left}it cannot be begun yet")], "more than one thing");
+        let odd = (1, (2, 0), true, 7, vec![], [command(99, &[3, 0]), command(cmd::JUMP, &[0, 1]), numbers(cmd::QUEST_START, &[1, 101])].concat());
+        let plan = planned(&place(&[(1, &["...."], vec![odd])]), (1, (0, 0)), &World::default(), &Order::default(), &Db::new(g.to_string()));
+        assert_eq!(plan, [begun], "a jump that is not known here");
+        // What the same person does for another quest goes on.
+        g.write("data/static/mst_decoded/F_QUEST_SUB_MST.ndjson", "{\"7Svg2kdT\":\"102\",\"siLGXq94\":\"3\",\"25oxcKwN\":\"80\"}\n");
+        let tells = (1, (2, 0), true, 7, vec![], [command(cmd::SWITCH, &[&80i32.to_be_bytes()[..], &[1]].concat()), unless(&[71]), numbers(cmd::QUEST_START, &[1, 101])].concat());
+        let world = World { quests: [(102, (1, String::new()))].into(), ..World::default() };
+        let plan = planned(&place(&[(1, &["...."], vec![tells])]), (1, (0, 0)), &world, &Order::default(), &Db::new(g.to_string()));
+        assert_eq!(plan, ["stop p1:2,0 yes 2 2,0 | a part of quest \"\" at 2,0"]);
     }
 
     #[test]

@@ -26,7 +26,7 @@ const SETS: &str = "dIPkNn61";
 const NEEDS: &str = "juA0Z4m7";
 
 /// What turns a switch on.
-enum Cause { Scene(&'static str), Arrival(String), Quest(String), At(String), Side(String) }
+enum Cause { Scene(&'static str), Arrival(String), Quest(String), At(String), Side { quest: String, kind: &'static str, place: String } }
 
 impl Cause {
     fn text(&self, db: &Db) -> String {
@@ -35,7 +35,10 @@ impl Cause {
             Cause::Arrival(town) => format!("the scene on arriving in {}", name(db, "town", town)),
             Cause::Quest(quest) => format!("the quest {}", name(db, "quest", quest)),
             Cause::At(dungeon) => format!("the story in {}", name(db, "dungeon", dungeon)),
-            Cause::Side(quest) => format!("the side quest {}", db.text("QUEST", "MST_QUEST_NAME_", quest)),
+            Cause::Side { quest, kind, place } => {
+                let place = name(db, kind, place);
+                format!("the side quest {}{}{place}", db.text("QUEST", "MST_QUEST_NAME_", quest), if place.is_empty() { "" } else { " in " })
+            }
         }
     }
 }
@@ -81,9 +84,22 @@ fn causes(db: &Db) -> Causes {
         "3" => Some(Cause::At(id)),
         _ => None,
     });
-    read("QUEST", "Z34jU7ue", &|_, id| Some(Cause::Side(id)));
+    read("QUEST", "Z34jU7ue", &|l, id| {
+        let kind = match place(l).as_str() {
+            "1" => "quest",
+            "2" => "town",
+            _ => "",
+        };
+        Some(Cause::Side { quest: id, kind, place: field(l, "6uIYE15X").unwrap_or_default() })
+    });
     read("STORY_SUB", "6uIYE15X", &|_, id| Some(Cause::At(id)));
     all
+}
+
+/// What turns a switch on.
+pub fn cause(db: &Db) -> impl Fn(i32) -> Option<String> + '_ {
+    let causes = causes(db);
+    move |switch| causes.get(&switch).map(|c| c.0.text(db))
 }
 
 /// The switches that keep such a condition from being met, those of its first way before those of the others.
@@ -120,7 +136,7 @@ fn next<'a>(db: &Db, causes: &'a Causes, on: &HashSet<i32>, mut switch: i32) -> 
             }
             Cause::At(id) => around(db, "dungeon", id),
             Cause::Arrival(id) => around(db, "town", id),
-            Cause::Scene(_) | Cause::Side(_) => Vec::new(),
+            Cause::Scene(_) | Cause::Side { .. } => Vec::new(),
         };
         let before: Vec<i32> = std::iter::once(own).chain(&places).flat_map(|n| missing(on, n)).collect();
         if before.is_empty() {
@@ -160,14 +176,14 @@ mod tests {
         text("DUNGEON_NAME", &[("DUNGEONS_NAME_1", "Pass"), ("DUNGEONS_NAME_2", "Heights"), ("DUNGEONS_NAME_3", "Tower"), ("DUNGEONS_NAME_11", "Shut Cave")]);
         text("TOWN_NAME", &[("TOWN_NAME_2101", "Old Town"), ("TOWN_NAME_2102", "New Town"), ("TOWN_NAME_2103", "Far Town")]);
         text("MISSION", &[("MISSION_NAME_11", "Pass - Foot"), ("MISSION_NAME_12", "Pass - Top"), ("MISSION_NAME_31", "Tower - Gate")]);
-        text("QUEST", &[("QUEST_NAME_7", "Lost Cat")]);
+        text("QUEST", &[("QUEST_NAME_7", "Lost Cat"), ("QUEST_NAME_8", "Lost Dog"), ("QUEST_NAME_9", "Lost Bird")]);
         mst("DUNGEON", "{'U9iHsau3':'1','juA0Z4m7':'0'}\n{'U9iHsau3':'2','juA0Z4m7':'52'}\n{'U9iHsau3':'3','juA0Z4m7':'60|61,62'}\n{'U9iHsau3':'4','juA0Z4m7':'99'}\n{'U9iHsau3':'5','juA0Z4m7':'70'}\n{'U9iHsau3':'6','juA0Z4m7':'10051003'}\n{'U9iHsau3':'7','juA0Z4m7':'80'}\n{'U9iHsau3':'8','juA0Z4m7':'99,50'}\n{'U9iHsau3':'9','juA0Z4m7':'91'}\n{'U9iHsau3':'10','juA0Z4m7':'92'}\n{'U9iHsau3':'11','juA0Z4m7':'99'}\n{'U9iHsau3':'12','juA0Z4m7':'94'}\n{'U9iHsau3':'13','juA0Z4m7':'95'}\n{'U9iHsau3':'14','juA0Z4m7':'96'}\n{'U9iHsau3':'15','juA0Z4m7':'98'}\n");
         mst("TOWN", "{'Gh92V3Tx':'2101','juA0Z4m7':'0'}\n{'Gh92V3Tx':'2102','juA0Z4m7':'50'}\n{'Gh92V3Tx':'2103','Esxe71j3':'7','juA0Z4m7':'0'}\n");
         mst("MISSION", "{'qo3PECw6':'11','U9iHsau3':'1','juA0Z4m7':'0','dIPkNn61':'50'}\n{'qo3PECw6':'12','U9iHsau3':'1','juA0Z4m7':'50','dIPkNn61':'51,59'}\n{'qo3PECw6':'31','U9iHsau3':'2','juA0Z4m7':'0','dIPkNn61':'80'}\n");
         mst("STORY_SUB", "{'Lxj5u3WB':'3','6uIYE15X':'1','juA0Z4m7':'0','dIPkNn61':'51'}\n{'Lxj5u3WB':'2','6uIYE15X':'2101','juA0Z4m7':'51','dIPkNn61':'52'}\n{'Lxj5u3WB':'3','6uIYE15X':'1','juA0Z4m7':'0','dIPkNn61':'95'}\n{'Lxj5u3WB':'2','6uIYE15X':'2101','juA0Z4m7':'97','dIPkNn61':'96'}\n{'Lxj5u3WB':'2','6uIYE15X':'2101','juA0Z4m7':'96','dIPkNn61':'97'}\n{'Lxj5u3WB':'2','6uIYE15X':'2103','juA0Z4m7':'0','dIPkNn61':'98'}\n");
         mst("LAND", "{'Esxe71j3':'7','juA0Z4m7':'50'}\n");
         mst("MAP_EVENT", "{'Lxj5u3WB':'3','6uIYE15X':'2','juA0Z4m7':'52','dIPkNn61':'60'}\n{'Lxj5u3WB':'3','6uIYE15X':'11','juA0Z4m7':'0','dIPkNn61':'91'}\n{'Lxj5u3WB':'2','6uIYE15X':'2102','juA0Z4m7':'0','dIPkNn61':'92'}\n{'Lxj5u3WB':'1','6uIYE15X':'12','juA0Z4m7':'0','dIPkNn61':'94'}\n");
-        mst("QUEST", "{'Z34jU7ue':'7','dIPkNn61':'70'}\n");
+        mst("QUEST", "{'Z34jU7ue':'7','dIPkNn61':'70'}\n{'Z34jU7ue':'8','Lxj5u3WB':'2','6uIYE15X':'2102','dIPkNn61':'71'}\n{'Z34jU7ue':'9','Lxj5u3WB':'1','6uIYE15X':'31','dIPkNn61':'72'}\n");
         let db = Db::new(g.to_string());
         let told = |id: &str, on: &[i32]| super::told(&db, Some(&on.iter().copied().collect()), &[Step { kind: "dungeon", id: id.into(), name: String::new(), folder: false }]);
         assert_eq!(told("2", &[]), "; it opens after the scene on arriving in Old Town; next in the story for that: the quest Pass - Foot");
@@ -201,6 +217,7 @@ mod tests {
         };
         assert!(land("4").starts_with("; Wicked Peaks is hidden, to open it: "));
         assert_eq!(land("5"), "; it opens after the side quest Lost Cat");
+        assert_eq!([70, 71, 72, 99].map(cause(&db)), [Some("the side quest Lost Cat".into()), Some("the side quest Lost Dog in New Town".into()), Some("the side quest Lost Bird in Tower - Gate".into()), None]);
         assert_eq!(story(&db), [51, 52, 95, 96, 97, 98].into());
     }
 }

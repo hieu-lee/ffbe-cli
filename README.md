@@ -395,8 +395,9 @@ and plans the shortest way through them. `ffbe tour plan` prints it:
 left: locked chest at 41,30: 0 keys
 ```
 
-`in 72x59` is the size of the room behind the door. Under `left` stands what a quest still wants, what needs a key, and
-what no open way leads to. Somebody who brings you to a room after a talk is a door too (`talk at 21,9, chest at ..`),
+`in 72x59` is the size of the room behind the door. Under `left` stands what a quest still wants, what has to be done
+before one begins (`it needs the side quest The Fabled Warrior Spirit in Town of Sian first`), what needs a key, and what no
+open way leads to. Somebody who brings you to a room after a talk is a door too (`talk at 21,9, chest at ..`),
 and a talk that opens the way to something is on the plan, unless it starts a fight, costs a thing or belongs to a
 quest. A walk that something breaks off is repeated up to three times, and a thing that is still there comes again once
 at the end. `ffbe tour skip 40,23` leaves out what is on this tile, for example a chest that does not open from this side.
