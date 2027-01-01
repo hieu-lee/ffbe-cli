@@ -141,13 +141,18 @@ impl Session {
         self.until(|s| s.starts_with(LIST).then_some(())).ok_or("the list of units to enhance does not open")?;
         // At the edge of the list only the name of a row shows, and a tap on that does nothing.
         let fits = |label: &str| row(label, &name).flatten().is_some_and(|l| level.is_none_or(|level| l == level));
-        let all: Vec<String> = self.all_units().into_iter().filter(|l| fits(l)).collect();
-        if all.len() > 1 {
-            return Err(format!("several units fit, open the page of the right one and say it again: {}", all.join(", ")));
+        // The memory of the game tells at once that it is the only one: "Edgar lv 40: trust 12.3%".
+        let (owned, none) = (self.dev.agent(&format!("bag trust {name}")), format!("no unit '{}' in the list", words.join(" ")));
+        if owned.lines().filter_map(|l| l.split_once(": trust ")).filter(|l| fits(l.0)).count() != 1 {
+            let all: Vec<String> = self.all_units().into_iter().filter(|l| fits(l)).collect();
+            match all.len() {
+                0 => return Err(none),
+                1 => {}
+                _ => return Err(format!("several units fit, open the page of the right one and say it again: {}", all.join(", "))),
+            }
         }
-        let find = |items: &Items| items.iter().find(|i| fits(&i.3)).map(|i| (i.1, i.2));
-        let at = if all.is_empty() { None } else { self.find_row(find) };
-        let at = at.ok_or(format!("no unit '{}' in the list", words.join(" ")))?;
+        let at = self.find_row(|items| items.iter().find(|i| fits(&i.3)).map(|i| (i.1, i.2)));
+        let at = at.ok_or(none)?;
         self.tap(at);
         let opened = self.until(unit).ok_or(format!("the page of {name} does not open"))?;
         if right(&opened) { Ok(opened) } else { Err(format!("the page of {} lv {} opened, not that of {}", opened.name, opened.level, words.join(" "))) }
@@ -222,13 +227,19 @@ impl Session {
         if !words.contains(&"go") {
             return Ok(());
         }
-        self.press("Awaken Unit/Obtain");
-        self.until(|s| behind(s, "Awaken Unit gil")).ok_or("the choice of the awakening does not open")?;
-        self.press("Awaken Unit gil");
-        let gil = self.until(|s| {
+        let gil = |s: &str| {
             let items = parse_screen(s);
             items.iter().any(|i| i.3 == "Awaken").then(|| items.iter().skip_while(|i| i.3 != "Gil").nth(1)?.3.split_once('/').and_then(|g| mon::number(g.0)))?
-        });
+        };
+        // The page opens as it was left with the last unit: that can be the one with the materials already, where the tab does nothing.
+        if gil(&self.screen).is_none() {
+            self.press("Awaken Unit/Obtain");
+            self.until(|s| behind(s, "Awaken Unit gil").or(gil(s).map(|_| String::new()))).ok_or("the choice of the awakening does not open")?;
+            if gil(&self.screen).is_none() {
+                self.press("Awaken Unit gil");
+            }
+        }
+        let gil = self.until(gil);
         if gil.ok_or("the page of the awakening does not open")? < takes.gil {
             return Err("too little gil: nothing was done".into());
         }
@@ -354,6 +365,8 @@ mod tests {
         page: &'static str, name: &'static str, stars: u32, level: u32, chosen: u32, exp: u64, dew: u32, gil: &'static str, misses: u32, asks: &'static str,
         /// How many taps on a level it takes before it takes none, and whether it takes the last yes to an awakening.
         takes: u32, deaf: bool,
+        /// Whether the list was gone through by pages.
+        paged: bool,
         /// The other rows of the list, and how many of them stand above what the screen shows.
         rows: Vec<&'static str>, above: usize,
         /// It draws only the rows near the screen.
@@ -414,6 +427,7 @@ mod tests {
                 ("UnitEnhanceMain", "~Confirm") => {}
                 ("UnitEnhanceMain", "Confirm") => (self.level, self.chosen, self.exp) = (self.level + self.chosen, 0, self.exp - 100),
                 (page, "Enhancement") if page.starts_with("UnitEnhanceMain") => self.page = "UnitEnhanceMain",
+                ("UnitEnhanceMain  ", "Awaken") if label == "Awaken Unit/Obtain" => {}
                 (page, "Awaken") if label == "Awaken Unit/Obtain" && page.starts_with("UnitEnhanceMain") => self.page = "UnitEnhanceMain ",
                 ("UnitEnhanceMain ", "Awaken") if label.starts_with("Awaken Unit gil") => self.page = "UnitEnhanceMain  ",
                 ("UnitEnhanceMain  ", "Awaken") if label == "Awaken" => self.page = "UeClassUpConfirm",
@@ -437,6 +451,9 @@ mod tests {
                     _ => format!("gil 2500\n34/20 Luminous Horn\n{}/8 Farplane Dew\n", self.dew),
                 };
             }
+            if let Some(name) = cmd.strip_prefix("bag trust ") {
+                return self.list().iter().filter_map(|l| Some(format!("{name} lv {}: trust 1.0%\n", row(l, name)??))).collect();
+            }
             for step in cmd.split(';') {
                 match step.split(' ').collect::<Vec<_>>()[..] {
                     ["t", _, y] => self.tap(y.parse().unwrap()),
@@ -445,7 +462,7 @@ mod tests {
                     ["to", "unit"] if self.page.starts_with("UnitEnhance") => panic!("a detour"),
                     ["to", "unit"] => self.page = "UnitTop",
                     ["scene"] => self.page = "UnitEnhanceMain ",
-                    ["page", n] => self.above = if n == "1" { (self.above + 5).min(self.list().len() - 5) } else { self.above.saturating_sub(5) },
+                    ["page", n] => (self.paged, self.above) = (true, if n == "1" { (self.above + 5).min(self.list().len() - 5) } else { self.above.saturating_sub(5) }),
                     // The whole list, also beyond the edge, and to move it.
                     ["a"] if self.page == "UnitEnhanceList" => return format!("UnitEnhanceListScene 900 1600{}\n", if self.long { " list 100 350" } else { "" }) + &self.list().iter().enumerate().filter(|(i, _)| !self.long || (self.above..self.above + 6).contains(i)).map(|(i, l)| format!("{i} 450 {} {l}\n", 150 + 50 * i as i32 - 50 * self.above as i32)).collect::<String>(),
                     ["pan", _, y] if y.parse::<f32>().unwrap() < 150.0 => self.above = self.above.saturating_sub(2),
@@ -459,7 +476,7 @@ mod tests {
     }
 
     fn terra(change: impl Fn(&mut Pages)) -> (Session, Rc<RefCell<Pages>>) {
-        let mut pages = Pages { page: "Home", name: "Terra", gil: "703,648/2,500", rows: vec!["Dark Knight Cecil lv 1", "Edgar lv party 60", "Cyan party lv 1", "Rydia", "Edgar lv 6", "Edgar lv 40"], above: 0, long: false, stars: 4, level: 22, chosen: 0, exp: 600_000, dew: 34, misses: 0, asks: ASKS, takes: 99, deaf: false };
+        let mut pages = Pages { page: "Home", name: "Terra", gil: "703,648/2,500", rows: vec!["Dark Knight Cecil lv 1", "Edgar lv party 60", "Cyan party lv 1", "Rydia", "Edgar lv 6", "Edgar lv 40"], above: 0, long: false, stars: 4, level: 22, chosen: 0, exp: 600_000, dew: 34, misses: 0, asks: ASKS, takes: 99, deaf: false, paged: false };
         change(&mut pages);
         let (screen, pages) = (pages.screen(), Rc::new(RefCell::new(pages)));
         let of_game = pages.clone();
@@ -479,6 +496,7 @@ mod tests {
         let all = "Terra 4★ lv 22/60: 34/20 Luminous Horn, 34/8 Farplane Dew, 2500 gil: all materials are there";
         assert_eq!(run(&["terra"], &|_| ()), (Ok(vec![all.into()]), 4));
         assert_eq!(run(&["Terra", "lv", "party", "22", "go"], &|_| ()), (Ok(vec![all.into(), "Terra awakened: 4★ to 5★, lv 22/80".into()]), 5));
+        assert_eq!(run(&["terra", "go"], &|p| p.page = "UnitEnhanceMain  ").1, 5, "its materials were open already");
         let short = "Terra 4★ lv 22/60: 34/20 Luminous Horn, 2/8 Farplane Dew, 2500 gil: missing: 6 Farplane Dew";
         assert_eq!(run(&["terra"], &|p| p.dew = 2), (Ok(vec![short.into()]), 4));
         assert_eq!(run(&["terra", "go"], &|p| p.dew = 2), (Err(short.into()), 4));
@@ -539,6 +557,11 @@ mod tests {
         let far = |name: &str| open(&mut terra(|p| (p.long, p.rows) = (true, [&["Edgar lv 80", "Cyan lv 1"][..], &["Edgar lv 1"], &["Rydia lv 1"; 9], &["Shadow lv 5", "Edgar lv 1"]].concat())).0, name);
         assert_eq!(far("Edgar").unwrap_err(), "several units fit, open the page of the right one and say it again: Edgar lv 80, Edgar lv 1, Edgar lv 1");
         assert_eq!((far("Edgar lv 80"), far("Edgar lv 2").is_err(), far("Edgar lv 1").is_err()), (Ok(("Edgar".into(), 80)), true, true));
+        // The only one of this name and level is opened without a way through all pages.
+        for (name, paged) in [("Edgar lv 80", false), ("Edgar", true)] {
+            let (mut s, pages) = terra(|p| (p.long, p.rows) = (true, [&["Edgar lv 80"][..], &["Edgar lv 1"; 9]].concat()));
+            assert_eq!((open(&mut s, name).is_err(), pages.borrow().paged), (paged, paged), "{name}");
+        }
         // From the page of a unit.
         let (mut s, pages) = terra(|p| p.page = "UnitEnhanceMain");
         assert_eq!(open(&mut s, "terra"), Ok(("Terra".into(), 22)));
