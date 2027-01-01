@@ -40,7 +40,7 @@ WaveBattle
 | fight | `play` `auto` `raid` `arena` `colo` `turn` `x` `hits` |
 | make units and parties stronger | `gear` `party` `level` `awaken` `esper` `craft` |
 | plan an attack | `chain` `sim` `opt` |
-| look something up | `i` `own` `st` `bag` `quest` |
+| look something up | `i` `own` `st` `bag` `trophies` `quest` |
 | keep an eye on the account | `mon` `ranking` |
 | work on this program | `raw` `pull` |
 
@@ -49,7 +49,7 @@ replaces the agent when needed. Lookups (`i`, `own`, `st`, `opt`, `chain`, `sim`
 read its files. In the emulator they need the running game. Errors print one `!message` line and exit with status 1. When the run fetched a
 live screen (for example after earlier steps, or while looking up a text target), that
 screen follows and becomes the one ids refer to. `i`, `own`, `st`, `opt`, `chain`, `sim`, `mon`, `hits`,
-`map`, `bag`, `quest`, `ranking`, `raw` and `pull` print other output and
+`map`, `bag`, `trophies`, `quest`, `ranking`, `raw` and `pull` print other output and
 end the run; if steps ran before them, the screen comes first.
 
 `mon` starts nothing either: when it cannot see Home, it tells its last reading, in which only the orbs go on by the clock
@@ -391,6 +391,16 @@ or a new version of the CLI only notes what is there.
 find has counted. Each step stands with its number, its state (`not begun`, `begun` with what it still asks for, `ready: report it`,
 `done`) and its goal. `ffbe quest bombs away` tells of the quests with these words in their name, `ffbe quest 1001001` of the
 quest or the step with this number, and `ffbe quest` alone of every step that is begun.
+
+`ffbe trophies` tells how far each trophy is, from the counts that the game keeps in its memory, so without opening a page: first those
+whose reward can be claimed, then the nearest ones, each with the next grade that it has to give. `ffbe trophies lapis` leaves those that give
+lapis.
+
+```
+Quest Champion: 70 of 70 for quests completed, claim it: gold = lapis x500
+Forger of Bonds: 9125 of 10000 for friend points received, 875 to go: bronze = gil x500
+all grades done: 5 of 34
+```
 
 `ffbe ranking` tells the places in the arena of FFBE ReVision from a copy, so also in the middle of a fight:
 

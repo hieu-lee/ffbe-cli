@@ -478,7 +478,7 @@ fn is_move(m: &str) -> bool {
 /// All commands but those of `MORE`.
 const COMMANDS: [&str; 33] = ["hear", "raid", "colo", "auto", "gear", "sim", "esper", "awaken", "level", "s", "play", "turn", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
 /// Those that names hold too ("Edgar lv party 40", "10/10 arena", "view ranking"), `pull` and `type`.
-const MORE: [&str; 9] = ["to", "party", "arena", "ranking", "pull", "type", "bag", "quest", "craft"];
+const MORE: [&str; 10] = ["to", "party", "arena", "ranking", "pull", "type", "bag", "quest", "craft", "trophies"];
 
 /// The words of a name, up to the next command; a quoted name may hold any word.
 fn name<'a>(cmd: &str, a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
@@ -1088,7 +1088,7 @@ fn of_tour(word: &str) -> bool {
 fn use_of(args: &[String]) -> Use {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["i" | "own" | "st" | "opt" | "chain" | "sim" | "mon" | "ranking", ..] => Use::Data,
-        [] | ["s"] | ["hits" | "map" | "raw" | "bag" | "quest", ..] | ["craft", "list", ..] | ["w", "change" | "turn"] => Use::Look,
+        [] | ["s"] | ["hits" | "map" | "raw" | "bag" | "trophies" | "quest", ..] | ["craft", "list", ..] | ["w", "change" | "turn"] => Use::Look,
         ["w", "change" | "turn", ms] if ms.parse::<f32>().is_ok() => Use::Look,
         ["tour", ref words @ ..] if words.contains(&"plan") && words.iter().all(|w| of_tour(w)) => Use::Look,
         _ => Use::Act,
@@ -1241,7 +1241,7 @@ fn main() {
                 }
                 return;
             }
-            word @ ("bag" | "quest") => {
+            word @ ("bag" | "trophies" | "quest") => {
                 s.settle_pending();
                 let r = s.dev.agent(&format!("{word} {}", a.by_ref().collect::<Vec<_>>().join(" ").replace(';', " ")));
                 if r.is_empty() {

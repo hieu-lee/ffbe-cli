@@ -128,6 +128,9 @@ Make units and parties stronger:
               bag gear sword, bag trust cyan. In FFBE ReVision gear and materia that came since the last look,
               as by a trust that is complete, also stand under the screen for ten minutes: new: Kaiser Knuckles
               (last)
+ trophies [TEXT]   how far each trophy is, from the memory of the game: no page opens. First those to claim, then
+              the nearest ones, each with its next grade and what that gives. TEXT = only lines with it: trophies
+              lapis (last)
  quest [NAME|ID]   each step of a side quest, from the memory of the game: not begun, begun and what it still
               asks for, ready to report, or done; and its goal in words: after a talk or a find it tells whether
               that has counted. Without a name: every step that is begun (last)

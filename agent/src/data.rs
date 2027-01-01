@@ -616,6 +616,7 @@ impl Db {
         match num {
             "30" => "gil".into(),
             "50" => "lapis".into(),
+            "26" => "emblem".into(),
             _ => KINDS.iter().find(|k| k.num == num && !num.is_empty()).map_or(format!("{num}:{id}"), |k| self.kind_name(k, id)),
         }
     }

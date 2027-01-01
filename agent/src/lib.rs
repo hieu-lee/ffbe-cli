@@ -28,6 +28,7 @@ mod tables;
 mod talk;
 mod touch;
 mod tour;
+mod trophy;
 mod web;
 pub use web::on;
 
@@ -2587,6 +2588,7 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         ("ranking", _) => ranking::copy(),
         ("stock", _) => tour::stock(),
         ("craft", _) => craft::craft(),
+        ("trophies", _) => trophy::trophies(cmd[8..].trim()),
         ("bag", _) => bag::bag(cmd[3..].trim()),
         ("quest", _) => tour::quest(cmd[5..].trim()),
         ("grow", _) => tour::grow(cmd[4..].trim()),
@@ -2753,7 +2755,7 @@ fn way(line: &str) -> Way {
             ["goals" | "ahead" | "held", ..] => Way::Plan,
             // With a third number `d` waits for the effect of an input.
             ["d", ..] if words.len() > 3 => Way::Act,
-            ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "waited" | "dir" | "scene" | "stock" | "bag" | "craft" | "quest" | "change" | "mine", ..] => Way::Look,
+            ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "waited" | "dir" | "scene" | "stock" | "bag" | "craft" | "trophies" | "quest" | "change" | "mine", ..] => Way::Look,
             _ => Way::Act,
         }
     };
