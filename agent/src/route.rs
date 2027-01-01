@@ -446,6 +446,10 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
     if let Some(name) = q.trim().strip_prefix("banner ") {
         return to_banner(finger, name);
     }
+    // The Home of FFBE ReVision has no tiles for these: they are on the page of the items.
+    if let Some(tab) = ["craft", "equipment"].into_iter().find(|t| crate::host::online() && t.eq_ignore_ascii_case(q.trim())) {
+        return to_item_page(finger, tab);
+    }
     // Home's tiles and tabs; world and vortex are places.
     let menu = TILES.iter().chain(&FOOTER).find(|t| t.eq_ignore_ascii_case(q.trim()) && !["world", "vortex"].contains(t));
     let way = menu.map_or_else(|| route(&Db::new(package_dir()), q), |t| vec![Step { kind: "menu", id: t.to_string(), name: t.to_string(), folder: false }]);
@@ -769,6 +773,41 @@ fn unfilter(screen: &str, listed: bool) -> Option<(f32, f32)> {
     choose(screen, "All Events").filter(|_| !listed || item(screen, &["All Events (*"]).is_some())
 }
 
+/// Open the page of the items, and from there this one.
+fn to_item_page(finger: &mut Option<Finger>, tab: &str) -> String {
+    // The list of equipment has no page of its own: it is the one of all lists of items.
+    if class(scene()).to_ascii_lowercase().ends_with(&format!("{tab}topscene")) {
+        return String::new();
+    }
+    let there = || class(scene()).ends_with("ItemTopScene");
+    let r = if there() { String::new() } else { to(finger, "item") };
+    if !r.is_empty() {
+        return r;
+    }
+    const TAPS: u32 = 4;
+    for n in 0..=TAPS {
+        let screen = crate::stable(250, 6000, 1500);
+        if !there() {
+            return String::new();
+        }
+        if let Some(at) = tab_at(&screen, tab).filter(|_| n < TAPS) {
+            crate::mark();
+            let r = crate::gesture(finger, at, at, 60);
+            if r.starts_with('!') {
+                return r;
+            }
+        }
+    }
+    format!("!the page of the items does not open {tab}\n")
+}
+
+/// Where the button is whose name begins like this, whatever its case.
+fn tab_at(screen: &str, tab: &str) -> Option<(f32, f32)> {
+    let mut rows = screen.lines().skip(1).map(|l| l.splitn(4, ' ').collect::<Vec<_>>());
+    let row = rows.find(|r| r.get(3).is_some_and(|l| l.to_lowercase().starts_with(tab)))?;
+    Some((row[1].parse().ok()?, row[2].parse().ok()?))
+}
+
 /// `to banner NAME|ID`: open the page of a summon banner.
 fn to_banner(finger: &mut Option<Finger>, q: &str) -> String {
     if crate::host::online() {
@@ -873,6 +912,12 @@ fn reach(finger: &mut Option<Finger>, tile: &dyn Fn(&El) -> Option<bool>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_behind_the_items_is_found_by_its_name() {
+        let screen = "ItemTopScene 900 1600\n0 90 90 return\n1 450 300 Equipment 45\n2 450 500 ~craft\n3 450 700 Crafting\n";
+        assert_eq!([tab_at(screen, "equipment"), tab_at(screen, "craft"), tab_at(screen, "espers")], [Some((450.0, 300.0)), Some((450.0, 700.0)), None]);
+    }
 
     #[test]
     fn a_town_is_open_when_its_map_is() {

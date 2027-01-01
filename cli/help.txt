@@ -112,6 +112,11 @@ Make units and parties stronger:
               the list comes, which has only units that are not in this party. The esper of a place stays. A
               unit that is new in a party has other gear there, or none: then gear. Without places: show it (a
               line of its own, first and last: names can hold the word party)
+ bag [gear|materia|items|trust] [TEXT]   what you have, with numbers, from the memory of the game: no page
+              opens. trust = each unit with its trust, the highest first. TEXT = only lines with this text:
+              bag gear sword, bag trust cyan. In FFBE ReVision gear and materia that came since the last look,
+              as by a trust that is complete, also stand under the screen for ten minutes: new: Kaiser Knuckles
+              (last)
  level NAME [N] [go]   the EXP that a unit needs to level N (its highest one if left out), and how much is
               there; go = spend it. After a name with its level, or that ends with a number, N has to stand:
               level Edgar lv 40 60 (last)

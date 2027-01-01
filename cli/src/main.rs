@@ -472,7 +472,7 @@ fn is_move(m: &str) -> bool {
 /// All commands but those of `MORE`.
 const COMMANDS: [&str; 32] = ["raid", "colo", "auto", "gear", "sim", "esper", "awaken", "level", "s", "play", "turn", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
 /// Those that names hold too ("Edgar lv party 40", "10/10 arena", "view ranking"), `pull` and `type`.
-const MORE: [&str; 6] = ["to", "party", "arena", "ranking", "pull", "type"];
+const MORE: [&str; 7] = ["to", "party", "arena", "ranking", "pull", "type", "bag"];
 
 /// The words of a name, up to the next command; a quoted name may hold any word.
 fn name<'a>(cmd: &str, a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
@@ -1053,7 +1053,7 @@ fn of_tour(word: &str) -> bool {
 fn use_of(args: &[String]) -> Use {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["i" | "own" | "st" | "opt" | "chain" | "sim" | "mon" | "ranking", ..] => Use::Data,
-        [] | ["s"] | ["hits" | "map" | "raw", ..] | ["w", "change"] => Use::Look,
+        [] | ["s"] | ["hits" | "map" | "raw" | "bag", ..] | ["w", "change"] => Use::Look,
         ["w", "change", ms] if ms.parse::<f32>().is_ok() => Use::Look,
         ["tour", ref words @ ..] if words.contains(&"plan") && words.iter().all(|w| of_tour(w)) => Use::Look,
         _ => Use::Act,
@@ -1202,6 +1202,15 @@ fn main() {
                     Err(e) => die([e, not_live].join("\n").trim_end()),
                 }
                 return;
+            }
+            "bag" => {
+                s.settle_pending();
+                let r = s.dev.agent(&format!("bag {}", a.by_ref().collect::<Vec<_>>().join(" ").replace(';', " ")));
+                if r.is_empty() {
+                    die("no reply from agent");
+                }
+                print!("{r}");
+                exit(i32::from(r.starts_with('!')));
             }
             "hits" => {
                 s.settle_pending();
@@ -1803,7 +1812,7 @@ mod tests {
     fn calls_that_touch_the_game_go_one_after_the_other() {
         let of = |s: &str| use_of(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
         assert_eq!(["mon", "mon done dailies", "ranking live", "to home mon"].map(of), [Use::Data, Use::Data, Use::Data, Use::Act]);
-        assert_eq!(["i rain", "chain a / b", "", "s", "hits", "tour plan", "tour keys plan", "tour plan boss story skip 40,23"].map(of), [Use::Data, Use::Data, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look]);
+        assert_eq!(["i rain", "chain a / b", "", "s", "hits", "bag trust cyan", "tour plan", "tour keys plan", "tour plan boss story skip 40,23"].map(of), [Use::Data, Use::Data, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look, Use::Look]);
         assert_eq!(["tour skip 40,23", "t 4", "s t 4", "tour boss", "tour plan t 4", "play", "n"].map(of), [Use::Act, Use::Act, Use::Act, Use::Act, Use::Act, Use::Act, Use::Act]);
         let _game = fake::script("", &[]); // its own folder for files
         let first = alone("play all", Duration::ZERO).unwrap();

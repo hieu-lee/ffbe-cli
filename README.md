@@ -130,7 +130,8 @@ the quest by itself, until `t repeatswitch` in a battle. `ffbe auto QUEST N` doe
 Gear: `ffbe t unit t Rain t equip t "lhand Empty" t "Leather Shield"` puts on one piece (`(worn by X)`
 in the list = another unit has it; of the copies on the screen `t` takes a free one first); `st rain +def`
 tells which. The esper slot is under the unit on the `UnitTop` screen (`no esper`). `ffbe to craft t
-createequip` lists what can be forged, one recipe per line.
+createequip` lists what can be forged, one recipe per line. In FFBE ReVision, whose Home has no tiles
+for them, `to craft` and `to equipment` go over the page of the items.
 
 Summons: `i UNIT /banner` lists the banners that feature a unit, and `i banner ID` its prices,
 rates and season. `to banner ID` opens its page from anywhere; there and on the next page the
@@ -342,6 +343,22 @@ Monday. What `mon date` noted stands in `mon-dates` beside the last screen (`FFB
 `unused:` lines tell what stands there for nothing in FFBE ReVision while it runs: Megacites for an esper below its highest
 level, and units whose materials and gil for the next awakening are there. The items come from the game, the levels from the
 last page of each unit or esper that was open (`grown` beside the last screen): one that was never open is not named.
+
+`ffbe bag` tells what the account has, from the memory of the game, without opening a page: gear, materia and items with their
+numbers, and with `trust` each unit with its trust, the highest first. A text leaves only the lines with it:
+
+```
+$ ffbe bag gear dagger
+gear: 2
+Dagger x3
+Mythril Dagger x1
+$ ffbe bag trust cyan
+Cyan lv 60: trust 12.3%
+```
+
+In FFBE ReVision gear and materia that came since the last look, for example by a trust that is complete, also stand under the
+screens outside of fights, maps and web pages for ten minutes (`new: Kaiser Knuckles`). The first look after a start of the game
+or a new version of the CLI only notes what is there.
 
 `ffbe ranking` tells the places in the arena of FFBE ReVision from a copy, so also in the middle of a fight:
 

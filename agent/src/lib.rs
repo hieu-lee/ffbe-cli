@@ -3,6 +3,7 @@
 //! serves a compact text view on 127.0.0.1:47123 (Windows: see `port_of`). Offsets come from the exported getters of the
 //! shipped libgame.so.
 
+mod bag;
 mod chain;
 mod data;
 mod esper;
@@ -2287,7 +2288,9 @@ fn with_info(mut s: String) -> String {
         if ["Result", "Dungeon", "Area", "Gate", "Home", "SupportSelect", "ReadyForMission"].iter().any(|b| s.starts_with(b)) {
             map::leave();
         }
-        return s;
+        // Not under a page of the web, whose last line tells that it is there, nor under a screen that shows nothing yet.
+        let bare = s.split(' ').next().is_some_and(|c| c.contains("Battle")) || web::on(&s) || !web::told(&s);
+        return if bare { s } else { s + &bag::news() };
     }
     let Some(mut m) = map::read(false) else { return s };
     let mut id = s.lines().filter_map(|l| l.split(' ').next()?.parse::<usize>().ok()).max().map_or(0, |i| i + 1);
@@ -2565,6 +2568,7 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         ("ranking", _) if a.next() == Some("ask") => ranking::ask(),
         ("ranking", _) => ranking::copy(),
         ("stock", _) => tour::stock(),
+        ("bag", _) => bag::bag(cmd[3..].trim()),
         ("grow", _) => tour::grow(cmd[4..].trim()),
         ("board", _) => data::board(cmd[5..].trim()),
         ("goals", _) => data::objectives(cmd[5..].trim()),
@@ -2721,7 +2725,7 @@ fn way(line: &str) -> Way {
             ["goals" | "ahead" | "held", ..] => Way::Plan,
             // With a third number `d` waits for the effect of an input.
             ["d", ..] if words.len() > 3 => Way::Act,
-            ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "waited" | "dir" | "scene" | "stock" | "change", ..] => Way::Look,
+            ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "waited" | "dir" | "scene" | "stock" | "bag" | "change", ..] => Way::Look,
             _ => Way::Act,
         }
     };

@@ -980,7 +980,7 @@ fn block(at: u64, size: usize) -> Option<Vec<u8>> {
 }
 
 /// The objects of a cocos2d::__Array.
-fn array(array: u64) -> Vec<u64> {
+pub(crate) fn array(array: u64) -> Vec<u64> {
     let list = p(array + 0x30);
     let n = p(list).min(20_000) as usize;
     let all = block(p(list + 0x10), 8 * n).unwrap_or_default();
@@ -988,7 +988,7 @@ fn array(array: u64) -> Vec<u64> {
 }
 
 /// The objects of a cocos2d::__Dictionary with their numbers.
-fn dictionary(dictionary: u64) -> Vec<(i64, u64)> {
+pub(crate) fn dictionary(dictionary: u64) -> Vec<(i64, u64)> {
     let mut all = Vec::new();
     let mut element = p(dictionary + 0x30);
     while element != 0 && all.len() < 100_000 {
@@ -1033,7 +1033,7 @@ fn world(db: &Db) -> Option<World> {
 }
 
 /// How many of each item the player has, by its number.
-fn items(base: u64) -> HashMap<i32, i32> {
+pub(crate) fn items(base: u64) -> HashMap<i32, i32> {
     let number = |a: u64, at: u64| rd::<i32>(a + at).unwrap_or(0);
     let mut items = HashMap::new();
     array(base + ITEMS).into_iter().for_each(|i| *items.entry(number(i, 0x24)).or_insert(0) += number(i, 0x28));
