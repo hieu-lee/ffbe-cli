@@ -117,6 +117,12 @@ Make units and parties stronger:
               the list comes, which has only units that are not in this party. The esper of a place stays. A
               unit that is new in a party has other gear there, or none: then gear. Without places: show it (a
               line of its own, first and last: names can hold the word party)
+ craft NAME [N|max] .. [keep MATERIAL=N ..]   make these things one after the other, as craft 'Hyper Wrist' 2 Steal
+              keep 'Iron Ore=10'. First it counts what the whole order takes: when something is missing it names all
+              of that and makes nothing. Never for lapis, and nothing that uses up gear or materia. keep = so many
+              stay; max = as many as there is enough for (last)
+ craft list [TEXT]   your recipes: what can be made now and how often, and what is missing for the rest, from the
+              memory of the game: no page opens. TEXT = only those with it in their name or materials (last)
  bag [gear|materia|items|trust] [TEXT]   what you have, with numbers, from the memory of the game: no page
               opens. trust = each unit with its trust, the highest first. TEXT = only lines with this text:
               bag gear sword, bag trust cyan. In FFBE ReVision gear and materia that came since the last look,

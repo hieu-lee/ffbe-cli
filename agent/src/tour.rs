@@ -1094,7 +1094,7 @@ pub fn stock() -> String {
 }
 
 /// A libc++ string of any length.
-fn long(at: u64) -> Vec<u8> {
+pub(crate) fn long(at: u64) -> Vec<u8> {
     match rd::<u8>(at) {
         Some(n) if n & 1 == 0 => block(at + 1, usize::from(n >> 1)),
         _ => block(p(at + 16), p(at + 8).min(1 << 20) as usize),
@@ -1103,7 +1103,7 @@ fn long(at: u64) -> Vec<u8> {
 }
 
 /// Four switches are one hexadecimal digit, the first one its highest bit.
-fn bit(text: &[u8], at: usize) -> bool {
+pub(crate) fn bit(text: &[u8], at: usize) -> bool {
     text.get(at / 4).and_then(|c| (*c as char).to_digit(16)).is_some_and(|d| d >> (3 - at % 4) & 1 == 1)
 }
 

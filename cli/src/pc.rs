@@ -12,6 +12,12 @@ const AGENT: &[u8] = include_bytes!(env!("FFBE_AGENT_EXE"));
 /// see the window of the game nor get its graphics.
 const SCHTASKS: &str = "/mnt/c/Windows/System32/schtasks.exe";
 
+/// With FFBE_LOOK=1 each request is answered by a program of its own, which touches nothing: a new version can look at the game
+/// while another one plays. Otherwise each would end the agent of the other.
+fn only_looks() -> bool {
+    std::env::var_os("FFBE_LOOK").is_some()
+}
+
 /// The folder of the game, and the name of its program.
 pub struct Pc { dir: PathBuf, program: &'static str }
 
@@ -92,6 +98,12 @@ impl Pc {
             return;
         }
         self.write_agent();
+        if only_looks() {
+            if self.agent("v").trim() != AGENT_VER {
+                die("the game does not run, and with FFBE_LOOK nothing starts it");
+            }
+            return;
+        }
         // One of another version leaves its port to this one.
         if !self.agent("v").is_empty() {
             self.agent("q");
@@ -219,7 +231,9 @@ impl Pc {
 impl Host for Pc {
     fn agent(&self, cmd: &str) -> String {
         let start = std::time::Instant::now();
-        let o = run(Command::new(self.program()).args(["ask", &limit(cmd).to_string()]).current_dir(&self.dir), cmd);
+        let seconds = limit(cmd).to_string();
+        let how = if only_looks() { vec!["look"] } else { vec!["ask", &seconds] };
+        let o = run(Command::new(self.program()).args(how).current_dir(&self.dir), cmd);
         if std::env::var_os("FFBE_TRACE").is_some() && cmd != "waited" {
             eprintln!("{:5} ms {}", start.elapsed().as_millis(), cmd.chars().take(100).collect::<String>());
             // What the game took of it, and what the wait added.
@@ -262,7 +276,7 @@ impl Host for Pc {
     }
     fn connect(&self) {
         self.attach();
-        if !self.fine(SLEEPS) {
+        if !only_looks() && !self.fine(SLEEPS) {
             self.launched();
         }
     }

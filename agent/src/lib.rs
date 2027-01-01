@@ -5,6 +5,7 @@
 
 mod bag;
 mod chain;
+mod craft;
 mod data;
 mod duel;
 mod esper;
@@ -279,7 +280,8 @@ fn classify(n: &str) -> (Kind, String) {
         if !c.is_empty() && !c.starts_with("bg") && !matches!(c, "base" | "frame" | "glow" | "shadow" | "line" | "effect" | "on" | "off") {
             // "spd_tab_event2", but "gacha_tab_pay_1" and "unit_tab_UOC_units_1": the open tab.
             let first = n.starts_with("gacha") || n.contains("_UOC_");
-            let open = n.contains("_tab_") && n.ends_with(if first { '1' } else { '2' });
+            // And those of the recipes: "cre_label_armor_1".
+            let open = n.contains("_tab_") && n.ends_with(if first { '1' } else { '2' }) || n.starts_with("cre_label_") && n.ends_with("_1");
             let open = if open { " +selected" } else { "" };
             return (Kind::Cap, format!("{c}{open}"));
         }
@@ -2580,6 +2582,7 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         ("ranking", _) if a.next() == Some("ask") => ranking::ask(),
         ("ranking", _) => ranking::copy(),
         ("stock", _) => tour::stock(),
+        ("craft", _) => craft::craft(),
         ("bag", _) => bag::bag(cmd[3..].trim()),
         ("quest", _) => tour::quest(cmd[5..].trim()),
         ("grow", _) => tour::grow(cmd[4..].trim()),
@@ -2746,7 +2749,7 @@ fn way(line: &str) -> Way {
             ["goals" | "ahead" | "held", ..] => Way::Plan,
             // With a third number `d` waits for the effect of an input.
             ["d", ..] if words.len() > 3 => Way::Act,
-            ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "waited" | "dir" | "scene" | "stock" | "bag" | "quest" | "change" | "mine", ..] => Way::Look,
+            ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "waited" | "dir" | "scene" | "stock" | "bag" | "craft" | "quest" | "change" | "mine", ..] => Way::Look,
             _ => Way::Act,
         }
     };
@@ -2880,6 +2883,16 @@ pub(crate) fn lookup(line: &str) -> String {
     }
     host::refresh();
     handle(line.trim(), &mut None)
+}
+
+/// The answer to a request that only looks at the game.
+#[cfg(windows)]
+pub(crate) fn look(line: &str) -> String {
+    if ![Way::Look, Way::Data, Way::Plan].contains(&way(line)) {
+        return "!this touches the game\n".into();
+    }
+    host::refresh();
+    line.split(';').map(|cmd| handle(cmd.trim(), &mut None)).collect()
 }
 
 /// Answer one request.
@@ -3311,6 +3324,7 @@ mod tests {
         assert_eq!(classify("middlebutton_label_close").1, "close");
         assert_eq!(classify("footer_btn_home_off").1, "home");
         assert_eq!(classify("sq_label_quest2").1, "quest");
+        assert_eq!(["cre_label_magic_black_1", "cre_label_armor_2"].map(|n| classify(n).1), ["magic_black +selected", "armor"]);
         assert_eq!(["spd_tab_event2", "spd_tab_enemy1", "gacha_tab_pay_1", "gacha_tab_free_2", "unit_tab_UOC_units_1", "unit_tab_UOC_unitprism_2"].map(|n| classify(n).1), ["event +selected", "enemy", "pay +selected", "free", "UOC_units +selected", "UOC_unitprism"]);
         assert_eq!(classify("battle_com_auto_btn").1, "auto");
         assert_eq!(classify("event_skipbutton").1, "skip");

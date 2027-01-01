@@ -38,7 +38,7 @@ WaveBattle
 | look and tap | `s` `t` `h` `sw` `k` `w` `num` `n` `hear` `start` |
 | go somewhere, walk, and take what lies there | `to` `tour` `map` `mv` `go` |
 | fight | `play` `auto` `raid` `arena` `colo` `turn` `x` `hits` |
-| make units and parties stronger | `gear` `party` `level` `awaken` `esper` |
+| make units and parties stronger | `gear` `party` `level` `awaken` `esper` `craft` |
 | plan an attack | `chain` `sim` `opt` |
 | look something up | `i` `own` `st` `bag` `quest` |
 | keep an eye on the account | `mon` `ranking` |
@@ -138,6 +138,20 @@ rates and season. `to banner ID` opens its page from anywhere; there and on the 
 button says what it takes (`free 1`, `ticket 1`, `summon 500`). For example, `ffbe to banner 9200009
 t free t free n` takes a free summon and prints the units, and another `n` goes on to the bonus
 items and back. `!.. is used up` means that the limit of the day or week is reached.
+
+Crafts: `ffbe craft "Hyper Wrist" 2 Steal` makes things one after the other, without leaving their list between two of the same kind. Before
+the first tap it counts all materials and the gil for the whole order, in the memory of the game, and when something is missing it names all of
+that and makes nothing. `keep "Iron Ore=10"` at the end leaves so many of a material alone, `max` in place of a number makes as many as there is
+enough for. Before each start it compares the question of the game with what was meant, and says no to one about lapis. What takes gear or materia
+has to be made by hand, as somebody may wear that. `ffbe craft list [TEXT]` tells of all recipes you have, without opening a page:
+
+```
+can be made now: 2
+Hyper Wrist (have 10) x3: 5 Gaia's Tear, 3 Dragon Fang, 5 Quality Stone, 8 Iron Ore, 200 gil each
+Potion (have 17) x75: 1 Water Cryst, 1 Life Orb, 20 gil each
+not now: 1
+Steal (have 1): missing 1 Alcryst (has 0 of 1)
+```
 
 ### Travel
 
@@ -536,6 +550,7 @@ during development.
 | --- | --- |
 | `FFBE_PC` | `/mnt/c/Users/$USER/Exvius`: the folder of the Windows version. With an `Exvius.exe` or a `ReVision.exe` there, the CLI plays that one, else the emulator (`FFBE_PC= ffbe` forces it) |
 | `FFBE_TRACE` | when set, each request to the Windows version prints its time on the error output, and `play` each page that it sees. After an input a second line tells when the game was ready again, counted from the first input of the request (for `to` and the stones of an esper from the last step), and how long the screen then took to stand still |
+| `FFBE_LOOK` | when set, each request to the Windows version is answered by a program of its own that only looks: a build in the making can so try `s`, `bag`, `quest` and the like while another one plays, whose agent it would otherwise end. Give it its own `FFBE_CACHE` |
 | `FFBE_ADB` | `/mnt/c/Program Files/BlueStacks_polar/HD-Adb.exe` (WSL plus BlueStacks) |
 | `FFBE_SERIAL` | `127.0.0.1:6610` |
 | `FFBE_PKG` | `com.exvius.offline.test` |

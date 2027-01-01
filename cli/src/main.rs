@@ -2,6 +2,7 @@
 //! or its Windows port.
 //! Every command prints the settled screen: scene line, then "id label" per item.
 
+mod craft;
 mod esper;
 #[cfg(test)]
 mod fake;
@@ -477,7 +478,7 @@ fn is_move(m: &str) -> bool {
 /// All commands but those of `MORE`.
 const COMMANDS: [&str; 33] = ["hear", "raid", "colo", "auto", "gear", "sim", "esper", "awaken", "level", "s", "play", "turn", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
 /// Those that names hold too ("Edgar lv party 40", "10/10 arena", "view ranking"), `pull` and `type`.
-const MORE: [&str; 8] = ["to", "party", "arena", "ranking", "pull", "type", "bag", "quest"];
+const MORE: [&str; 9] = ["to", "party", "arena", "ranking", "pull", "type", "bag", "quest", "craft"];
 
 /// The words of a name, up to the next command; a quoted name may hold any word.
 fn name<'a>(cmd: &str, a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
@@ -1087,7 +1088,7 @@ fn of_tour(word: &str) -> bool {
 fn use_of(args: &[String]) -> Use {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["i" | "own" | "st" | "opt" | "chain" | "sim" | "mon" | "ranking", ..] => Use::Data,
-        [] | ["s"] | ["hits" | "map" | "raw" | "bag" | "quest", ..] | ["w", "change" | "turn"] => Use::Look,
+        [] | ["s"] | ["hits" | "map" | "raw" | "bag" | "quest", ..] | ["craft", "list", ..] | ["w", "change" | "turn"] => Use::Look,
         ["w", "change" | "turn", ms] if ms.parse::<f32>().is_ok() => Use::Look,
         ["tour", ref words @ ..] if words.contains(&"plan") && words.iter().all(|w| of_tour(w)) => Use::Look,
         _ => Use::Act,
@@ -1249,6 +1250,11 @@ fn main() {
                 print!("{r}");
                 exit(i32::from(r.starts_with('!')));
             }
+            "craft" if a.peek() == Some(&"list") => {
+                s.settle_pending();
+                s.craft(&a.by_ref().collect::<Vec<_>>()).unwrap_or_else(|e| die(&e));
+                return;
+            }
             "hits" => {
                 s.settle_pending();
                 print!("{}", s.dev.agent("hits"));
@@ -1334,10 +1340,10 @@ fn main() {
                 s.sim(q.trim()).unwrap_or_else(|e| die(&e)).iter().for_each(|l| println!("{l}"));
                 return;
             }
-            "esper" | "awaken" | "level" | "gear" | "party" | "auto" | "raid" | "colo" | "arena" => {
+            "esper" | "awaken" | "level" | "gear" | "party" | "auto" | "raid" | "colo" | "arena" | "craft" => {
                 s.flush();
                 let words: Vec<&str> = a.by_ref().collect();
-                match cmd { "esper" => s.esper(&words), "awaken" => s.awaken(&words), "gear" => s.gear(&words), "party" => s.party(&words), "auto" => s.auto(&words), "raid" => s.raid(&words), "colo" => s.colo(&words), "arena" => s.arena(&words), _ => s.level(&words) }.unwrap_or_else(|e| die(&e));
+                match cmd { "esper" => s.esper(&words), "awaken" => s.awaken(&words), "craft" => s.craft(&words), "gear" => s.gear(&words), "party" => s.party(&words), "auto" => s.auto(&words), "raid" => s.raid(&words), "colo" => s.colo(&words), "arena" => s.arena(&words), _ => s.level(&words) }.unwrap_or_else(|e| die(&e));
                 // The game is on another page than the last one that was printed: its ids are no longer good.
                 let _ = std::fs::remove_file(cached("screen"));
                 return;

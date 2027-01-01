@@ -6,7 +6,8 @@
 //! `ffbe-agent serve FOLDER` starts the game of that folder unless it runs, and answers until it
 //! ends. It has to run on the desktop of the user, to see the window. `ffbe-agent ask SECONDS` hands
 //! the request on its input to that one: programs of WSL cannot reach 127.0.0.1 of Windows. `ffbe-agent
-//! lookup` answers what needs only the tables by itself.
+//! lookup` answers what needs only the tables by itself, and `ffbe-agent look` what only looks at the game that runs: a new
+//! version can so be tried while another one plays.
 
 use crate::data::top;
 use crate::touch::Deliver;
@@ -25,6 +26,7 @@ use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, VirtualQueryEx, FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, OpenProcess, QueryFullProcessImageNameW, SetThreadPriority, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_LOWEST,
@@ -46,6 +48,7 @@ pub fn main() {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["serve", folder] => serve(Path::new(folder)),
         ["lookup"] => lookup(),
+        ["look"] => look(),
         ["ask", seconds] => {
             let _ = ask(seconds.parse().unwrap_or(30));
         }
@@ -102,6 +105,21 @@ fn lookup() {
     let _ = std::io::stdout().write_all(crate::lookup(&request).as_bytes());
 }
 
+/// `ffbe-agent look` answers a request that touches nothing, beside an agent that plays. It never starts the game, and does
+/// without its window, which a program that WSL starts may not see.
+fn look() {
+    let (Ok(request), Ok(folder)) = (request(), own_folder()) else { exit(1) };
+    priority(false);
+    let (program, title) = game_in(&folder);
+    let (mut all, mut size) = ([0; 4096], 0);
+    unsafe { K32EnumProcesses(all.as_mut_ptr(), size_of_val(&all) as u32, &mut size) };
+    let id = all[..size as usize / size_of::<u32>()].iter().find(|id| runs(**id, &folder.join(program)));
+    let Some(id) = id else { exit(1) };
+    let process = unsafe { OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, 0, *id) } as usize;
+    let _ = GAME.set(Game { process, window: 0, data: data_in(&folder), online: title == "FFBE ReVision" });
+    let _ = std::io::stdout().write_all(crate::look(&request).as_bytes());
+}
+
 fn serve(folder: &Path) {
     let (program, title) = game_in(folder);
     let program = folder.join(program);
@@ -139,19 +157,25 @@ fn find(program: &Path, title: &str) -> Option<(HWND, u32)> {
         if window.is_null() {
             return None;
         }
-        let (mut id, mut path, mut n) = (0, [0u16; 1024], 1024);
-        unsafe {
-            GetWindowThreadProcessId(window, &mut id);
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
-            if process.is_null() || QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut n) == 0 {
-                n = 0;
-            }
-            CloseHandle(process);
-        }
-        if String::from_utf16_lossy(&path[..n as usize]).eq_ignore_ascii_case(&program.to_string_lossy()) {
+        let mut id = 0;
+        unsafe { GetWindowThreadProcessId(window, &mut id) };
+        if runs(id, program) {
             return Some((window, id));
         }
     }
+}
+
+/// Whether the process with this number runs from this file.
+fn runs(id: u32, program: &Path) -> bool {
+    let (mut path, mut n) = ([0u16; 1024], 1024);
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        if process.is_null() || QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut n) == 0 {
+            n = 0;
+        }
+        CloseHandle(process);
+    }
+    String::from_utf16_lossy(&path[..n as usize]).eq_ignore_ascii_case(&program.to_string_lossy())
 }
 
 /// Copy `n` bytes of the game's memory; false when it cannot be read.

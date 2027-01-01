@@ -17,10 +17,10 @@ const KINDS: [(&str, &str); 3] = [("gear", "21"), ("materia", "22"), ("items", "
 /// Those of which news are told.
 const LISTS: [&str; 2] = ["21", "22"];
 
-const NOTHING: &str = "!nothing like this is there: has the player signed in?\n";
+pub const NOTHING: &str = "!nothing like this is there: has the player signed in?\n";
 
 /// How many of each thing of a kind there are, by its number. (UserItemInfoCommon::getItemId and getItemNum)
-fn of_kind(base: u64, kind: &str) -> BTreeMap<i32, i32> {
+pub fn of_kind(base: u64, kind: &str) -> BTreeMap<i32, i32> {
     match kind {
         "21" => counts(base + GEAR),
         "22" => counts(base + MATERIA),
