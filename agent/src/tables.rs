@@ -74,7 +74,7 @@ fn plain(file: &[u8], key: &str) -> Option<String> {
             if row.starts_with(['{', '[']) {
                 out += row;
             } else {
-                let mut parts = row.split('^').map(quoted);
+                let mut parts = row.split('^').map(crate::data::quoted);
                 let id = parts.next()?;
                 out += &format!("{{\"key\":{id},\"v\":[{}]}}", parts.collect::<Vec<_>>().join(","));
             }
@@ -82,18 +82,6 @@ fn plain(file: &[u8], key: &str) -> Option<String> {
         }
     }
     Some(out)
-}
-
-fn quoted(s: &str) -> String {
-    let mut q = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' | '\\' => q.extend(['\\', c]),
-            c if c < ' ' => q += &format!("\\u{:04x}", c as u32),
-            c => q.push(c),
-        }
-    }
-    q + "\""
 }
 
 /// The newest version of each table in a folder, by id.

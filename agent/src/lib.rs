@@ -25,6 +25,8 @@ mod tables;
 mod talk;
 mod touch;
 mod tour;
+mod web;
+pub use web::on;
 
 #[cfg(windows)]
 use pc as host;
@@ -1445,8 +1447,22 @@ fn elements(view: View) -> Result<(String, Ctx), &'static str> {
     Ok((scene, cx))
 }
 
-/// One screen snapshot: scene name, then "id x y label" per item, top-to-bottom.
+/// One screen snapshot: scene name, then "id x y label" per item, top-to-bottom. A page of the web that lies over the game takes
+/// the place of what it covers.
 fn snapshot(view: View) -> String {
+    let page = match web::read() {
+        None => return game_snapshot(view),
+        Some(Err(e)) => return web::unread(&e),
+        Some(Ok(page)) => page,
+    };
+    match view {
+        View::Raw => game_snapshot(view) + &page.raw(),
+        _ if page.whole() => page.screen(),
+        _ => page.over(&game_snapshot(view)),
+    }
+}
+
+fn game_snapshot(view: View) -> String {
     let (scene, mut cx) = match elements(view) {
         Ok(s) => s,
         Err(e) => return format!("!{e}\n"),
@@ -2044,6 +2060,9 @@ fn accepts_input() -> bool {
 /// its command while none is acting, or somebody talks. The result of a fight on a map shows in
 /// its battle scene, where nobody gets a command any more.
 fn my_move(s: &str) -> bool {
+    if web::loads(s) || s.starts_with("Page") {
+        return !web::loads(s); // a whole page can be a single picture, which would be a game that loads
+    }
     if !s.split(' ').next().is_some_and(|c| c.ends_with("BattleScene")) || s.lines().any(|l| l.ends_with(" battle_result")) {
         return !loading(s, 0);
     }
@@ -2092,21 +2111,29 @@ fn helpless(s: &str) -> usize {
 
 /// Whether two screens list the same items at the same places, but for the few pixels that a
 /// button floats up and down, a long text that scrolls by in a narrow line, and the money on
-/// Home, whose numbers are made anew all the time.
+/// Home, whose numbers are made anew all the time. On a page of the web a clock may go on.
 fn still(a: &str, b: &str) -> bool {
-    a == b || a.lines().count() == b.lines().count() && a.lines().zip(b.lines()).all(|(a, b)| same_row(a, b))
+    let clocks = web::on(a) && web::on(b);
+    a == b || a.lines().count() == b.lines().count() && a.lines().zip(b.lines()).all(|(a, b)| same_row(a, b, clocks))
+}
+
+/// Whether two screens as they are printed list the same items, but for clocks anywhere. The lines under the items do not count.
+pub fn unchanged(now: &str, before: &str) -> bool {
+    let shown = |s: &str| s.lines().enumerate().filter(|(n, l)| *n == 0 || l.starts_with(|c: char| c.is_ascii_digit())).map(|l| l.1.to_string()).collect::<Vec<_>>();
+    let (now, before) = (shown(now), shown(before));
+    now.len() == before.len() && now.iter().zip(&before).all(|(a, b)| same_row(a, b, true))
 }
 
 fn money(label: &str) -> bool {
     label.starts_with("coin ") && label.contains(" dia")
 }
 
-fn same_row(a: &str, b: &str) -> bool {
+fn same_row(a: &str, b: &str, clocks: bool) -> bool {
     let near = |a: &str, b: &str| a == b || a.parse::<i32>().ok().zip(b.parse::<i32>().ok()).is_some_and(|(a, b)| (a - b).abs() < 12);
     let row = |l: &str| l.splitn(4, ' ').map(String::from).collect::<Vec<_>>();
     match (&row(a)[..], &row(b)[..]) {
         ([i, _, _, text], [j, _, _, other]) if money(text) && money(other) => i == j,
-        ([i, x, y, text], [j, u, v, other]) => i == j && text == other && near(y, v) && (near(x, u) || text.len() > 30),
+        ([i, x, y, text], [j, u, v, other]) => i == j && (text == other || clocks && web::ticks(text, other)) && near(y, v) && (near(x, u) || text.len() > 30),
         _ => a == b,
     }
 }
@@ -2118,7 +2145,7 @@ fn moved<'a>(now: &'a str, before: &str) -> &'a str {
         row.splitn(4, ' ').nth(3).unwrap_or(row)
     }
     let row = if now.lines().count() == before.lines().count() {
-        now.lines().zip(before.lines()).find(|(a, b)| !same_row(a, b)).map(|rows| rows.0)
+        now.lines().zip(before.lines()).find(|(a, b)| !same_row(a, b, false)).map(|rows| rows.0)
     } else {
         // Behind a line that is new all have other numbers.
         now.lines().skip(1).find(|a| !money(label(a)) && !before.lines().any(|b| label(a) == label(b)))
@@ -2159,7 +2186,7 @@ fn rest(settle: u64, screen: &str, mark: &str) -> (u64, u32) {
         // scrolls its list by itself, it asks for less.)
         return (2 * settle, 6);
     }
-    if menu || now.contains("TargetSelect") {
+    if menu || now.contains("TargetSelect") || now.starts_with("Page") {
         return (settle.min(60), 6);
     }
     if now.ends_with("BattleScene") {
@@ -2185,7 +2212,7 @@ fn stable(settle: u64, max: u64, react: u64) -> String {
         stay();
         let t = Instant::now();
         let plays = plays();
-        let mut idle = plays || accepts_input();
+        let mut idle = plays || web::covers() || accepts_input();
         if idle {
             let s = snapshot(View::Screen);
             reacted |= !still(&s, &mark);
@@ -2292,9 +2319,41 @@ fn header_size(s: &str) -> Option<(f32, f32)> {
     Some((it.next()??, it.next()??))
 }
 
+/// A screen as a part of a request, which is one line with ';' between its commands; or that back into the screen.
+pub fn packed(screen: &str, pack: bool) -> String {
+    [("\n", "\u{1}"), (";", "\u{2}")].iter().fold(screen.to_string(), |s, (plain, packed)| if pack { s.replace(plain, packed) } else { s.replace(packed, plain) })
+}
+
+/// The first screen that is another one than `before` and stays so, or the last one when it is `over`. `look(true)` waits until the screen
+/// stands still. A page that loads anew shows nothing meanwhile, or does not answer: that is no change.
+fn until_changed(before: &str, mut over: impl FnMut() -> bool, mut look: impl FnMut(bool) -> String) -> String {
+    let other = |s: &str| web::told(s) && !unchanged(s, before);
+    loop {
+        let (t, now) = (Instant::now(), look(false));
+        std::thread::sleep(t.elapsed()); // half the time at most
+        if other(&now) {
+            let now = look(true);
+            if other(&now) {
+                return now;
+            }
+        }
+        if over() {
+            return look(true);
+        }
+    }
+}
+
+/// Nothing, or what went wrong, as a reply.
+fn told(done: Result<(), String>) -> String {
+    done.map_or_else(|e| format!("!{e}\n"), |()| String::new())
+}
+
 /// Gesture through the cocos view; the handles are (re)made on first use or failure.
 fn gesture(finger: &mut Option<host::Finger>, from: (f32, f32), to: (f32, f32), ms: u64) -> String {
     stay();
+    if let Some(done) = web::gesture(from, to, ms) {
+        return told(done);
+    }
     for _ in 0..2 {
         if finger.is_none() {
             match host::Finger::new() {
@@ -2469,6 +2528,7 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
             }
             String::new()
         }
+        ("to", _) if web::covers() => "!a page lies over the game: leave it first, by its button Close or Back\n".into(),
         ("to", _) => route::to(finger, cmd[2..].trim()),
         ("map", n) => map::read(true).map_or("!no map\n".into(), |m| m.ascii(n.first().map_or(10, |r| (*r as i32).clamp(2, 40)))),
         // The menu of a map keeps the map loaded below it, where a walk would press the menu's buttons.
@@ -2555,6 +2615,28 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
             taps.sort_by_key(|t| t.2);
             timed_taps(finger, &taps).map_or_else(|e| format!("!touch: {e}\n"), |()| String::new())
         }
+        // Press what has this label on a page over the game: "press X Y LABEL". When no page has it, it is of the game, at this point.
+        ("press", [x, y, ..]) => {
+            let label = packed(cmd.splitn(4, ' ').nth(3).unwrap_or(""), false);
+            web::press((*x, *y), &label).map_or_else(|| gesture(finger, (*x, *y), (*x, *y), 60), told)
+        }
+        // Write into a field of a page over the game: "type X Y TEXT".
+        ("type", _) => {
+            let words: Vec<&str> = cmd.splitn(4, ' ').collect();
+            let at = words.get(1).zip(words.get(2)).and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
+            at.map_or("!bad command: type X Y TEXT\n".into(), |at| told(web::write(at, words.get(3).unwrap_or(&""))))
+        }
+        // "change MS SCREEN": until the screen is another one, clocks aside: what a rival does in a duel. The new one.
+        ("change", [ms, ..]) => {
+            let (t, before) = (Instant::now(), packed(cmd.splitn(3, ' ').nth(2).unwrap_or(""), false));
+            let over = || {
+                std::thread::sleep(Duration::from_millis(100));
+                gone() || t.elapsed().as_millis() as f32 > *ms
+            };
+            until_changed(&before, over, |settle| with_info(if settle { stable(60, 1000, 0) } else { snapshot(View::Screen) }))
+        }
+        #[cfg(windows)]
+        ("k", [66.0]) if web::open() => told(web::enter()),
         #[cfg(windows)]
         ("k", [code]) => host::key(*code as u32),
         #[cfg(windows)]
@@ -2590,7 +2672,14 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         }
         ("d", n) => {
             let ms = |i: usize| n.get(i).map_or(0, |v| *v as u64);
-            let s = with_info(stable(ms(0), ms(1), ms(2)));
+            let mut s = stable(ms(0), ms(1), ms(2));
+            // What has just opened shows nothing yet: a page of the game, too.
+            let t = Instant::now();
+            while n.is_empty() && (s.lines().count() == 1 && !s.starts_with('!') || web::loads(&s)) && t.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(100));
+                s = snapshot(View::Screen);
+            }
+            let s = with_info(s);
             // The items stay readable when the game hangs, but no tap works any more.
             if frozen() { format!("!frozen\n{s}") } else { s }
         }
@@ -2632,7 +2721,7 @@ fn way(line: &str) -> Way {
             ["goals" | "ahead" | "held", ..] => Way::Plan,
             // With a third number `d` waits for the effect of an input.
             ["d", ..] if words.len() > 3 => Way::Act,
-            ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "waited" | "dir" | "scene" | "stock", ..] => Way::Look,
+            ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "waited" | "dir" | "scene" | "stock" | "change", ..] => Way::Look,
             _ => Way::Act,
         }
     };
@@ -2695,8 +2784,8 @@ fn serve_on(l: TcpListener, halves: bool, patience: Duration) {
                 let (acts, server) = (acts.clone(), ours.clone());
                 let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut line = String::new();
-                // The CLI sends its request at once.
-                if BufReader::new(std::io::Read::take(&s, 4096)).read_line(&mut line).is_err() {
+                // The CLI sends its request at once; `change` has a whole screen in it.
+                if BufReader::new(std::io::Read::take(&s, 1 << 20)).read_line(&mut line).is_err() {
                     continue;
                 }
                 let line = line.trim().to_string();
@@ -2790,7 +2879,7 @@ fn answer(s: std::net::TcpStream, line: &str, server: &std::sync::Arc<Server>, f
         let failed = r.starts_with('!');
         out += &r;
         if failed {
-            if cmd.split(' ').next().is_some_and(|c| ["t", "s", "x", "k", "again", "past", "mv", "g", "to", "num", "tour", "visit", "talk"].contains(&c)) {
+            if cmd.split(' ').next().is_some_and(|c| ["t", "s", "press", "type", "x", "k", "again", "past", "mv", "g", "to", "num", "tour", "visit", "talk"].contains(&c)) {
                 out += &with_info(snapshot(View::Screen));
             }
             break;
@@ -2849,6 +2938,28 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_is_unchanged_but_for_what_is_told_beside_it() {
+        let screen = |rows: &str, info: &str| format!("MapScene 900 1600\n0 9 9 menu\n{rows}{info}");
+        assert!(unchanged(&screen("", "map you 4,5; npc 9,9\n"), &screen("", "map you 4,6; npc 9,9\n")));
+        assert!(!unchanged(&screen("1 9 90 npc 4,23\n", ""), &screen("", "")));
+        assert!(unchanged("HomeScene 9 9\n0 9 9 remaining 57:41 9/10 arena\n", "HomeScene 9 9\n0 9 9 remaining 57:42 9/10 arena\n"), "a clock of the game");
+        let packed = packed("a;b\nc\n", true);
+        assert_eq!((packed.contains([';', '\n']), super::packed(&packed, false)), (false, "a;b\nc\n".into()));
+    }
+
+    #[test]
+    fn a_page_that_loads_anew_is_no_change() {
+        let (pick, ban) = ("Page/duel 9 9\n0 9 9 ·Pick 0:30\n", "Page/duel 9 9\n0 9 9 ·Ban 0:30\n");
+        let wait = |looks: &[&str], most: usize| {
+            let (mut looks, mut rounds) = (looks.iter(), 0);
+            until_changed(pick, || { rounds += 1; rounds > most }, |_| looks.next().unwrap().to_string())
+        };
+        assert_eq!(wait(&[pick, "!the page does not answer\n", "Page/duel 9 9\n", ban, ban], 9), ban);
+        assert_eq!(wait(&[ban, pick, ban, ban], 9), ban, "only for a moment");
+        assert_eq!(wait(&[pick, pick, pick], 1), pick, "the time is over");
+    }
+
+    #[test]
     fn requests_that_only_read_run_beside_one_that_acts() {
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = l.local_addr().unwrap().port();
@@ -2865,6 +2976,8 @@ mod tests {
         assert_eq!(quick("v"), VERSION);
         assert!(quick("i rain").starts_with("!no game tables"));
         assert_eq!(quick("hits"), "no hits in battle by the last x\n");
+        // As long as one with a whole screen in it.
+        assert_eq!(quick(&"v;".repeat(20_000)), VERSION.repeat(20_000));
         // Another one that acts waits, and gets its turn when the client of the first goes away.
         let next = move || std::thread::spawn(move || ask(port, "mv u1"));
         let waits = next();

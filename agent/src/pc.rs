@@ -16,11 +16,14 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use std::time::{Duration, Instant, SystemTime};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM};
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-use windows_sys::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION};
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, VirtualQueryEx, FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, OpenProcess, QueryFullProcessImageNameW, SetThreadPriority, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -282,6 +285,85 @@ pub fn ranking_state() -> u32 {
 
 pub fn ask_ranking() -> Result<(), String> {
     post(unsafe { RegisterWindowMessageW(wide(RANKING).as_ptr()) }, 0, 0)
+}
+
+/// Both the message that asks something of the page over the game and the property that tells of it (web.h of the PC version).
+const PAGE: &str = "ExviusPage";
+/// How long the browser may take for an answer.
+const PATIENCE: Duration = Duration::from_secs(3);
+
+/// 0 this game tells nothing of its pages, 1 none is open, 2 one loads, 3 it is there.
+pub fn page_state() -> u32 {
+    unsafe { GetPropW(game().window as _, wide(PAGE).as_ptr()) as u32 }
+}
+
+/// The browser takes no input while the window is minimised.
+pub fn show_window() {
+    if unsafe { IsIconic(game().window as _) } != 0 {
+        wake();
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// Ask the browser of the game one thing about its page, "COMMAND {JSON}". Where the page lies, in pixels of the game's screen, and
+/// the answer. Both go through a piece of memory that has the number of the message in its name.
+pub fn ask_page(question: &str) -> Result<([f32; 4], String), String> {
+    /// `PageQuestion` of web.h, before the text.
+    #[repr(C)]
+    struct Head { state: AtomicI32, size: u32, at: [f32; 4] }
+    const ROOM: usize = 2 << 20;
+    const HEAD: usize = size_of::<Head>();
+    /// Closes it also when this gives up; the game keeps what it has open.
+    struct Memory(HANDLE, MEMORY_MAPPED_VIEW_ADDRESS);
+    impl Drop for Memory {
+        fn drop(&mut self) {
+            unsafe {
+                UnmapViewOfFile(self.1);
+                CloseHandle(self.0);
+            }
+        }
+    }
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    if question.len() > ROOM - HEAD {
+        return Err("the question is too long".into());
+    }
+    // No other process asks with the same number.
+    let number = u64::from(std::process::id()) << 32 | u64::from(LAST.fetch_add(1, Ordering::Relaxed));
+    let name = wide(&format!("Local\\ExviusPage-{number}"));
+    let memory = unsafe {
+        let file = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, ROOM as u32, name.as_ptr());
+        if file.is_null() {
+            return Err("no memory for a question to the page".into());
+        }
+        Memory(file, MapViewOfFile(file, FILE_MAP_ALL_ACCESS, 0, 0, 0))
+    };
+    let start = memory.1.Value.cast::<u8>();
+    if start.is_null() {
+        return Err("no memory for a question to the page".into());
+    }
+    let head = start.cast::<Head>();
+    unsafe {
+        std::ptr::copy_nonoverlapping(question.as_ptr(), start.add(HEAD), question.len());
+        (*head).size = question.len() as u32;
+    }
+    post(unsafe { RegisterWindowMessageW(wide(PAGE).as_ptr()) }, number as WPARAM, 0)?;
+    let t = Instant::now();
+    let state = loop {
+        match unsafe { (*head).state.load(Ordering::Acquire) } {
+            0 if t.elapsed() > PATIENCE => return Err("the page over the game does not answer".into()),
+            0 => std::thread::sleep(Duration::from_millis(2)),
+            state => break state,
+        }
+    };
+    match state {
+        1 => unsafe {
+            let text = std::slice::from_raw_parts(start.add(HEAD), ((*head).size as usize).min(ROOM - HEAD));
+            Ok(((*head).at, String::from_utf8_lossy(text).into_owned()))
+        },
+        2 => Err("the page has gone".into()),
+        4 => Err("the page over the game is too long to read".into()),
+        _ => Err("the browser of the game refuses this".into()),
+    }
 }
 
 /// Hands touches to the game, as this message.

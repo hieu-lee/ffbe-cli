@@ -2,11 +2,17 @@ ffbe [-c] [cmd ...]   commands run in order; the settled screen is printed last
 
 Look and tap:
  s            screen (default)
- t T          tap
+ t T          tap; on a web page that covers the game it finds T wherever it is, and says what
+              it pressed
  h T [ms]     hold (default 800)
  sw T D [ms]  swipe from T, 300 ms (200 on the field of a battle); D = u|d|l|r[N] (400) or T
  k KEY        key (back|home|menu|enter|N; on the PC back|enter)
  w ms         wait (up to 600000)
+ w change [ms]   wait until the screen is another one than the last that was printed, or than after the
+              steps before it in this call, clocks aside (default 60000, at most 600000): what a rival does in
+              a duel
+ type T TEXT  write into a field of a web page, or take the choice of this name: type Search Sakura; then k enter
+              where the page wants it
  num N|max    set the slider that chooses a number (how many to buy, how often to repeat)
  n            skip cutscenes / tap through dialog ('»' items) until none is left; plays a summon up to the
               list of its results; from that list, closes it; from the results of a quest, Arena, a lost

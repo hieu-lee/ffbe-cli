@@ -42,7 +42,7 @@ impl Host for Fake {
 pub fn game(screen: &str, answer: impl Fn(&str) -> String + 'static) -> (Session, Asked) {
     let asked = Asked::default();
     let dev = Box::new(Fake { answer: Box::new(answer), asked: asked.clone(), other: Cell::default() });
-    (Session { dev, printed: Vec::new(), screen: screen.into(), live: !screen.is_empty(), queue: Vec::new(), coords: false, ran: false, waiting: None, opened: None, solved: Default::default() }, asked)
+    (Session { dev, printed: Vec::new(), page: false, screen: screen.into(), live: !screen.is_empty(), queue: Vec::new(), coords: false, ran: false, waiting: None, opened: None, solved: Default::default() }, asked)
 }
 
 /// A game that answers like this, beside another one.

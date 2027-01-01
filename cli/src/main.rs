@@ -116,6 +116,7 @@ fn limit(cmd: &str) -> u32 {
             ("g" | "visit" | "talk", _) => Some(300000.0), // a walk across a big map, on a slow device
             ("to", _) => Some(120000.0), // many screens
             ("num" | "pan", _) => Some(60000.0), // a pan drags across up to 40 screens
+            ("change", _) => v.get(1)?.parse().ok(),
             ("m", _) => Some(20000.0), // a film may have to end first
             ("again", 4) => v[3].parse::<f32>().ok().map(|n| 3000.0 * n), // a ring turns so often
             ("mv", n) => Some(30000.0 * (n - 1) as f32),
@@ -226,12 +227,13 @@ fn frame(s: &str) -> Option<(f32, f32)> {
 
 /// Label lookup, case-insensitive: exact match, then the name before a number, then
 /// prefix, then the start of a later word (plain labels before [pictures]), and of equal ones a ~disabled or
-/// covered item last. A word may be cut short but not begun late: "Leo" is not "Cleome". Of a piece
+/// covered item last, and what is only to be read on a page of the web ("·") after all. A word may be cut short but not begun late:
+/// "Leo" is not "Cleome". Of a piece
 /// that a unit wears, a free copy is taken if one shows. `sure` takes whole words only: not
 /// "Curada" for "Cura", which may be further up or down.
 fn find_label(items: &Items, t: &str, sure: bool) -> Option<(f32, f32)> {
     let t = t.to_lowercase();
-    let best = items.iter().filter_map(|i| Some(((rank(&i.3, &t, sure)?, i.3.starts_with('~')), i))).min_by_key(|x| x.0)?.1;
+    let best = items.iter().filter_map(|i| Some(((i.3.starts_with('·'), rank(&i.3, &t, sure)?, i.3.starts_with('~')), i))).min_by_key(|x| x.0)?.1;
     let free = best.3.split_once(WORN).filter(|_| !t.contains(WORN)).and_then(|(worn, _)| items.iter().find(|i| same_piece(&i.3, worn)));
     Some(free.unwrap_or(best)).map(|i| (i.1, i.2))
 }
@@ -256,7 +258,7 @@ fn same_piece(free: &str, worn: &str) -> bool {
 /// How well a label fits the text `t` (lowercase): the lower, the better.
 fn rank(l: &str, t: &str, sure: bool) -> Option<u8> {
     let word = |c: Option<char>| c.is_some_and(char::is_alphabetic);
-    let l = l.trim_start_matches(['~', '»']);
+    let l = l.trim_start_matches(['~', '»', '·']);
     let l = l.strip_prefix("(on) ").or(l.strip_prefix("(off) ")).unwrap_or(l);
     // Who wears a piece is no part of its name.
     let l = if t.contains(WORN) { l } else { l.split_once(WORN).map_or(l, |s| s.0) }.to_lowercase();
@@ -469,8 +471,8 @@ fn is_move(m: &str) -> bool {
 
 /// All commands but those of `MORE`.
 const COMMANDS: [&str; 32] = ["raid", "colo", "auto", "gear", "sim", "esper", "awaken", "level", "s", "play", "turn", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
-/// Those that names hold too ("Edgar lv party 40", "10/10 arena", "view ranking"), and `pull`.
-const MORE: [&str; 5] = ["to", "party", "arena", "ranking", "pull"];
+/// Those that names hold too ("Edgar lv party 40", "10/10 arena", "view ranking"), `pull` and `type`.
+const MORE: [&str; 6] = ["to", "party", "arena", "ranking", "pull", "type"];
 
 /// The words of a name, up to the next command; a quoted name may hold any word.
 fn name<'a>(cmd: &str, a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
@@ -542,6 +544,8 @@ struct Session {
     dev: Box<dyn Host>,
     /// Last printed screen: what ids refer to.
     printed: Items,
+    /// Whether that was a page of the web.
+    page: bool,
     /// Latest agent reply, and whether it reflects the game right now.
     screen: String,
     live: bool,
@@ -646,6 +650,21 @@ impl Session {
             self.print(self.coords);
         }
     }
+    /// Wait until the screen is another one than that which was printed last, or than that after the steps of this call, at most `ms`.
+    fn changed(&mut self, ms: f32) {
+        self.flush();
+        // Some commands forget the last printed screen: then that of now counts.
+        let printed = std::fs::read_to_string(cached("screen")).ok().filter(|s| !self.ran && frame(s).is_some());
+        let before = printed.unwrap_or_else(|| self.screen.clone());
+        let out = self.dev.agent(&format!("change {ms} {}", ffbe_agent::packed(&before, true)));
+        if out.is_empty() {
+            die("no reply from agent"); // the game has ended, for example
+        }
+        self.accept(out);
+        if ffbe_agent::unchanged(&self.screen, &before) {
+            say(format!("nothing has changed in {} s", ms / 1000.0));
+        }
+    }
     fn refresh(&mut self) {
         self.flush();
         if !self.live {
@@ -660,7 +679,10 @@ impl Session {
             return (x, y);
         }
         if let Ok(id) = t.parse::<usize>() {
-            return self.printed.iter().find(|i| i.0 == id).map(|i| (i.1, i.2)).unwrap_or_else(|| die(&format!("no id {id} on last screen")));
+            if self.page != ffbe_agent::on(&self.screen) {
+                die("a page of the web has opened or closed since that screen was printed, so the number is that of another thing now");
+            }
+            return self.printed.iter().find(|i| i.0 == id).map(|i| (i.1, i.2)).unwrap_or_else(|| die(&format!("no id {id} on last screen (on a page of the web numbers count for one step: then use names)")));
         }
         self.refresh();
         // The menu of the last unit may still be closing: this is for the field below it.
@@ -695,13 +717,41 @@ impl Session {
         let found = self.page_to(t).or_else(|| find_label(&parse_screen(&self.screen), t, false)).or_else(|| self.scroll_to(t, false));
         found.unwrap_or_else(|| die(&format!("no item matching '{t}'")))
     }
+    /// `t`: tap this. A thing of a web page is pressed by its label: it can be out of sight, and the page can change at any moment.
+    fn tap_on(&mut self, word: &str) {
+        let id = word.parse::<usize>().ok();
+        let (x, y) = self.button(word);
+        let point = word.split_once(',').is_some_and(|(x, y)| x.parse::<f32>().is_ok() && y.parse::<f32>().is_ok());
+        let items = if id.is_some() { self.printed.clone() } else { parse_screen(&self.screen) };
+        // A bar can have the same middle as the button in it: the one whose label fits best is meant.
+        let fits = |i: &&(usize, f32, f32, String)| id.map_or_else(|| rank(&i.3, &word.to_lowercase(), false).map(|r| (i.3.starts_with('·'), r)), |id| (i.0 == id).then_some((false, 0)));
+        let item = items.iter().filter(|i| (i.1, i.2) == (x, y)).filter_map(|i| Some((fits(&i)?, i))).min_by_key(|i| i.0).map(|i| i.1);
+        match item.filter(|_| ffbe_agent::on(&self.screen) && !point) {
+            Some((.., label)) => {
+                self.push(Step::Agent(format!("press {x} {y} {}", ffbe_agent::packed(label, true))));
+                self.flush();
+                say(format!("tapped {label}"));
+                self.printed.clear(); // the page has moved: the numbers of later steps would be those of other things
+            }
+            None => self.push(Step::Agent(format!("t {x} {y}"))),
+        }
+    }
+    /// The field of a web page for `type`, before a text of the same words.
+    fn field_of(&mut self, word: &str) -> (f32, f32) {
+        if word.parse::<usize>().is_ok() {
+            return self.target(word);
+        }
+        self.refresh();
+        let fields: Items = parse_screen(&self.screen).into_iter().filter(|i| i.3.ends_with("(field)") || i.3.contains(" (choice: ")).collect();
+        find_label(&fields, word, false).unwrap_or_else(|| self.target(word))
+    }
     /// `target` to tap or hold: a list row of which only the name shows is scrolled in first, because
     /// its button is cut off. Not with steps still to run: then the screen is another one.
     fn button(&mut self, t: &str) -> (f32, f32) {
         let p = self.target(t);
         let here = parse_screen(&self.screen).into_iter().find(|i| (i.1, i.2) == p && self.queue.is_empty());
-        // No list on the field of a battle.
-        let Some((.., label)) = here.filter(|_| !field(&self.screen)) else { return p };
+        // No list on the field of a battle, nor on a page of the web.
+        let Some((.., label)) = here.filter(|_| !field(&self.screen) && !ffbe_agent::on(&self.screen)) else { return p };
         let Some(q) = cut_off(&self.dev.agent("a"), &label, p) else { return p };
         self.scroll(&format!("pan {} {}", q.0, q.1));
         self.printed.clear(); // ids of later steps would tap what was there before
@@ -775,6 +825,12 @@ impl Session {
     }
     /// The same for what `find` takes.
     fn pan_to(&mut self, find: impl Fn(&Items) -> Option<(f32, f32)>) -> Option<(f32, f32)> {
+        // A page of the web tells all that it has: nothing is to be scrolled, least of all the game below it.
+        if ffbe_agent::on(&self.screen) {
+            let now = self.dev.agent("d");
+            self.accept(now);
+            return find(&parse_screen(&self.screen));
+        }
         let mut last = None;
         loop {
             let at = find(&self.all_rows())?;
@@ -794,7 +850,12 @@ impl Session {
     /// Page through a list that draws only the rows near the screen, down and then up; then
     /// down again for a part of a word, if one was seen.
     fn page_to(&mut self, t: &str) -> Option<(f32, f32)> {
-        if !self.lists() || self.lacks(t) {
+        // A page of the web is whole already, and a list below it is none of its.
+        if ffbe_agent::on(&self.screen) || !self.lists() || self.lacks(t) {
+            return None;
+        }
+        // These are buttons, and no rows of a list.
+        if ["close", "back", "ok", "return", "cancel", "yes", "no"].contains(&&*t.to_lowercase()) {
             return None;
         }
         let (mut seen, mut labels) = (false, Vec::new());
@@ -992,7 +1053,8 @@ fn of_tour(word: &str) -> bool {
 fn use_of(args: &[String]) -> Use {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["i" | "own" | "st" | "opt" | "chain" | "sim" | "mon" | "ranking", ..] => Use::Data,
-        [] | ["s"] | ["hits" | "map" | "raw", ..] => Use::Look,
+        [] | ["s"] | ["hits" | "map" | "raw", ..] | ["w", "change"] => Use::Look,
+        ["w", "change", ms] if ms.parse::<f32>().is_ok() => Use::Look,
         ["tour", ref words @ ..] if words.contains(&"plan") && words.iter().all(|w| of_tour(w)) => Use::Look,
         _ => Use::Act,
     }
@@ -1093,7 +1155,7 @@ fn main() {
         dev.start();
     }
     let fresh = connected(&*dev, needs, &hold);
-    let mut s = Session { dev, printed: parse_screen(&last), screen: last, live: false, queue: Vec::new(), coords, ran: false, waiting: None, opened: None, solved: Default::default() };
+    let mut s = Session { dev, printed: parse_screen(&last), page: ffbe_agent::on(&last), screen: last, live: false, queue: Vec::new(), coords, ran: false, waiting: None, opened: None, solved: Default::default() };
     if let Some(live) = fresh {
         s.accept(live);
     }
@@ -1257,6 +1319,10 @@ fn main() {
                     return;
                 }
             }
+            "w" if a.next_if_eq(&"change").is_some() => {
+                let ms = opt_ms(&mut a, 60_000.0).min(600_000.0);
+                s.changed(ms);
+            }
             "w" => {
                 let t = need("w", a.next()).parse::<f32>().ok().filter(|t| (0.0..=600000.0).contains(t));
                 let t = t.unwrap_or_else(|| die("w: milliseconds (0-600000) expected"));
@@ -1273,8 +1339,14 @@ fn main() {
                 s.push(Step::Key(code));
             }
             "t" => {
-                let (x, y) = s.button(need(cmd, a.next()));
-                s.push(Step::Agent(format!("t {x} {y}")));
+                s.tap_on(need(cmd, a.next()));
+            }
+            "type" => {
+                let (x, y) = s.field_of(need(cmd, a.next()));
+                let text = need(cmd, a.next()).replace([';', '\n', '\r'], " ");
+                s.push(Step::Agent(format!("type {x} {y} {text}")));
+                s.flush();
+                s.printed.clear(); // as after a press
             }
             "x" => {
                 let mut taps = String::new();
@@ -1441,6 +1513,68 @@ mod tests {
         assert_eq!(find_label(&parse_screen("S 1 1\n0 1 1 Akstar & Cleome lv 7\n"), "leo", false), None);
         let options = parse_screen("S 1 1\n0 1 1 Auto Battle Settings\n1 2 2 (off) Auto\n2 3 3 (on) Repeat\n");
         assert_eq!(["auto", "repeat"].map(|t| find_label(&options, t, true)), [Some((2.0, 2.0)), Some((3.0, 3.0))], "the mark is no part of the name");
+    }
+
+    #[test]
+    fn a_button_of_a_page_goes_before_a_text_of_it() {
+        let items = parse_screen("Page/duel/lobby 900 1600\n0 9 10 ·Ban\n1 9 20 ·Ban a unit\n2 9 30 Ban\n3 9 40 ~Cecil\n4 9 50 ·Cecil\n5 9 60 ·Your turn\n6 9 70 ·Kefka Lv. 80\n7 9 80 Pick Kefka Lv. 80\n");
+        assert_eq!(["Ban", "Cecil", "your turn", "Kefka"].map(|t| find_label(&items, t, true)), [Some((9.0, 30.0)), Some((9.0, 40.0)), Some((9.0, 60.0)), Some((9.0, 80.0))]);
+    }
+
+    #[test]
+    fn a_thing_of_a_page_is_pressed_by_its_label() {
+        const PAGE: &str = "Page/duel 900 1600\n0 9 10 ·Search\n1 9 40 Search for a unit (field)\n2 9 90 Pick Edgar Lv. 60; Cyan, too\n3 9 2090 Order = Level (choice: Level | Name)\n4 9 300 Chests Quests Shop\n5 9 300 Quests\n";
+        let tap = |word: &str| {
+            let (mut s, asked) = fake::game(PAGE, |_| PAGE.into());
+            (s.printed, s.page) = (parse_screen(PAGE), true);
+            s.tap_on(word);
+            s.flush();
+            let asked = asked.borrow();
+            (asked.iter().find(|a| a.contains("press") || a.contains("t 9")).unwrap().split(';').nth(1).unwrap().to_string(), fake::SAID.take())
+        };
+        let edgar = ("press 9 90 Pick Edgar Lv. 60\u{2} Cyan, too".to_string(), vec!["tapped Pick Edgar Lv. 60; Cyan, too".to_string()]);
+        assert_eq!([tap("2"), tap("pick edgar"), tap("Cyan, too")], [edgar.clone(), edgar.clone(), edgar]);
+        assert_eq!(tap("9,90"), ("t 9 90".into(), vec![]));
+        assert_eq!([tap("quests").0, tap("4").0], ["press 9 300 Quests", "press 9 300 Chests Quests Shop"], "a button in the middle of its bar");
+        let (mut s, asked) = fake::game("NewsScene 900 1600 list 300 1500\n0 9 9 News\n(a page of the web lies over a part of this)\n", |_| panic!("no list is paged"));
+        assert!(s.page_to("nothing").is_none() && asked.borrow().is_empty());
+        // What comes late is waited for, without a drag in the game below.
+        let looks = std::cell::Cell::new(0);
+        let (mut s, asked) = fake::game("Page/duel 900 1600\n0 9 10 ·Search\n", move |_| {
+            looks.set(looks.get() + 1);
+            if looks.get() < 3 { "Page/duel 900 1600\n0 9 10 ·Search\n".into() } else { PAGE.into() }
+        });
+        s.tap_on("Pick Edgar");
+        assert!(asked.borrow().iter().any(|a| a.contains("press 9 90 Pick Edgar")) && !asked.borrow().iter().any(|a| a.contains("pan")), "{asked:?}");
+        let field = |word: &str| {
+            let mut s = fake::game(PAGE, |_| PAGE.into()).0;
+            (s.printed, s.page) = (parse_screen(PAGE), true);
+            s.field_of(word)
+        };
+        assert_eq!([field("Search"), field("order"), field("9,40"), field("1")], [(9.0, 40.0), (9.0, 2090.0), (9.0, 40.0), (9.0, 40.0)]);
+    }
+
+    #[test]
+    fn a_change_is_waited_for_unless_it_has_come_already() {
+        let (pick, same, ban) = ("Page/duel 900 1600\n0 9 9 ·Pick; 0:30\n", "Page/duel 900 1600\n0 9 9 ·Pick; 0:28\n", "Page/duel 900 1600\n0 9 9 ·Ban 0:30\n");
+        // What was printed counts, not what shows by now; and what the steps of this call have brought.
+        let wait = |ran: bool, later: &'static str| {
+            std::fs::write(cached("screen"), pick).unwrap();
+            let (mut s, asked) = fake::game(ban, move |_| later.into());
+            s.ran = ran;
+            s.changed(9000.0);
+            let asked = asked.borrow().join(" / ");
+            (ffbe_agent::packed(asked.strip_prefix("change 9000 ").unwrap(), false), s.screen, fake::SAID.take())
+        };
+        assert_eq!(wait(false, ban), (pick.into(), ban.into(), vec![]));
+        assert_eq!(wait(false, same), (pick.into(), same.into(), vec!["nothing has changed in 9 s".into()]));
+        assert_eq!(wait(true, pick), (ban.into(), pick.into(), vec![]));
+        std::fs::remove_file(cached("screen")).unwrap();
+        let (mut s, asked) = fake::game(ban, move |_| pick.into());
+        s.changed(9000.0);
+        assert!(asked.borrow()[0].ends_with(&ffbe_agent::packed(ban, true)), "nothing was printed: the screen of now counts");
+        let args = |words: &[&str]| use_of(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        assert_eq!([args(&["w", "change", "900"]), args(&["w", "change"]), args(&["w", "change", "900", "t", "Ban"]), args(&["w", "900"])], [Use::Look, Use::Look, Use::Act, Use::Act]);
     }
 
     #[test]

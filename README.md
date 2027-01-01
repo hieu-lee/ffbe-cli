@@ -92,6 +92,30 @@ a second one waits up to 20 seconds, then it ends with an error that names the c
 - A screen without buttons continues with a tap anywhere (`t 450,800`); `n` does that on the
   pages after a battle.
 
+### Web pages over the game
+
+FFBE ReVision shows some pages in a browser inside its window: the lobby and the draft of the duels, events, the tower, news. They are screens like
+all others, with the path of the page for a name: `Page/duel/lobby`. `·` marks a text that can only be read, `~` a button that is off, `(field)` one
+that takes text, and `(choice: a | b)` a list. A button that stands in each row has the words of its row behind it:
+
+```
+Page/duel/reserve
+0 Close
+1 ·Duel reserve
+2 ~Ranked duel
+3 Search for a unit (field)
+4 Add Cecil Lv. 80
+5 Add Kefka Lv. 80
+```
+
+The whole page is there, also what is out of sight; only a dialog hides what is below it. `t "Add Leo"` presses a button wherever it is, says what it pressed, and
+fails when the button is off or gone by then. The units of a draft are pictures with a name: `t Golbez`. A press can move the page, so a number counts only for the first step of a
+call (`t 4`); name the things of the next ones. `type Search Sakura` writes into a field, `type Order Name` takes a choice, `k enter` presses Enter.
+`w change 30000` comes back as soon as the screen is another one than the last that was printed (or than that after the steps before it in the
+same call), clocks aside. When a page covers only a part of the game,
+both are on the screen, the page with what is in sight of it: `sw` on it scrolls. A page that covers all of it has to be left by its own button before `to` goes anywhere.
+It needs a version of the PC game that tells of its pages; an older one shows the page of the game below.
+
 ### Shops, options, gear, summons
 
 Shops: each product is one line, `Potion Held 0 coin 100 ..`; tapping it opens the page to buy it:

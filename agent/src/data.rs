@@ -353,6 +353,19 @@ pub fn top(json: &str, key: &str) -> Option<String> {
     text(part(json, key)).filter(|v| !v.is_empty() && v != "0")
 }
 
+/// A text as a string of JSON.
+pub fn quoted(s: &str) -> String {
+    let mut q = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => q.extend(['\\', c]),
+            c if c < ' ' => q += &format!("\\u{:04x}", c as u32),
+            c => q.push(c),
+        }
+    }
+    q + "\""
+}
+
 /// Call `f` with each element of the JSON array or object at the start of the text until it
 /// returns false.
 fn each_member<'a>(json: &'a str, mut f: impl FnMut(&'a str) -> bool) {

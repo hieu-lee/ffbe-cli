@@ -14,6 +14,15 @@ use std::time::{Duration, Instant};
 static VM: AtomicPtr<JavaVM> = AtomicPtr::new(std::ptr::null_mut());
 pub const THREAD: &str = "ffbe-agent";
 
+/// The pages that the PC version shows over the game (see `pc.rs`) are windows of Android here, which this does not see.
+pub fn page_state() -> u32 {
+    0
+}
+pub fn ask_page(_: &str) -> Result<([f32; 4], String), String> {
+    Err("no page".into())
+}
+pub fn show_window() {}
+
 macro_rules! jni {
     ($env:expr, $f:ident $(, $a:expr)*) => {
         unsafe { (**$env).$f.expect(stringify!($f))($env $(, $a)*) }
