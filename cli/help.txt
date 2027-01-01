@@ -19,7 +19,11 @@ Look and tap:
               list of its results; from that list, closes it; from the results of a quest, Arena, a lost
               battle, or a fight on a map, taps through their pages (answers no question, only yes to skipping
               a scene); ends the show of an awakening; closes picture hints
- start        launch the game; wake it when it sleeps, relaunch it when it hangs
+ hear         read an open talk to its end and print every line of it; skips no scene, and stops at a question
+              without an answer to it: the screen shows both. go 12,8 hear, then t Yes hear
+ start        launch the game and go through its title and downloads to Home; a question on the way, like that
+              whether to go on with a broken off quest, stays open and ends the call. Wakes a game that sleeps,
+              relaunches one that hangs
 
 Go somewhere, walk, and take what lies there:
  to [KIND] PLACE   go there from any menu, map, or town: a dungeon, town, quest, area, land, world, or vortex
@@ -118,6 +122,9 @@ Make units and parties stronger:
               bag gear sword, bag trust cyan. In FFBE ReVision gear and materia that came since the last look,
               as by a trust that is complete, also stand under the screen for ten minutes: new: Kaiser Knuckles
               (last)
+ quest [NAME|ID]   each step of a side quest, from the memory of the game: not begun, begun and what it still
+              asks for, ready to report, or done; and its goal in words: after a talk or a find it tells whether
+              that has counted. Without a name: every step that is begun (last)
  level NAME [N] [go]   the EXP that a unit needs to level N (its highest one if left out), and how much is
               there; go = spend it. After a name with its level, or that ends with a number, N has to stand:
               level Edgar lv 40 60 (last)

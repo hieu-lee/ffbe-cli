@@ -430,6 +430,7 @@ impl Task {
                 match kind {
                     20 if has < count => Some(format!("wants {count} {name}, you have {has}")),
                     20 if rarity < 4 && item / 1_000_000 != 290 => None,
+                    20 => Some(format!("wants {count} {name}, you have {has}: give it by hand")),
                     _ => Some(format!("wants {count} {name}: give it by hand")),
                 }
             }
@@ -1032,6 +1033,44 @@ fn world(db: &Db) -> Option<World> {
     Some(World { on, harvest, quests, items: items(base) })
 }
 
+/// `quest [NAME|ID]`: the steps of the side quests whose name has these words, or all that are begun, and how far the player is.
+/// From the game's own notes, so a script can know whether a talk or a find has counted.
+pub fn quest(q: &str) -> String {
+    let db = Db::new(host::package_dir());
+    let Some(world) = world(&db) else { return "!nothing like this is there: has the player signed in?\n".into() };
+    let told = quest_steps(q, &world, &db);
+    match told.is_empty() {
+        true if q.is_empty() => "!no side quest is begun\n".into(),
+        true => format!("!no side quest '{q}'\n"),
+        false => told,
+    }
+}
+
+fn quest_steps(q: &str, world: &World, db: &Db) -> String {
+    let (mut out, words) = (String::new(), q.to_lowercase());
+    db.mst("QUEST_SUB", "7Svg2kdT").each(|row| {
+        let get = |key| field(row, key).unwrap_or_default();
+        let (id, quest) = (get("7Svg2kdT"), get("Z34jU7ue"));
+        let Ok(step) = id.parse::<i32>() else { return };
+        let (task, state) = (task(db, step), world.quests.get(&step));
+        let wanted = match q {
+            "" => state.is_some_and(|s| s.0 == 1),
+            _ if q.parse::<i32>().is_ok() => [&id, &quest].contains(&&q.to_string()),
+            _ => task.name.to_lowercase().contains(&words),
+        };
+        if !wanted {
+            return;
+        }
+        let state = match state {
+            None => "not begun".to_string(),
+            Some((1, felled)) => task.lacks(db, world, felled, &[]).map_or("ready: report it".into(), |why| format!("begun, {why}")),
+            Some(_) => "done".into(),
+        };
+        let _ = writeln!(out, "{id} {}: {state} | {}", task.name, clean(&db.text("QUEST_SUB_DETAIL", "MST_QUESTSUB_GOAL_DETAIL_", &id)));
+    });
+    out
+}
+
 /// How many of each item the player has, by its number.
 pub(crate) fn items(base: u64) -> HashMap<i32, i32> {
     let number = |a: u64, at: u64| rd::<i32>(a + at).unwrap_or(0);
@@ -1204,7 +1243,7 @@ mod tests {
     #[test]
     fn a_goal_that_cannot_be_reached_is_told() {
         let script = place(&[(1, &["..#."], vec![(19, (3, 0), false, 1, vec![], vec![])])]);
-        let g = game("tour-goal");
+        let g = game("tour-goal-unreached");
         let plan = planned(&script, (1, (0, 0)), &World::default(), &Order { boss: true, ..Order::default() }, &Db::new(g.to_string()));
         assert_eq!(plan, ["left g1:3,0 goal at 3,0: no way there now"]);
     }
@@ -1255,6 +1294,32 @@ mod tests {
         let ends = planned(&talk, (1, (0, 0)), &begun, &Order::default(), &Db::new(g.to_string()));
         assert_eq!(ends, ["stop e101 yes 2 2,0 | quest \"Hammer Time\" done at 2,0"], "the talk is what the quest waits for");
         assert_eq!(plan(&[(101, 2, ""), (301, 1, "900:7")], &[], 3), ["e301 quest \"Pests\" at 5,0: 7 of 8 enemies felled"]);
+    }
+
+    #[test]
+    fn a_side_quest_tells_how_far_each_step_is() {
+        let g = game("tour-quest-steps");
+        g.write("data/static/mst_decoded/F_QUEST_SUB_MST.ndjson", concat!(
+            "{\"7Svg2kdT\":\"101\",\"Z34jU7ue\":\"1\",\"siLGXq94\":\"3\",\"25oxcKwN\":\"77\"}\n",
+            "{\"7Svg2kdT\":\"102\",\"Z34jU7ue\":\"1\",\"siLGXq94\":\"3\",\"25oxcKwN\":\"78\"}\n",
+            "{\"7Svg2kdT\":\"103\",\"Z34jU7ue\":\"1\",\"siLGXq94\":\"3\",\"25oxcKwN\":\"79\"}\n",
+            "{\"7Svg2kdT\":\"201\",\"Z34jU7ue\":\"2\",\"siLGXq94\":\"2\",\"25oxcKwN\":\"900:8\"}\n",
+            "{\"7Svg2kdT\":\"301\",\"Z34jU7ue\":\"3\",\"siLGXq94\":\"1\",\"25oxcKwN\":\"20:5:2:100\"}\n"));
+        let names: String = [("101", "Hog 1"), ("102", "Hog 2"), ("103", "Hog 3"), ("201", "Pests")].iter().map(|(id, n)| format!("{{\"key\":\"MST_QUESTSUB_NAME_{id}\",\"v\":[\"{n}\"]}}\n")).collect();
+        g.write("data/static/text_decoded/F_TEXT_QUEST_SUB_NAME.ndjson", &names);
+        g.write("data/static/text_decoded/F_TEXT_QUEST_SUB_DETAIL.ndjson", "{\"key\":\"MST_QUESTSUB_GOAL_DETAIL_102\",\"v\":[\"Hear him<br>out.\"]}\n");
+        let quests = [(101, (2, String::new())), (102, (1, String::new())), (201, (1, "900:7".into()))].into();
+        let mut world = World { quests, ..World::default() };
+        let db = Db::new(g.to_string());
+        assert_eq!(quest_steps("hog", &world, &db), "101 Hog 1: done | \n102 Hog 2: begun, not found yet what it asks for | Hear him out.\n103 Hog 3: not begun | \n");
+        let pests = "201 Pests: begun, 7 of 8 enemies felled | \n";
+        assert_eq!([quest_steps("2", &world, &db), quest_steps("201", &world, &db)], [pests, pests], "the number of a quest or of a step, not one in a name");
+        assert_eq!(quest_steps("", &world, &db), format!("102 Hog 2: begun, not found yet what it asks for | Hear him out.\n{pests}"), "what is begun");
+        world.on.insert(78);
+        assert_eq!(quest_steps("Hog 2", &world, &db), "102 Hog 2: ready: report it | Hear him out.\n");
+        (world.quests, world.items) = ([(301, (1, String::new()))].into(), [(5, 2)].into());
+        assert_eq!(quest_steps("", &world, &db), "301 : begun, wants 2 5, you have 2: give it by hand | \n", "a rare thing");
+        assert_eq!(quest_steps("nobody", &world, &db), "");
     }
 
     #[test]

@@ -91,9 +91,9 @@ fn with_index<T>(db: &Db, f: impl FnOnce(&[Banner]) -> T) -> T {
     t
 }
 
-/// Name of a banner.
+/// Name of a banner. FFBE ReVision has no list of them here, but their names.
 pub fn name(db: &Db, id: &str) -> Option<String> {
-    with_index(db, |v| Some(v.iter().find(|b| b.id == id)?.name.clone()))
+    with_index(db, |v| Some(v.iter().find(|b| b.id == id)?.name.clone())).or_else(|| Some(db.text("GACHA", "MST_GACHA_NAME_", id)).filter(|n| !n.is_empty()))
 }
 
 /// (id, name, entry of the season menu, tab) of the listed banner that a name or id fits best,
@@ -490,6 +490,8 @@ mod tests {
         assert_eq!(listed(&db, "Fei Step"), fei);
         assert_eq!(listed(&db, "lulu").map(|b| b[0].clone()), Some("6".into()), "an open one before a closed one");
         assert_eq!(listed(&db, "Rain"), None);
+        g.write("data/static/text_decoded/F_TEXT_GACHA.ndjson", "{\"key\":\"MST_GACHA_NAME_101\",\"v\":[\"Standard Summon\"]}\n");
+        assert_eq!(["7", "101", "102"].map(|id| name(&db, id)), [Some("Fei Featured Summon".into()), Some("Standard Summon".into()), None], "FFBE ReVision tells it in its texts");
     }
 
     #[test]

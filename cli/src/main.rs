@@ -113,7 +113,7 @@ fn limit(cmd: &str) -> u32 {
             ("t", 4) | ("s", 6) => v.last()?.parse::<f32>().ok(),
             ("x", _) => Some(v.iter().skip(3).step_by(3).filter_map(|f| f.parse().ok()).fold(0.0, f32::max) * 50.0 + 20000.0), // may stand still for a cut-in
             ("opt", _) => Some(90000.0),
-            ("g" | "visit" | "talk", _) => Some(300000.0), // a walk across a big map, on a slow device
+            ("g" | "visit" | "talk" | "hear", _) => Some(300000.0), // a walk across a big map, on a slow device
             ("to", _) => Some(120000.0), // many screens
             ("num" | "pan", _) => Some(60000.0), // a pan drags across up to 40 screens
             ("change" | "mine", _) => v.get(1)?.parse().ok(),
@@ -475,9 +475,9 @@ fn is_move(m: &str) -> bool {
 }
 
 /// All commands but those of `MORE`.
-const COMMANDS: [&str; 32] = ["raid", "colo", "auto", "gear", "sim", "esper", "awaken", "level", "s", "play", "turn", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
+const COMMANDS: [&str; 33] = ["hear", "raid", "colo", "auto", "gear", "sim", "esper", "awaken", "level", "s", "play", "turn", "tour", "mon", "num", "t", "h", "sw", "x", "hits", "k", "w", "n", "start", "i", "own", "st", "opt", "chain", "map", "mv", "go", "raw"];
 /// Those that names hold too ("Edgar lv party 40", "10/10 arena", "view ranking"), `pull` and `type`.
-const MORE: [&str; 7] = ["to", "party", "arena", "ranking", "pull", "type", "bag"];
+const MORE: [&str; 8] = ["to", "party", "arena", "ranking", "pull", "type", "bag", "quest"];
 
 /// The words of a name, up to the next command; a quoted name may hold any word.
 fn name<'a>(cmd: &str, a: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> String {
@@ -617,6 +617,31 @@ impl Session {
         }
         self.ran = true;
         self.accept(out);
+    }
+    /// After a start of the game: through its title, a download that it needs, and the loading to Home.
+    /// An error when a question stands before that: what follows `start` must not answer it.
+    fn enter(&mut self) -> Result<(), &'static str> {
+        const ASKED: Result<(), &str> = Err("start: this needs a decision");
+        self.refresh();
+        // The same question again, when the command is repeated.
+        if self.screen.starts_with("ConfirmScene ") && ffbe_agent::asks(&self.screen) {
+            return ASKED;
+        }
+        if !["Title", "Startup", "PostStartup", "Login", "Download", "DlcConfirm"].iter().any(|s| self.screen.starts_with(s)) {
+            return Ok(());
+        }
+        // The download may take longer than one journey may.
+        for _ in 0..5 {
+            self.push(Step::Agent("to start".into()));
+            let out = self.dev.steps(settled(std::mem::take(&mut self.queue)));
+            self.ran = true;
+            let late = out.strip_prefix("!the way took too long\n");
+            self.accept(late.unwrap_or(&out).into());
+            if late.is_none() {
+                return if ffbe_agent::asks(&self.screen) { ASKED } else { Ok(()) };
+            }
+        }
+        Err("start: the download is not over yet: start goes on with it")
     }
     /// Tap what has this label.
     fn press(&mut self, label: &str) {
@@ -1062,7 +1087,7 @@ fn of_tour(word: &str) -> bool {
 fn use_of(args: &[String]) -> Use {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["i" | "own" | "st" | "opt" | "chain" | "sim" | "mon" | "ranking", ..] => Use::Data,
-        [] | ["s"] | ["hits" | "map" | "raw" | "bag", ..] | ["w", "change" | "turn"] => Use::Look,
+        [] | ["s"] | ["hits" | "map" | "raw" | "bag" | "quest", ..] | ["w", "change" | "turn"] => Use::Look,
         ["w", "change" | "turn", ms] if ms.parse::<f32>().is_ok() => Use::Look,
         ["tour", ref words @ ..] if words.contains(&"plan") && words.iter().all(|w| of_tour(w)) => Use::Look,
         _ => Use::Act,
@@ -1168,6 +1193,9 @@ fn main() {
     if let Some(live) = fresh {
         s.accept(live);
     }
+    if start {
+        s.enter().unwrap_or_else(|e| die(e));
+    }
     let mut a = args.iter().skip(usize::from(start)).map(String::as_str).peekable();
     while let Some(cmd) = a.next() {
         match cmd {
@@ -1177,7 +1205,7 @@ fn main() {
                 s.dev.start();
                 s.dev.ensure_agent(&hold);
                 (s.live, s.ran) = (false, true);
-                s.refresh();
+                s.enter().unwrap_or_else(|e| die(e));
             }
             "pull" => {
                 let (from, to) = (need(cmd, a.next()), need(cmd, a.next()));
@@ -1212,9 +1240,9 @@ fn main() {
                 }
                 return;
             }
-            "bag" => {
+            word @ ("bag" | "quest") => {
                 s.settle_pending();
-                let r = s.dev.agent(&format!("bag {}", a.by_ref().collect::<Vec<_>>().join(" ").replace(';', " ")));
+                let r = s.dev.agent(&format!("{word} {}", a.by_ref().collect::<Vec<_>>().join(" ").replace(';', " ")));
                 if r.is_empty() {
                     die("no reply from agent");
                 }
@@ -1315,6 +1343,7 @@ fn main() {
                 return;
             }
             "n" => s.go_on(),
+            "hear" => s.hear(),
             "play" => {
                 let mut words: Vec<&str> = a.by_ref().collect();
                 let mut flag = |w: &str| words.iter().position(|x| *x == w).map(|i| words.remove(i)).is_some();
@@ -1712,6 +1741,24 @@ mod tests {
         let agent = |c: &str| Step::Agent(c.into());
         assert_eq!(settled(vec![Step::Key(4)]), [agent("m"), Step::Key(4), agent("d 250 6000 1500")]);
         assert_eq!(settled(vec![agent("to earth shrine")]), [agent("to earth shrine"), agent("d 250 6000 1500")]);
+    }
+
+    #[test]
+    fn a_start_goes_on_to_home() {
+        let (title, home) = ("TitleScene 900 1600\n0 450 90 Ver. 1.2.0\n", "HomeScene 900 1600\n0 98 1510 home\n");
+        let to_home = format!("to start;{SETTLE}");
+        let late = "!the way took too long\nDownloadScene 900 1600\n0 450 900 12%\n";
+        assert!(fake::script(title, &[late; 5]).0.enter().is_err(), "it is not at Home");
+        let (mut s, asked) = fake::script(title, &[late, home]);
+        assert_eq!(s.enter(), Ok(()));
+        assert_eq!((&asked.borrow()[..], s.screen.as_str()), (&[to_home.clone(), to_home][..], home));
+        let question = "ConfirmScene 900 1600\n0 450 700 Resume the quest?\n1 250 900 no\n2 650 900 yes\n";
+        let (mut s, asked) = fake::script(title, &[question]);
+        assert!(s.enter().is_err() && s.enter().is_err(), "the rest of the line must not answer it, also the second time");
+        assert_eq!((asked.borrow().len(), s.screen.as_str()), (1, question));
+        let (mut s, asked) = fake::script("WaveBattleScene 900 1600\n0 450 90 turn 2\n", &[]);
+        assert_eq!(s.enter(), Ok(()));
+        assert!(asked.borrow().is_empty(), "a game that is on stays where it is");
     }
 
     #[test]

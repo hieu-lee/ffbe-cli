@@ -365,7 +365,7 @@ fn title(els: &mut Vec<El>, id: i32, name: &str, [w, h]: [f32; 2]) {
 /// summon banners, and the worlds in the window that changes the world.
 pub fn caption(els: &mut Vec<El>) {
     if let Some((id, size)) = open_banner().zip(crate::frame_size()) {
-        if let Some(name) = summon::name(&Db::new(package_dir()), &id.to_string()) {
+        if let Some(name) = summon::name(&Db::kept(&package_dir()), &id.to_string()) {
             title(els, id, &name, size);
         }
         return;
@@ -406,7 +406,7 @@ fn shown_world(lands: &[i32]) -> Option<i32> {
 /// "ID name" of each summon banner on the open tab, by its button.
 fn banners() -> Vec<(u64, String)> {
     let list = p(p(scene() + 0x5e0) + 0x30); // ActiveGachaData[]: +0x28 GachaMst (id +0x30), +0x40 its button
-    let db = Db::new(package_dir());
+    let db = Db::kept(&package_dir());
     let one = |i: u64| {
         let data = p(p(list + 0x10) + 8 * i);
         let button = Some(p(data + 0x40)).filter(|b| *b != 0)?;
@@ -441,8 +441,11 @@ fn button(screen: &str, id: &str, height: f32) -> Option<(f32, f32)> {
     Some((first.1 .0 + (n - first.0) * (last.1 .0 - first.1 .0) / (last.0 - first.0), first.1 .1))
 }
 
-/// `to [KIND] NAME|ID`, or Home or a page behind it: go there from any menu or map.
+/// `to [KIND] NAME|ID`, or Home or a page behind it: go there from any menu or map. `to start`: to Home as the game starts.
 pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
+    // Whether the game has not been at Home since its title.
+    let mut starts = q.trim() == "start";
+    let q = if starts { "home" } else { q };
     if let Some(name) = q.trim().strip_prefix("banner ") {
         return to_banner(finger, name);
     }
@@ -487,6 +490,7 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
             return "!frozen\n".into();
         }
         let (tiles, scene) = (tiles(), class(scene()).trim_start_matches(|c: char| c.is_ascii_digit()).to_string());
+        starts &= scene != "HomeScene";
         let mut at: [i32; 4] = crate::location();
         if let Some(world) = tiles.first().filter(|_| scene == "WorldScene").and_then(|t| shown_world(&t.3)) {
             at[3] = world;
@@ -561,12 +565,16 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
             _ => screen.contains("Return to the Home screen?"), // out of a town
         }) {
             p
-        } else if scene == "ConfirmScene" && tapped.is_some() {
-            return String::new(); // a question for the player
-        } else if ["StartupScene", "PostStartupScene", "LoginScene"].contains(&&*scene) {
+        } else if ["StartupScene", "PostStartupScene", "LoginScene", "DownloadScene", "DownloadSequencePopup", "TitleDownloadScene"].contains(&&*scene) {
+            starts = true;
             screen = crate::stable(500, 3000, 0);
             continue; // the game starts
+        } else if for_player(&scene, &screen, tapped.is_some(), starts) {
+            return String::new();
+        } else if let Some(p) = item(&["ok", "yes"]).filter(|_| scene == "DlcConfirmScene") {
+            p // a download, which the game needs to go on
         } else if let Some([w, h]) = crate::frame_size().filter(|_| scene == "TitleScene") {
+            starts = true;
             (0.5 * w, 0.65 * h) // clear of its buttons
         } else if let Some(p) = item(&["return"]).filter(|_| aside && scene != "GateScene") {
             aside = false;
@@ -731,6 +739,12 @@ pub fn to(finger: &mut Option<Finger>, q: &str) -> String {
         screen = crate::stable(250, 6000, 1500);
     }
     "!the way took too long\n".into()
+}
+
+/// Whether a question is open that only the player can answer: after the tap on a place, or as the game `starts`, like the
+/// one whether to go on with a quest that was broken off.
+fn for_player(scene: &str, screen: &str, tapped: bool, starts: bool) -> bool {
+    scene == "ConfirmScene" && tapped || starts && scene != "DlcConfirmScene" && crate::asks(screen)
 }
 
 /// What to do for a page of the bar.
@@ -917,6 +931,13 @@ mod tests {
     fn a_page_behind_the_items_is_found_by_its_name() {
         let screen = "ItemTopScene 900 1600\n0 90 90 return\n1 450 300 Equipment 45\n2 450 500 ~craft\n3 450 700 Crafting\n";
         assert_eq!([tab_at(screen, "equipment"), tab_at(screen, "craft"), tab_at(screen, "espers")], [Some((450.0, 300.0)), Some((450.0, 700.0)), None]);
+    }
+
+    #[test]
+    fn a_question_as_the_game_starts_is_left_to_the_player() {
+        let page = |scene: &str, button: &str| format!("{scene} 900 1600\n0 450 700 Resume the quest?\n1 250 900 {button}\n");
+        let left = |scene: &str, button: &str, starts| for_player(scene, &page(scene, button), false, starts);
+        assert_eq!([left("ConfirmScene", "no", true), left("NoticeScene", "ok", true), left("DlcConfirmScene", "cancel", true), left("ConfirmScene", "no", false)], [true, false, false, false]);
     }
 
     #[test]

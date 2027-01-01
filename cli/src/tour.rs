@@ -321,6 +321,13 @@ impl Session {
         reply
     }
 
+    /// `hear`: read the open talk to its end, or up to a question, and print its lines.
+    pub fn hear(&mut self) {
+        self.flush();
+        let reply = self.read_on("hear;d 100 2000");
+        reply.said.iter().for_each(|l| say(format!("» {}", l.replace("<br>", " "))));
+    }
+
     /// Something else than the map is open: fight, or close a page. Before `tour` has `begun` only one that just
     /// tells something (a report, a page with nothing but an "ok", help). What a page says is added to the reply.
     /// `times`: how often that was so without a plan between; `story`: a scene of the story has begun. Whether it was a fight.
@@ -676,6 +683,15 @@ mod tests {
         let (mut s, asked) = script("", &[chest, error, page, map, chest, "> Potion obtained.\nnothing\n", "nothing\n", "nothing\n"]);
         s.tour("", false);
         assert_eq!(asked.borrow()[4..], ["visit no no;tour", "visit no no 61,41;tour c1", "tour", "tour"]);
+    }
+
+    #[test]
+    fn a_talk_is_printed_up_to_its_question() {
+        let question = "MapScene 900 1600\n0 450 1200 »Will you help me?\n1 300 1400 Yes\n2 600 1400 No\n";
+        let (mut s, asked) = script("", &[format!("!asks\n> Oh dear,<br>my hammer.\n> Will you help me?\n{question}").leak()]);
+        s.hear();
+        assert_eq!((said(), s.screen.as_str()), (vec!["» Oh dear, my hammer.".to_string(), "» Will you help me?".into()], question));
+        assert_eq!(*asked.borrow(), ["hear;d 100 2000"], "nothing is tapped here");
     }
 
     #[test]

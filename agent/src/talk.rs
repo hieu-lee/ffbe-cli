@@ -12,6 +12,8 @@ enum Answer {
     No,
     /// Leave it open.
     Ask,
+    /// Leave it open, also that whether to skip the scene: somebody wants to read all of it.
+    Hear,
 }
 
 #[derive(Debug, PartialEq)]
@@ -37,7 +39,7 @@ struct Talk {
     said: Vec<String>,
     /// What was tapped last, when, and how often in vain.
     tapped: (String, Moment, u32),
-    /// The question on the screen and since when it has read like that.
+    /// The words on the screen that have to stand still first, and since when they do.
     asked: (String, Moment),
     /// Since when nothing shows, and since when the scene on the map is silent.
     quiet: Option<u64>,
@@ -58,6 +60,14 @@ impl Talk {
             Some(last) if last.starts_with(text) => {}
             _ => self.said.push(text.into()),
         }
+    }
+
+    /// Whether these words have been on the screen for a moment: more of them may still come.
+    fn stands(&mut self, words: &str, now: Moment) -> bool {
+        if self.asked.0 != words {
+            self.asked = (words.into(), now);
+        }
+        passed(self.asked.1, now, 150, 9)
     }
 
     /// Tap something new at once; the same thing again only when the game had time to take the last tap, and
@@ -96,17 +106,14 @@ impl Talk {
         let (yes, no) = (at(&["yes", "continue", "ok", "open"]), at(&["no", "leave", "cancel", "don't open"]));
         if let (Some(yes), Some(no)) = (yes, no) {
             let all = if text.is_empty() { rows.iter().map(|r| r.1.as_str()).collect::<Vec<_>>().join(" ") } else { text };
-            // Its answer depends on its words, which may still come.
-            if self.asked.0 != all {
-                self.asked = (all, now);
-                return Next::Wait;
-            }
-            if !passed(self.asked.1, now, 150, 9) {
+            // Its answer depends on its words.
+            if !self.stands(&all, now) {
                 return Next::Wait;
             }
             let asked = all.to_lowercase().replace("<br>", " ");
             let has = |words: &[&str]| words.iter().any(|w| asked.contains(w));
             let agree = match self.answer {
+                Answer::Hear => return Next::Asks,
                 _ if has(&["skip this", "skip the"]) && !has(&["lapis"]) => true,
                 Answer::Ask => return Next::Asks,
                 _ if has(&["continue exploring"]) => true,
@@ -122,7 +129,7 @@ impl Talk {
         }
         let map = screen.starts_with("MapScene ");
         // A page over the map that only tells something, like a recipe that was won.
-        if let Some(p) = at(&["ok"]).filter(|_| (map || self.answer != Answer::Ask) && at(&["return"]).is_none()) {
+        if let Some(p) = at(&["ok"]).filter(|_| (map || ![Answer::Ask, Answer::Hear].contains(&self.answer)) && at(&["return"]).is_none()) {
             if !map {
                 let words: Vec<&str> = rows.iter().map(|r| r.1.as_str()).filter(|l| *l != "ok" && !l.starts_with(['?', '[', '~', '»'])).take(4).collect();
                 if !words.is_empty() {
@@ -131,17 +138,24 @@ impl Talk {
             }
             return self.tap("ok".into(), p, now, 500);
         }
-        if let Some(p) = at(&["skip"]) {
+        let hears = self.answer == Answer::Hear;
+        let skip = at(&["skip"]);
+        if let Some(p) = skip.filter(|_| !hears) {
             return self.tap("skip".into(), p, now, 500);
         }
         if let Some(r) = rows.iter().find(|r| r.1.starts_with('»')) {
+            // A tap could end a line of which the rest has not been seen.
+            if hears && !self.stands(&text, now) {
+                self.quiet = None;
+                return Next::Wait;
+            }
             // The words that stay are those of a talk that closes: a tap would hit the map behind it.
             return self.tap(format!("» {text}"), r.0, now, 400);
         }
         let since = now.0 - *self.quiet.get_or_insert(now.0);
-        let limit = match map {
-            true if scripted => SILENT,
-            true if self.said.is_empty() => self.grace,
+        let limit = match () {
+            _ if map && scripted || skip.is_some() => SILENT,
+            _ if map && self.said.is_empty() || hears => self.grace,
             _ => 250,
         };
         if since >= limit { Next::Over } else { Next::Wait }
@@ -179,6 +193,12 @@ fn read(finger: &mut Option<host::Finger>, answer: Answer, grace: u64) -> (Vec<S
 /// `talk`: read what is open, up to a question. The reply is that of `visit`.
 pub fn talk(finger: &mut Option<host::Finger>) -> String {
     let (said, end) = read(finger, Answer::Ask, 0);
+    reply(&said, end)
+}
+
+/// `hear`: the same, but every line is read whole, and no scene is skipped.
+pub fn hear(finger: &mut Option<host::Finger>) -> String {
+    let (said, end) = read(finger, Answer::Hear, 1000);
     reply(&said, end)
 }
 
@@ -433,6 +453,19 @@ mod tests {
         assert_eq!([(0, 0), (900, 4), (1200, 9)].map(|t| slow.next(&screen, false, false, t)), [Next::Wait, Next::Wait, Next::Tap(200.0, 9.0)], "a busy PC draws few frames");
         let page = "1 450 9 Use the item?\n2 200 9 OK\n3 700 9 Cancel";
         assert_eq!(run(Answer::Ask, &[(page, 9), ("", 0)]).2, Next::Asks, "OK beside Cancel is an answer");
+    }
+
+    #[test]
+    fn a_talk_is_heard_line_by_line_and_nothing_is_answered() {
+        let skip = "1 800 90 skip";
+        let typed = ["He", "Hello boy.", "Go!"].map(|l| format!("{skip}\n2 450 9 »{l}"));
+        let (taps, said, end) = run(Answer::Hear, &[(&typed[0], 2), (&typed[1], 99), (skip, 60), (&typed[2], 99), ("", 0)]);
+        assert_eq!((taps, end), (vec![(1, 450.0), (3, 450.0)], Next::Over), "not before the whole line is there, and no skip");
+        assert_eq!(said, ["Hello boy.", "Go!"]);
+        for question in ["Skip this scene?", "Will you help him?"] {
+            let (taps, said, end) = run(Answer::Hear, &[(&format!("1 450 9 »{question}\n2 200 9 Yes\n3 700 9 No"), 9), ("", 0)]);
+            assert_eq!((taps, said, end), (vec![], vec![question.to_string()], Next::Asks));
+        }
     }
 
     #[test]

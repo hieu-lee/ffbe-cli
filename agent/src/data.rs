@@ -496,7 +496,9 @@ impl Table {
 
     /// All rows with an id.
     pub fn all(&self, id: &str) -> Vec<String> {
-        let (Ok(id), Some(file)) = (id.parse::<u64>(), self.file.as_ref()) else { return Vec::new() };
+        let (Ok(id), Some(mut file)) = (id.parse::<u64>(), self.file.as_ref()) else { return Vec::new() };
+        // Where it goes back to in the end: `each` may be reading on.
+        let Ok(back) = file.stream_position() else { return Vec::new() };
         let index = self.index.get_or_init(|| {
             let mut v = Vec::new();
             each_line(self.start(), |at, l| {
@@ -507,16 +509,14 @@ impl Table {
             v
         });
         let same = index[index.partition_point(|x| x.0 < id)..].iter().take_while(|x| x.0 == id);
-        same.filter_map(|x| {
-            // Back to where it was: `each` may be reading on.
-            let (mut file, mut line) = (file, vec![0; x.2 as usize]);
-            let back = file.stream_position().ok()?;
+        let rows = same.filter_map(|x| {
+            let mut line = vec![0; x.2 as usize];
             file.seek(SeekFrom::Start(x.1 as u64)).ok()?;
-            let read = file.read_exact(&mut line);
-            file.seek(SeekFrom::Start(back)).ok()?;
-            read.ok()?;
+            file.read_exact(&mut line).ok()?;
             String::from_utf8(line).ok()
-        }).collect()
+        }).collect();
+        let _ = file.seek(SeekFrom::Start(back));
+        rows
     }
 
     /// The rows whose field `key` holds `what` as a whole list item (not as part of a number).
@@ -2166,6 +2166,15 @@ pub mod tests {
         write("state/campaign.json", r#"{"roster":[{"master_id":"100000202","level":6,"lb_level":1,"equipment":{"1":"302000100","2":"0"},"materia":["0"]}],
             "vision_cards":[],"inventory":{"items":[{"item_type":20,"item_id":202000100,"count":7},{"item_type":20,"item_id":20200010,"count":0}],"equipment":[]}}"#);
         Game(root.to_str().unwrap().into())
+    }
+
+    #[test]
+    fn a_row_can_be_read_while_a_long_table_is_gone_through() {
+        let g = game("long-table");
+        g.write("data/static/mst_decoded/F_LONG_MST.ndjson", &(1..=9000).map(|id| format!("{{\"id\":\"{id}\",\"text\":\"more than one block of 256 KiB\"}}\n")).collect::<String>());
+        let (db, mut same) = (Db::new(g.to_string()), 0);
+        db.mst("LONG", "id").each(|row| same += i32::from(db.mst("LONG", "id").get(&field(row, "id").unwrap()) == row));
+        assert_eq!(same, 9000);
     }
 
     #[test]

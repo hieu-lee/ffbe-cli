@@ -35,12 +35,12 @@ WaveBattle
 
 | for | commands |
 | --- | --- |
-| look and tap | `s` `t` `h` `sw` `k` `w` `num` `n` `start` |
+| look and tap | `s` `t` `h` `sw` `k` `w` `num` `n` `hear` `start` |
 | go somewhere, walk, and take what lies there | `to` `tour` `map` `mv` `go` |
 | fight | `play` `auto` `raid` `arena` `colo` `turn` `x` `hits` |
 | make units and parties stronger | `gear` `party` `level` `awaken` `esper` |
 | plan an attack | `chain` `sim` `opt` |
-| look something up | `i` `own` `st` |
+| look something up | `i` `own` `st` `bag` `quest` |
 | keep an eye on the account | `mon` `ranking` |
 | work on this program | `raw` `pull` |
 
@@ -49,7 +49,7 @@ replaces the agent when needed. Lookups (`i`, `own`, `st`, `opt`, `chain`, `sim`
 read its files. In the emulator they need the running game. Errors print one `!message` line and exit with status 1. When the run fetched a
 live screen (for example after earlier steps, or while looking up a text target), that
 screen follows and becomes the one ids refer to. `i`, `own`, `st`, `opt`, `chain`, `sim`, `mon`, `hits`,
-`map`, `ranking`, `raw` and `pull` print other output and
+`map`, `bag`, `quest`, `ranking`, `raw` and `pull` print other output and
 end the run; if steps ran before them, the screen comes first.
 
 `mon` starts nothing either: when it cannot see Home, it tells its last reading, in which only the orbs go on by the clock
@@ -62,7 +62,7 @@ a second one waits up to 20 seconds, then it ends with an error that names the c
 ### Output
 
 - The first line is the scene, for example `Home`, `WaveBattle`, or `BattleAbilityMenu`.
-- `~` marks a disabled item and `»` marks dialog. Use `n` to skip all dialog, and to tap through
+- `~` marks a disabled item and `»` marks dialog. Use `hear` to read all dialog, `n` to skip it, and to tap through
   the results of a quest, a lost battle, or a fight on a map up to the next question or place.
 - `?x,y` is a button with no label. `[name]` is a picture or sprite, for example
   `[tuto25000_1]` (a tutorial page).
@@ -372,6 +372,11 @@ Cyan lv 60: trust 12.3%
 In FFBE ReVision gear and materia that came since the last look, for example by a trust that is complete, also stand under the
 screens outside of fights, maps and web pages for ten minutes (`new: Kaiser Knuckles`). The first look after a start of the game
 or a new version of the CLI only notes what is there.
+
+`ffbe quest` tells how far the side quests are, also from the memory of the game, so that a script knows at once whether a talk or a
+find has counted. Each step stands with its number, its state (`not begun`, `begun` with what it still asks for, `ready: report it`,
+`done`) and its goal. `ffbe quest bombs away` tells of the quests with these words in their name, `ffbe quest 1001001` of the
+quest or the step with this number, and `ffbe quest` alone of every step that is begun.
 
 `ffbe ranking` tells the places in the arena of FFBE ReVision from a copy, so also in the middle of a fight:
 

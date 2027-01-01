@@ -32,7 +32,7 @@ file tells how to use them to play well. Read it once in full, then act.
 - Cut long output with a filter instead of reading all of it: `ffbe i "Red Mage Ingus /LB+"`,
   `ffbe own gear sword`, `ffbe st rain +atk`.
 - No waiting is needed between steps. `w MS` is only for effects that never settle.
-- Story and dialog (`»` lines, `skip`): `n` goes through all of it.
+- Story and dialog (`»` lines, `skip`): `n` goes through all of it, `hear` prints every line, as of somebody who tells where a thing is.
 - Results of a quest: `n` goes through all their pages, also those without a button, and
   `ffbe to PLACE` does the same on its way.
 - A lost battle: `n` goes on to the question that follows, which wants lapis: `t no`, then `t yes`

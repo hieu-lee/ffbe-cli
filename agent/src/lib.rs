@@ -1802,6 +1802,7 @@ fn format(scene: &str, w: f32, h: f32, mut els: Vec<El>, all: bool) -> String {
     let covers = |b: &El| matches!(b.k, Kind::Touch | Kind::Off) && area(&b.r) < 0.25 * page(w, h) || b.s == "locationnamebg";
     let under = |i: usize, e: &El| !all && e.k == Kind::Stage && vis[i..].iter().any(|b| covers(b) && contains(&b.r, stage_point(&e.r)));
     let hidden: Vec<(usize, [f32; 4], u64)> = vis.iter().enumerate().filter(|(i, e)| under(*i, e)).map(|(i, e)| (i, e.r, parent(e))).collect();
+    let maps: Vec<u64> = els.iter().filter(|e| e.k == Kind::Stage).map(parent).collect();
     let mut buttons: Vec<Item> = vis
         .iter()
         .enumerate()
@@ -1850,8 +1851,10 @@ fn format(scene: &str, w: f32, h: f32, mut els: Vec<El>, all: bool) -> String {
             let (left, right) = ((b[0] - e.r[0]).max(0.0), (e.r[2] - b[2]).max(0.0));
             left.min(right) == 0.0 && left.max(right) > 0.3 * (e.r[2] - e.r[0])
         };
+        // The name of a stage names only that, no button that lies over it. (Pages without stages are spared the look at the parent.)
+        let on_map = e.k == Kind::Text && !maps.is_empty() && maps.contains(&parent(e));
         let rank = |i: usize| (!buttons[i].talk, aside(&buttons[i].r), area(&buttons[i].r));
-        let best = (0..n).filter(|&i| contains(&buttons[i].r, c) && !(e.k == Kind::Cap && shift.contains(&buttons[i].r)) && buttons[i].map.is_none_or(|map| e.s == "NEW" || parent(e) == map)).min_by(|&a, &b| rank(a).partial_cmp(&rank(b)).unwrap_or(std::cmp::Ordering::Equal));
+        let best = (0..n).filter(|&i| contains(&buttons[i].r, c) && !(e.k == Kind::Cap && shift.contains(&buttons[i].r)) && buttons[i].map.map_or(!on_map, |map| e.s == "NEW" || parent(e) == map)).min_by(|&a, &b| rank(a).partial_cmp(&rank(b)).unwrap_or(std::cmp::Ordering::Equal));
         match best {
             Some(i) => {
                 let b = &mut buttons[i];
@@ -1865,7 +1868,7 @@ fn format(scene: &str, w: f32, h: f32, mut els: Vec<El>, all: bool) -> String {
                 }
             }
             // The name of a stage that cannot be tapped yet: like one that is scrolled out.
-            None if e.k == Kind::Text && hidden.iter().any(|h| contains(&h.1, c) && parent(e) == h.2) => {}
+            None if on_map && (hidden.iter().any(|h| contains(&h.1, c) && parent(e) == h.2) || buttons.iter().any(|b| b.map.is_none() && contains(&b.r, c))) => {}
             // Decorative frames never label anything.
             None if e.k != Kind::Anon && !(e.k == Kind::Img && decorative(&e.s)) => loose.push(e),
             None => {}
@@ -2160,7 +2163,7 @@ fn moved<'a>(now: &'a str, before: &str) -> &'a str {
 }
 
 /// Whether the screen has a button that answers a question.
-fn asks(screen: &str) -> bool {
+pub fn asks(screen: &str) -> bool {
     screen.lines().skip(1).filter_map(|l| l.splitn(4, ' ').nth(3)).any(|l| ["yes", "no", "cancel"].contains(&&*l.to_lowercase()))
 }
 
@@ -2565,6 +2568,7 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         ("tour", _) if !on_map() => "!no map to walk on is open\n".into(),
         ("tour", _) => tour::tour(cmd[4..].trim()),
         ("talk", _) => talk::talk(finger),
+        ("hear", _) => talk::hear(finger),
         ("visit", _) => talk::visit(finger, cmd[5..].trim()),
         ("num", [n]) => set_number(finger, Some(*n as u32)),
         ("num", _) => set_number(finger, None),
@@ -2577,6 +2581,7 @@ fn handle(cmd: &str, finger: &mut Option<host::Finger>) -> String {
         ("ranking", _) => ranking::copy(),
         ("stock", _) => tour::stock(),
         ("bag", _) => bag::bag(cmd[3..].trim()),
+        ("quest", _) => tour::quest(cmd[5..].trim()),
         ("grow", _) => tour::grow(cmd[4..].trim()),
         ("board", _) => data::board(cmd[5..].trim()),
         ("goals", _) => data::objectives(cmd[5..].trim()),
@@ -2741,7 +2746,7 @@ fn way(line: &str) -> Way {
             ["goals" | "ahead" | "held", ..] => Way::Plan,
             // With a third number `d` waits for the effect of an input.
             ["d", ..] if words.len() > 3 => Way::Act,
-            ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "waited" | "dir" | "scene" | "stock" | "bag" | "change" | "mine", ..] => Way::Look,
+            ["v" | "u" | "r" | "a" | "d" | "map" | "tour" | "hits" | "waited" | "dir" | "scene" | "stock" | "bag" | "quest" | "change" | "mine", ..] => Way::Look,
             _ => Way::Act,
         }
     };
@@ -2899,7 +2904,7 @@ fn answer(s: std::net::TcpStream, line: &str, server: &std::sync::Arc<Server>, f
         let failed = r.starts_with('!');
         out += &r;
         if failed {
-            if cmd.split(' ').next().is_some_and(|c| ["t", "s", "press", "type", "x", "k", "again", "past", "mv", "g", "to", "num", "tour", "visit", "talk"].contains(&c)) {
+            if cmd.split(' ').next().is_some_and(|c| ["t", "s", "press", "type", "x", "k", "again", "past", "mv", "g", "to", "num", "tour", "visit", "talk", "hear"].contains(&c)) {
                 out += &with_info(snapshot(View::Screen));
             }
             break;
@@ -3779,8 +3784,14 @@ mod tests {
         assert_eq!(format("8UnitList", 900.0, 1600.0, row(), false), "UnitList 900 1600\n0 665 775 Celestite Rod MAG +190\n");
     }
 
+    /// A node that is no part of the map, as those of the other tests are: it has another parent.
+    fn beside_the_map() -> [u64; N_PARENT as usize / 8 + 1] {
+        std::array::from_fn(|i| if i == N_PARENT as usize / 8 { 7 } else { 0 })
+    }
+
     #[test]
     fn redundant_labels_and_unlit_types_are_left_out() {
+        let bar = beside_the_map();
         let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
         let out = format(
             "1S",
@@ -3789,7 +3800,7 @@ mod tests {
             vec![
                 el(Kind::Touch, [0.0, 0.0, 400.0, 100.0], ""),
                 el(Kind::Cap, [0.0, 10.0, 100.0, 90.0], "itemList"),
-                el(Kind::Text, [150.0, 30.0, 300.0, 60.0], "Items"),
+                El { node: bar.as_ptr() as u64, ..el(Kind::Text, [150.0, 30.0, 300.0, 60.0], "Items") },
                 el(Kind::Text, [500.0, 30.0, 520.0, 60.0], "-"),
                 el(Kind::Img, [310.0, 540.0, 350.0, 580.0], "unit_icon_off"),
                 el(Kind::Cap, [310.0, 540.0, 350.0, 580.0], "hammer"),
@@ -3983,8 +3994,15 @@ mod tests {
         assert_eq!(format("1AreaScene", 900.0, 1600.0, els(), false), "AreaScene 900 1600\n0 150 715 here\n");
         // A stage under a button does not count as on screen, nor takes the button's texts.
         let el = |k, r, s: &str| El { k, r, s: s.into(), node: 0 };
-        let hud = vec![el(Kind::Stage, [100.0, 100.0, 300.0, 420.0], ""), el(Kind::Touch, [50.0, 150.0, 400.0, 260.0], ""), el(Kind::Text, [120.0, 180.0, 200.0, 210.0], "Quest Report")];
+        let bar = beside_the_map();
+        let of_bar = |k, r, s: &str| El { node: bar.as_ptr() as u64, ..el(k, r, s) };
+        let hud = vec![el(Kind::Stage, [100.0, 100.0, 300.0, 420.0], ""), of_bar(Kind::Touch, [50.0, 150.0, 400.0, 260.0], ""), of_bar(Kind::Text, [120.0, 180.0, 200.0, 210.0], "Quest Report")];
         assert_eq!(format("1AreaScene", 900.0, 1600.0, hud, false), "AreaScene 900 1600\n0 225 205 Quest Report\n");
+        // Nor does the button take the name of a stage below it or beside the screen: `to` looks for "return".
+        for stage in [[-40.0, 90.0, 160.0, 410.0], [-160.0, 90.0, 140.0, 410.0]] {
+            let area = vec![el(Kind::Stage, stage, ""), el(Kind::Text, [10.0, 230.0, 140.0, 260.0], "Lechios Hills"), of_bar(Kind::Touch, [0.0, 170.0, 160.0, 270.0], ""), of_bar(Kind::Cap, [20.0, 190.0, 140.0, 250.0], "return")];
+            assert_eq!(format("9AreaScene", 900.0, 1600.0, area, false), "AreaScene 900 1600\n0 80 220 return\n");
+        }
         // Nor does one under the title: the map of Dark Visions as it opens.
         let map = |y: f32| vec![el(Kind::Stage, [270.0, y, 630.0, y + 325.0], ""), el(Kind::Text, [306.0, y + 184.0, 593.0, y + 211.0], "Domain 2"), el(Kind::Img, [0.0, 245.0, 596.0, 347.0], "locationnamebg")];
         assert_eq!(format("15ParadeAreaScene", 900.0, 1600.0, map(210.0), false), "ParadeAreaScene 900 1600\n");
